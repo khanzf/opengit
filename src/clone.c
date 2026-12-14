@@ -461,17 +461,43 @@ generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *ar
 	*fn = '\0';
 }
 
-static int
-clone_generic_build_done(char **content, int content_length)
+/* Make room for need bytes, doubling the buffer so growing it stays linear */
+static void
+clone_grow(char **buf, size_t *cap, size_t need)
 {
-	*content = realloc(*content, content_length + 14);
+	size_t newcap;
+	char *grown;
+
+	if (need <= *cap)
+		return;
+	newcap = *cap > 0 ? *cap : 4096;
+	while (newcap < need) {
+		if (newcap > SIZE_MAX / 2) {
+			fprintf(stderr, "Unable to allocate memory.\n");
+			exit(ENOMEM);
+		}
+		newcap *= 2;
+	}
+	grown = realloc(*buf, newcap);
+	if (grown == NULL) {
+		fprintf(stderr, "Unable to allocate memory.\n");
+		exit(ENOMEM);
+	}
+	*buf = grown;
+	*cap = newcap;
+}
+
+static int
+clone_generic_build_done(char **content, size_t *cap, int content_length)
+{
+	clone_grow(content, cap, content_length + 14);
 	strlcpy(*content+content_length, "00000009done\n\0", 14);
 	return (13); // Always the same length
 }
 
 /* Only the capabilities argument is optional: they go on the first want */
 static int
-clone_generic_build_want(char **content, int content_length,
+clone_generic_build_want(char **content, size_t *cap, int content_length,
     const char *capabilities, const char *sha)
 {
 	char line[3000]; // XXX Bad approach
@@ -487,11 +513,7 @@ clone_generic_build_want(char **content, int content_length,
 		len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1;
 		snprintf(line, sizeof(line), "%04xwant %s\n", len, sha);
 	}
-	*content = realloc(*content, content_length + len + 1);
-	if (*content == NULL) {
-		fprintf(stderr, "Unable to allocate memory.\n");
-		exit(ENOMEM);
-	}
+	clone_grow(content, cap, content_length + len + 1);
 	strlcpy(*content+content_length, line, len+1);
 
 	return (len);
@@ -513,35 +535,49 @@ clone_wanted_ref(const struct ref *ref)
 }
 
 static int
+clone_sha_cmp(const void *a, const void *b)
+{
+	return (strcmp(*(const char * const *)a, *(const char * const *)b));
+}
+
+static int
 clone_build_post_content(struct smart_head *smart_head, char **content)
 {
 	int content_length;
-	int x, y;
-	bool dup;
+	int x, nwant = 0;
+	const char **want;
+	size_t cap = 0;
 	char *capabilities = "multi_ack_detailed no-done side-band-64k ofs-delta deepen-since deepen-not agent=opengit/0.0.1-pre";
 
 	content_length = 0;
 
-	content_length += clone_generic_build_want(content, content_length,
-	    capabilities, smart_head->sha);
+	content_length += clone_generic_build_want(content, &cap,
+	    content_length, capabilities, smart_head->sha);
 
 	/* Want every branch and tag, so that the refs written are complete */
-	for (x = 0; x < smart_head->refcount; x++) {
-		if (!clone_wanted_ref(&smart_head->refs[x]) ||
-		    strcmp(smart_head->refs[x].sha, smart_head->sha) == 0)
-			continue;
-		dup = false;
-		for (y = 0; y < x && !dup; y++)
-			dup = clone_wanted_ref(&smart_head->refs[y]) &&
-			    strcmp(smart_head->refs[y].sha,
-			    smart_head->refs[x].sha) == 0;
-		if (dup)
-			continue;
-		content_length += clone_generic_build_want(content,
-		    content_length, NULL, smart_head->refs[x].sha);
+	want = reallocarray(NULL, smart_head->refcount > 0 ?
+	    smart_head->refcount : 1, sizeof(*want));
+	if (want == NULL) {
+		fprintf(stderr, "Unable to allocate memory.\n");
+		exit(ENOMEM);
 	}
+	for (x = 0; x < smart_head->refcount; x++)
+		if (clone_wanted_ref(&smart_head->refs[x]) &&
+		    strcmp(smart_head->refs[x].sha, smart_head->sha) != 0)
+			want[nwant++] = smart_head->refs[x].sha;
 
-	content_length += clone_generic_build_done(content, content_length);
+	/* Sort them so each SHA is sent once, as a duplicate is next to it */
+	qsort(want, nwant, sizeof(*want), clone_sha_cmp);
+	for (x = 0; x < nwant; x++) {
+		if (x > 0 && strcmp(want[x], want[x - 1]) == 0)
+			continue;
+		content_length += clone_generic_build_want(content, &cap,
+		    content_length, NULL, want[x]);
+	}
+	free(want);
+
+	content_length += clone_generic_build_done(content, &cap,
+	    content_length);
 
 	return (content_length);
 }
@@ -608,10 +644,9 @@ again:
 	int pktsize;
 	char out[MAXPKTSIZE + PKTSIZELEN + 1];
 	char *endptr;
-	char *grown;
 	int r;
 	bool inservice = false;
-	size_t added = 0;
+	size_t added = 0, cap = 0;
 
 	/* Read the ref advertisement up to its flush, with a size cap */
 	do {
@@ -665,22 +700,12 @@ again:
 			exit(128);
 		}
 		/* Append read bytes to the end */
-		grown = realloc(response, added + r);
-		if (grown == NULL) {
-			fprintf(stderr, "Unable to allocate memory.\n");
-			exit(ENOMEM);
-		}
-		response = grown;
+		clone_grow(&response, &cap, added + r);
 		memcpy(response + added, out, r);
 		added += r;
 	} while (r >= PKTSIZELEN);
 
-	grown = realloc(response, added + PKTSIZELEN);
-	if (grown == NULL) {
-		fprintf(stderr, "Unable to allocate memory.\n");
-		exit(ENOMEM);
-	}
-	response = grown;
+	clone_grow(&response, &cap, added + PKTSIZELEN);
 	memcpy(response + added, PKTFLUSH, PKTSIZELEN);
 	added += PKTSIZELEN;
 

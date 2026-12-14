@@ -27,6 +27,7 @@
 
 #include <sys/queue.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
@@ -412,7 +413,7 @@ proto_parse_response(const char *response, size_t len,
 	size_t pos = 0, dlen;
 	struct ref *newrefs;
 	char *name, *nul;
-	int count = 0, invalid = 0;
+	int count = 0, cap = 0, invalid = 0;
 	bool first = true;
 
 	if (proto_next_pkt(response, len, &pos, &data, &dlen) == 0)
@@ -477,12 +478,21 @@ proto_parse_response(const char *response, size_t len,
 			continue;
 		}
 
-		newrefs = realloc(smart_head->refs, sizeof(struct ref) * (count+1));
-		if (newrefs == NULL) {
-			smart_head->refcount = count;
-			return (ENOMEM);
+		/* Doubled as it fills, so adding refs stays linear */
+		if (count == cap) {
+			if (cap > INT_MAX / 2) {
+				smart_head->refcount = count;
+				return (ENOMEM);
+			}
+			cap = cap > 0 ? cap * 2 : 64;
+			newrefs = reallocarray(smart_head->refs, cap,
+			    sizeof(struct ref));
+			if (newrefs == NULL) {
+				smart_head->refcount = count;
+				return (ENOMEM);
+			}
+			smart_head->refs = newrefs;
 		}
-		smart_head->refs = newrefs;
 		strlcpy(smart_head->refs[count].sha, line, HASH_SIZE+1);
 		smart_head->refs[count].path = strdup(name);
 		if (smart_head->refs[count].path == NULL) {
