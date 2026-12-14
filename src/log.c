@@ -585,7 +585,7 @@ log_packed_ref(const char *ref, char *sha)
 	return (found);
 }
 
-void
+static void
 log_get_start_sha(struct logarg *logarg)
 {
 	char headfile[PATH_MAX];
@@ -722,7 +722,7 @@ log_insert_by_date(struct log_queue *queue, struct log_commit *lc)
 	TAILQ_INSERT_TAIL(queue, lc, link);
 }
 
-void
+static void
 log_display_commits()
 {
 	struct log_queue queue = TAILQ_HEAD_INITIALIZER(queue);

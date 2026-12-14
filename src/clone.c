@@ -45,9 +45,9 @@
 #include "lib/index.h"
 #include "lib/ini.h"
 #include "lib/loose.h"
+#include "lib/transport.h"
 #include "lib/zlib-handler.h"
 #include "clone.h"
-#include "fetch.h"
 #include "init.h"
 
 /* Set while a clone is in progress: removed if the clone fails */
@@ -354,7 +354,7 @@ clone_mkdir(const char *path)
  * through each sub-tree object.
  * Handler for iterate_tree
  */
-void
+static void
 generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *arg)
 {
 	char *prefix = arg;
@@ -454,7 +454,7 @@ clone_wanted_ref(const struct ref *ref)
 
 /* Want the remote HEAD and every branch and tag, so the refs are complete */
 static void
-clone_get_pack(struct fetch_handler *chandler, struct smart_head *smart_head)
+clone_get_pack(struct transport_handler *chandler, struct smart_head *smart_head)
 {
 	const char **want;
 	int nwant = 0;
@@ -468,11 +468,11 @@ clone_get_pack(struct fetch_handler *chandler, struct smart_head *smart_head)
 	for (int x = 0; x < smart_head->refcount; x++)
 		if (clone_wanted_ref(&smart_head->refs[x]))
 			want[nwant++] = smart_head->refs[x].sha;
-	fetch_receive_pack(chandler, want, nwant);
+	transport_receive_pack(chandler, want, nwant);
 	free(want);
 }
 
-void
+static void
 write_refs_head_sha(struct smart_head *s_head, char *repodir,
     const char *branchname)
 {
@@ -534,7 +534,7 @@ clone_main(int argc, char *argv[])
 	char *repodir;
 	char *uri;
 	char inodepath[PATH_MAX];
-	struct fetch_handler *chandler;
+	struct transport_handler *chandler;
 	struct indextree indextree;
 	struct indexpath indexpath;
 	struct treeleaf treeleaf;
@@ -595,7 +595,7 @@ clone_main(int argc, char *argv[])
 	strlcpy(dotgitpath, repodir, PATH_MAX);
 	strlcat(dotgitpath, "/.git/", PATH_MAX);
 
-	chandler = fetch_find_handler(uri);
+	chandler = transport_find_handler(uri);
 	/* Check before anything is created on disk */
 	if (chandler == NULL) {
 		fprintf(stderr, "fatal: URI scheme not recognized for '%s'\n", uri);
@@ -620,7 +620,7 @@ clone_main(int argc, char *argv[])
 	memset(&smart_head, 0, sizeof(smart_head));
 	smart_head.refs = NULL;
 	STAILQ_INIT(&smart_head.symrefs);
-	ret = fetch_read_refs(chandler, &smart_head);
+	ret = transport_read_refs(chandler, &smart_head);
 	if (ret == -1) {
 		fprintf(stderr, "Unable to clone repository.\n");
 		ret = 128;

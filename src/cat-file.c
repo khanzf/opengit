@@ -54,7 +54,7 @@ static struct option long_options[] =
 	{NULL, 0, NULL, 0}
 };
 
-int
+static int
 cat_file_usage(int type)
 {
 	fprintf(stderr, "usage: ogit cat-file (-t [--allow-unknown-type] | -s [--allow-unknown-type] | -e | -p | <type> | --textconv | --filters) [--path=<path>] <object>\n");
@@ -63,7 +63,7 @@ cat_file_usage(int type)
 }
 
 /* Just print object type */
-void
+static void
 cat_file_print_type_by_id(int object_type)
 {
 	if (object_type <= 0 || object_type >= 8) {
@@ -74,7 +74,7 @@ cat_file_print_type_by_id(int object_type)
 }
 
 /* Handles loose object the callback, used by cat_file_get_content */
-unsigned char *
+static unsigned char *
 cat_loose_object_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 {
 	struct loosearg *loosearg = arg;
@@ -154,7 +154,7 @@ print_content(int packfd, struct objectinfo *objectinfo, char *sha)
 }
 
 /* Print out the size of pack objects */
-void
+static void
 print_size(int packfd, struct objectinfo *objectinfo)
 {
 	if (!pack_is_delta(objectinfo->ptype)) {
@@ -177,7 +177,7 @@ print_size(int packfd, struct objectinfo *objectinfo)
 }
 
 /* Used by pack_content_handler to output packfile by flags */
-void
+static void
 cat_file_pack_handler(int packfd, struct objectinfo *objectinfo, void *pargs)
 {
 	struct loosearg *loosearg = pargs;
@@ -202,7 +202,7 @@ cat_file_pack_handler(int packfd, struct objectinfo *objectinfo, void *pargs)
  * member. Afterwards, the object is printed using iterate_tree (not ITERATE_TREE). This
  * is a special case to prevent unnecessarily double-reading a loose object's header.
  */
-void
+static void
 cat_file_get_content(char *sha_str, uint8_t flags)
 {
 	struct loosearg loosearg;

@@ -64,7 +64,7 @@ buffer_cb(unsigned char *buf, int size, int deflated_size, void *arg)
 	return (buf);
 }
 
-int
+static int
 zlib_update_sha(unsigned char *data, int use, void *darg)
 {
 	SHA1_CTX *ctxv = darg;
@@ -73,7 +73,7 @@ zlib_update_sha(unsigned char *data, int use, void *darg)
 	return (0);
 }
 
-int
+static int
 zlib_update_crc(unsigned char *data, int use, void *darg)
 {
 	uLong *crcv = darg;

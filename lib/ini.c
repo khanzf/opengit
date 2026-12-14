@@ -40,6 +40,8 @@
 #include "common.h"
 #include "ini.h"
 
+static void	ini_init_regex();
+
 static regex_t re_core_header;
 static regex_t re_remote_header;
 static regex_t re_variable;
@@ -260,7 +262,7 @@ ini_write_config(int fd, struct section *sections)
 	}
 }
 
-void
+static void
 ini_init_regex()
 {
 	regcomp(&re_core_header, "^\\[(core)\\]", REG_EXTENDED);

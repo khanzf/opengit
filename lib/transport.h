@@ -25,78 +25,57 @@
  * SUCH DAMAGE.
  */
 
-#ifndef __FETCH_H__
-#define __FETCH_H__
+#ifndef __TRANSPORT_H__
+#define __TRANSPORT_H__
 
 /* Seconds without data before a transfer gives up */
-#ifndef FETCH_STALL_TIMEOUT
-#define FETCH_STALL_TIMEOUT	300
+#ifndef TRANSPORT_STALL_TIMEOUT
+#define TRANSPORT_STALL_TIMEOUT	300
 #endif
 
 #include <sys/queue.h>
-#include "lib/common.h"
-#include "lib/protocol.h"
+#include "common.h"
+#include "protocol.h"
 
-struct fetch_handler;
+struct transport_handler;
 
 /* uri, destdir, smart_head */
-typedef int (*fetch_uri_scheme)(struct fetch_handler *, char *);
-typedef FILE *(*fetch_run_service)(struct fetch_handler *, char *);
-typedef FILE *(*fetch_get_pack_stream)(struct fetch_handler *, char *);
+typedef int (*transport_uri_scheme)(struct transport_handler *, char *);
+typedef FILE *(*transport_run_service)(struct transport_handler *, char *);
+typedef FILE *(*transport_get_pack_stream)(struct transport_handler *,
+    char *);
 
-struct fetch_handler {
-	fetch_uri_scheme	  matcher;
-	fetch_run_service	  run_service;
-	fetch_get_pack_stream	  get_pack_stream;
+struct transport_handler {
+	transport_uri_scheme		  matcher;
+	transport_run_service		  run_service;
+	transport_get_pack_stream	  get_pack_stream;
 
-	void			 *conn_data;
+	void				 *conn_data;
 
-	char			**path;
+	char				**path;
 #ifdef NDEBUG
-	char			*name;
+	char				*name;
 #endif
 };
 
-/* Holds ssh connection data */
-struct conn_ssh {
-	int		  fdout;
-	int		  fdin;
-	int		  fderr;
-
-	char		 *ssh_user;
-	char		 *ssh_host;
-	char		 *ssh_port;	// NULL: ssh picks the port
-	char		 *ssh_path;
-	int		  in;
-	int		  out;
-	int		  err;
-
-	char		**path;
-
-	int		  bsize;
-	char		 *buf;
-	int		  bpos;
-};
-
-/* Holds http connection data */
-struct conn_http {
-	struct url	 *fetchurl;
-};
-
 /* HTTP and HTTPS handler functions */
-int	 match_http(struct fetch_handler *chandler, char *uri);
-FILE	*http_run_service(struct fetch_handler *chandler, char *service);
-FILE	*http_get_pack_stream(struct fetch_handler *chandler, char *content);
+int	 http_match(struct transport_handler *chandler, char *uri);
+FILE	*http_run_service(struct transport_handler *chandler, char *service);
+FILE	*http_get_pack_stream(struct transport_handler *chandler,
+	    char *content);
 
 /* ssh handler functions */
-int	 match_ssh(struct fetch_handler *chandler, char *uri);
-FILE	*ssh_run_service(struct fetch_handler *chandler, char *service);
-FILE	*ssh_get_pack_stream(struct fetch_handler *chandler, char *content);
+int	 ssh_match(struct transport_handler *chandler, char *uri);
+FILE	*ssh_run_service(struct transport_handler *chandler, char *service);
+FILE	*ssh_get_pack_stream(struct transport_handler *chandler,
+	    char *content);
 
-struct fetch_handler	*fetch_find_handler(char *uri);
-int			 fetch_read_refs(struct fetch_handler *chandler,
-			     struct smart_head *smart_head);
-void			 fetch_receive_pack(struct fetch_handler *chandler,
-			     const char **want, int nwant);
+struct transport_handler	*transport_find_handler(char *uri);
+int				 transport_read_refs(
+				     struct transport_handler *chandler,
+				     struct smart_head *smart_head);
+void				 transport_receive_pack(
+				     struct transport_handler *chandler,
+				     const char **want, int nwant);
 
 #endif

@@ -121,31 +121,10 @@ pack_is_delta(unsigned int ptype)
 	return (ptype == OBJ_OFS_DELTA || ptype == OBJ_REF_DELTA);
 }
 
-ssize_t		 sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx);
-off_t		 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap,
-		     size_t idxsize);
 off_t		 pack_get_packfile_offset(char *sha_str, char *filename);
 struct index_entry *pack_index_objects(int packfd, struct packfileinfo *packfileinfo,
 		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
-int		 pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packctx);
-void		 pack_object_header(int packfd, unsigned long offset,
-		     struct objectinfo *objectinfo, SHA1_CTX *packctx,
-		     pack_ref_lookup *lookup, void *larg);
-off_t		 pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo, struct index_entry *index_entry,
-		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
-unsigned char	*pack_get_index_bytes_cb(unsigned char *buf, int size, int deflated_bytes, void *arg);
 void		 pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx);
-void		 write_index_header(int idxfd, SHA1_CTX *idxctx);
-void		 write_hash_count(int idxfd, struct packfileinfo *packfileinfo,
-		    struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 write_hashes(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 write_crc_table(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 write_32bit_table(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 pack_write_64bit_table(int idxfd,
-		     struct packfileinfo *packfileinfo,
-		     struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 write_checksums(int idxfd, struct packfileinfo *packfileinfo, SHA1_CTX *idxctx);
-void		 pack_build_index(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
 int		 pack_mkstemp(const char *path, const char *template, char *tmp,
 		     size_t len, bool umasked);
 void		 pack_rename(const char *from, const char *to);
@@ -153,7 +132,6 @@ void		 pack_write_index_files(struct packfileinfo *packfileinfo,
 		     struct index_entry *index_entry, SHA1_CTX *idxctx,
 		     const char *idxpath, const char *revpath, bool umasked);
 int		 sortindexentry(const void *a, const void *b);
-int		 read_sha_update(void *buf, size_t count, void *arg);
 void		 pack_content_handler(char *sha, packhandler packhandler, void *args);
 void		 pack_find_prefix(const char *hex, size_t len,
 		     void (*cb)(const unsigned char *, void *), void *arg);

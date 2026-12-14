@@ -13,7 +13,7 @@ LDFLAGS+=	-lmd -lz -lfetch
 PROG=		ogit
 
 SRCS=		ogit.c remote.c init.c hash-object.c update-index.c log.c \
-		cat-file.c clone.c fetch.c fetch_http.c fetch_ssh.c index-pack.c
+		cat-file.c clone.c index-pack.c
 
 CLEANFILES+=	${PROG}.core
 

@@ -62,7 +62,7 @@ sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx)
 }
 */
 
-void
+static void
 index_pack_usage(int type)
 {
 	fprintf(stderr,

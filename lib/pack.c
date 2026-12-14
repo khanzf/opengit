@@ -48,6 +48,16 @@
 #include "common.h"
 #include "ini.h"
 
+static int	pack_parse_header(int packfd, struct packfileinfo *packfileinfo,
+		    SHA1_CTX *packctx);
+static void	pack_object_header(int packfd, unsigned long offset,
+		    struct objectinfo *objectinfo, SHA1_CTX *packctx,
+		    pack_ref_lookup *lookup, void *larg);
+static off_t	pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap,
+		    size_t idxsize);
+static unsigned char	*pack_get_index_bytes_cb(unsigned char *buf, int size,
+		    int deflated_bytes, void *arg);
+
 /* Set by a short sha_write(), checked by pack_write_index_files() */
 static int pack_write_errno;
 
@@ -55,7 +65,7 @@ static int pack_write_errno;
  * This function is a wrapper for write(1) and also updates
  * a SHA context the data
  */
-ssize_t
+static ssize_t
 sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx)
 {
 	ssize_t w;
@@ -94,7 +104,7 @@ get_type_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
 }
 
 
-int
+static int
 read_sha_update(void *buf, size_t count, void *arg)
 {
 	if (!arg)
@@ -113,7 +123,7 @@ sortindexentry(const void *a, const void *b)
 	return (memcmp(x->digest, y->digest, 20));
 }
 
-unsigned long
+static unsigned long
 readvint(unsigned char **datap, unsigned char *top)
 {
 	unsigned char *data = *datap;
@@ -141,7 +151,7 @@ pack_applypatch_corrupt(const char *what)
 }
 
 /* Applies a delta to base into objectinfo->data, bounds checking it all */
-void
+static void
 applypatch(struct decompressed_object *base, struct decompressed_object *delta, struct objectinfo *objectinfo)
 {
 	unsigned long size;
@@ -456,7 +466,7 @@ pack_resolve_deferred(int packfd, struct pack_resolver *r)
  * whose REF_DELTA base comes later in the pack is read here for the
  * pack's SHA and its crc32, then built by pack_resolve_deferred.
  */
-off_t
+static off_t
 pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry,
     SHA1_CTX *packctx, SHA1_CTX *idxctx)
@@ -525,14 +535,14 @@ pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo
 /*
  * Writes the header of the index file.
  */
-inline void
+static inline void
 write_index_header(int idxfd, SHA1_CTX *idxctx)
 {
 	sha_write(idxfd, "\377tOc", 4, idxctx);
 	sha_write(idxfd, "\x00\x00\x00\x02", 4, idxctx);
 }
 
-inline void
+static inline void
 write_hash_count(int idxfd, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry, SHA1_CTX *idxctx)
 {
@@ -552,7 +562,7 @@ write_hash_count(int idxfd, struct packfileinfo *packfileinfo,
 	}
 }
 
-inline void
+static inline void
 write_hashes(int idxfd, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry, SHA1_CTX *idxctx)
 {
@@ -562,7 +572,7 @@ write_hashes(int idxfd, struct packfileinfo *packfileinfo,
 		sha_write(idxfd, index_entry[x].digest, 20, idxctx);
 }
 
-inline void
+static inline void
 write_crc_table(int idxfd, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry, SHA1_CTX *idxctx)
 {
@@ -578,7 +588,7 @@ write_crc_table(int idxfd, struct packfileinfo *packfileinfo,
 /* Offsets above this go in the 64-bit table, as git writes them */
 #define PACK_IDX_OFF32_LIMIT	0x7fffffff
 
-inline void
+static inline void
 write_32bit_table(int idxfd, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry, SHA1_CTX *idxctx)
 {
@@ -596,7 +606,7 @@ write_32bit_table(int idxfd, struct packfileinfo *packfileinfo,
 }
 
 /* The 64-bit offsets, in the order write_32bit_table() numbered them */
-void
+static void
 pack_write_64bit_table(int idxfd, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry, SHA1_CTX *idxctx)
 {
@@ -611,7 +621,7 @@ pack_write_64bit_table(int idxfd, struct packfileinfo *packfileinfo,
 	}
 }
 
-inline void
+static inline void
 write_checksums(int idxfd, struct packfileinfo *packfileinfo, SHA1_CTX *idxctx)
 {
 	sha_write(idxfd, packfileinfo->sha, 20, idxctx);
@@ -622,7 +632,7 @@ write_checksums(int idxfd, struct packfileinfo *packfileinfo, SHA1_CTX *idxctx)
 /*
  * Builds the idx file, combines the functions above.
  */
-void
+static void
 pack_build_index(int idxfd, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry, SHA1_CTX *idxctx)
 {
@@ -1047,7 +1057,7 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 }
 
 /* Used by index-pack to compute SHA and get offset bytes */
-unsigned char *
+static unsigned char *
 pack_get_index_bytes_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 {
 	struct index_generate_arg *index_generate_arg = arg;
@@ -1314,7 +1324,7 @@ pack_get_packfile_offset(char *sha_str, char *filename)
 	return (offset);
 }
 
-int
+static int
 pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packctx)
 {
 	uint32_t version;
@@ -1714,7 +1724,7 @@ nomem:
  * does not know it, objectinfo->missing_base is set and the chain is not
  * walked. index-pack resolves such an object once it knows the base.
  */
-void
+static void
 pack_object_header(int packfd, unsigned long offset,
     struct objectinfo *objectinfo, SHA1_CTX *packctx,
     pack_ref_lookup *lookup, void *larg)
@@ -1756,7 +1766,7 @@ pack_object_header(int packfd, unsigned long offset,
 }
 
 /* Return sha's pack offset from a v2 index, or -1. Reads are checked */
-off_t
+static off_t
 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 {
 	struct fan *fans;

@@ -47,7 +47,7 @@ static struct option long_options[] =
 	{NULL, 0, NULL, 0}
 };
 
-int
+static int
 remote_usage(int type)
 {
 	if (type == REMOTE_USAGE_DEFAULT) {
@@ -126,7 +126,7 @@ remote_flush_branch(FILE *out, struct linebuf *lb, const char *repopath)
 	lb->count = 0;
 }
 
-int
+static int
 remote_remove(int argc, char *argv[], uint8_t flags)
 {
 	enum { KEEP, SKIP_SECTION, IN_BRANCH } state;
@@ -234,7 +234,7 @@ remote_remove(int argc, char *argv[], uint8_t flags)
 	return (0);
 }
 
-int
+static int
 remote_list(int argc, char *argv[], uint8_t flags)
 {
 	struct section *cur_section = sections;

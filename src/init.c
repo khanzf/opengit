@@ -69,7 +69,7 @@ char *init_dirs[] = {
 	"hooks",
 };
 
-void
+static void
 init_usage()
 {
 	printf("usage: ogit init [-q | --quiet] [--bare] [--template=<template-directory>] [--shared[=<permissions>]] [<directory>]\n\n");

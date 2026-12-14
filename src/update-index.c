@@ -55,7 +55,7 @@ update_index_usage(int type)
 	return (0);
 }
 
-int
+static int
 update_index_open_index(FILE **indexptr)
 {
 	char indexpath[PATH_MAX];
@@ -74,7 +74,7 @@ update_index_open_index(FILE **indexptr)
 	return (0);
 }
 
-int
+static int
 update_index_parse(FILE **indexptr)
 {
 	struct indextree indextree;

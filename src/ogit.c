@@ -80,7 +80,7 @@ parse_color_opt(const char *optarg)
 	}
 }
 
-void
+static void
 usage()
 {
 	printf("usage: ogit <command> [<args>]\n\n");

@@ -39,6 +39,8 @@
 #include "common.h"
 #include "index.h"
 
+static void	index_calculate_tree_ext_size(struct treeleaf *treeleaf);
+
 /* Write all of data or die */
 static void
 index_write_all(int fd, const void *data, size_t len)
@@ -629,7 +631,7 @@ index_generate_treedata(char *mode, uint8_t type, char *sha, char *filename, voi
  * empty path) and each subtree's, measured by index_tree_entry_out(), which
  * write_tree() then writes.
  */
-void
+static void
 index_calculate_tree_ext_size(struct treeleaf *treeleaf)
 {
 	size_t size;

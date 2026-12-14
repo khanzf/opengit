@@ -52,8 +52,6 @@ int			 zlib_deflate_caller_sized(int sourcefd,
 			     unsigned long expected);
 unsigned char		*write_cb(unsigned char *buf, int size, int __unused deflate_bytes, void *arg);
 unsigned char		*buffer_cb(unsigned char *buf, int size, int deflate_size, void *arg);
-int			 zlib_update_sha(unsigned char *data, int use, void *darg);
-int			zlib_update_crc(unsigned char *data, int use, void *darg);
 int			zlib_update_crc_sha(unsigned char *data, int use, void *darg);
 
 #endif

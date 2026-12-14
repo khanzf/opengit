@@ -27,7 +27,7 @@
 
 /*
  * Getting objects from a remote repository: connecting to it, reading its
- * refs and receiving a pack. Clone uses it too.
+ * refs and receiving a pack. Used by fetch and clone.
  */
 
 #include <sys/types.h>
@@ -40,16 +40,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "lib/common.h"
-#include "lib/pack.h"
-#include "fetch.h"
+#include "common.h"
+#include "pack.h"
+#include "transport.h"
 
 /* The most ref advertisement a server may send, in bytes */
-#define FETCH_MAX_ADVERTISEMENT	(256 * 1024 * 1024)
+#define TRANSPORT_MAX_ADVERTISEMENT	(256 * 1024 * 1024)
 
-static struct fetch_handler fetch_handlers[] = {
+static struct transport_handler transport_handlers[] = {
 	{
-		.matcher = match_http,
+		.matcher = http_match,
 		.run_service = http_run_service,
 		.get_pack_stream = http_get_pack_stream,
 #ifdef NDEBUG
@@ -57,7 +57,7 @@ static struct fetch_handler fetch_handlers[] = {
 #endif
 	},
 	{
-		.matcher = match_ssh,
+		.matcher = ssh_match,
 		.run_service = ssh_run_service,
 		.get_pack_stream = ssh_get_pack_stream,
 #ifdef NDEBUG
@@ -67,16 +67,16 @@ static struct fetch_handler fetch_handlers[] = {
 };
 
 /* XXX Assume ssh by default? */
-static struct fetch_handler *default_handler = NULL;
+static struct transport_handler *default_handler = NULL;
 
 /* Find the handler for uri's scheme, or NULL if none handles it */
-struct fetch_handler *
-fetch_find_handler(char *uri)
+struct transport_handler *
+transport_find_handler(char *uri)
 {
-	struct fetch_handler *chandler;
+	struct transport_handler *chandler;
 
-	for (size_t nch = 0; nch < nitems(fetch_handlers); ++nch) {
-		chandler = &fetch_handlers[nch];
+	for (size_t nch = 0; nch < nitems(transport_handlers); ++nch) {
+		chandler = &transport_handlers[nch];
 		assert(chandler->matcher != NULL);
 
 		if (chandler->matcher(chandler, uri)) {
@@ -94,7 +94,7 @@ fetch_find_handler(char *uri)
 
 /* Make room for need bytes, doubling the buffer so growing it stays linear */
 static void
-fetch_grow(char **buf, size_t *cap, size_t need)
+transport_grow(char **buf, size_t *cap, size_t need)
 {
 	size_t newcap;
 	char *grown;
@@ -119,16 +119,16 @@ fetch_grow(char **buf, size_t *cap, size_t need)
 }
 
 static int
-fetch_build_done(char **content, size_t *cap, int content_length)
+transport_build_done(char **content, size_t *cap, int content_length)
 {
-	fetch_grow(content, cap, content_length + 14);
+	transport_grow(content, cap, content_length + 14);
 	strlcpy(*content+content_length, "00000009done\n\0", 14);
 	return (13); // Always the same length
 }
 
 /* Only the capabilities argument is optional: they go on the first want */
 static int
-fetch_build_want(char **content, size_t *cap, int content_length,
+transport_build_want(char **content, size_t *cap, int content_length,
     const char *capabilities, const char *sha)
 {
 	char line[3000]; // XXX Bad approach
@@ -144,14 +144,14 @@ fetch_build_want(char **content, size_t *cap, int content_length,
 		len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1;
 		snprintf(line, sizeof(line), "%04xwant %s\n", len, sha);
 	}
-	fetch_grow(content, cap, content_length + len + 1);
+	transport_grow(content, cap, content_length + len + 1);
 	strlcpy(*content+content_length, line, len+1);
 
 	return (len);
 }
 
 static int
-fetch_sha_cmp(const void *a, const void *b)
+transport_sha_cmp(const void *a, const void *b)
 {
 	return (strcmp(*(const char * const *)a, *(const char * const *)b));
 }
@@ -161,7 +161,7 @@ fetch_sha_cmp(const void *a, const void *b)
  * capabilities, the rest are sorted so each SHA is sent once.
  */
 static int
-fetch_build_request(const char **want, int nwant, char **content)
+transport_build_request(const char **want, int nwant, char **content)
 {
 	int content_length;
 	int x;
@@ -170,20 +170,20 @@ fetch_build_request(const char **want, int nwant, char **content)
 
 	content_length = 0;
 
-	content_length += fetch_build_want(content, &cap,
+	content_length += transport_build_want(content, &cap,
 	    content_length, capabilities, want[0]);
 
 	/* A duplicate is next to it once sorted */
-	qsort(want + 1, nwant - 1, sizeof(*want), fetch_sha_cmp);
+	qsort(want + 1, nwant - 1, sizeof(*want), transport_sha_cmp);
 	for (x = 1; x < nwant; x++) {
 		if (strcmp(want[x], want[0]) == 0 ||
 		    (x > 1 && strcmp(want[x], want[x - 1]) == 0))
 			continue;
-		content_length += fetch_build_want(content, &cap,
+		content_length += transport_build_want(content, &cap,
 		    content_length, NULL, want[x]);
 	}
 
-	content_length += fetch_build_done(content, &cap,
+	content_length += transport_build_done(content, &cap,
 	    content_length);
 
 	return (content_length);
@@ -194,7 +194,7 @@ fetch_build_request(const char **want, int nwant, char **content)
  * it cannot be reached, or proto_parse_response's error.
  */
 int
-fetch_read_refs(struct fetch_handler *chandler, struct smart_head *smart_head)
+transport_read_refs(struct transport_handler *chandler, struct smart_head *smart_head)
 {
 	FILE *stream;
 	char *response;
@@ -275,18 +275,18 @@ again:
 			inservice = false;
 		}
 
-		if (added + r > FETCH_MAX_ADVERTISEMENT) {
+		if (added + r > TRANSPORT_MAX_ADVERTISEMENT) {
 			fprintf(stderr, "fatal: protocol error: ref advertisement "
-			    "larger than %d MiB\n", FETCH_MAX_ADVERTISEMENT >> 20);
+			    "larger than %d MiB\n", TRANSPORT_MAX_ADVERTISEMENT >> 20);
 			exit(128);
 		}
 		/* Append read bytes to the end */
-		fetch_grow(&response, &cap, added + r);
+		transport_grow(&response, &cap, added + r);
 		memcpy(response + added, out, r);
 		added += r;
 	} while (r >= PKTSIZELEN);
 
-	fetch_grow(&response, &cap, added + PKTSIZELEN);
+	transport_grow(&response, &cap, added + PKTSIZELEN);
 	memcpy(response + added, PKTFLUSH, PKTSIZELEN);
 	added += PKTSIZELEN;
 
@@ -302,7 +302,7 @@ again:
  * indexed, as pack-<checksum>.pack, .rev and .idx in objects/pack.
  */
 void
-fetch_receive_pack(struct fetch_handler *chandler, const char **want,
+transport_receive_pack(struct transport_handler *chandler, const char **want,
     int nwant)
 {
 	struct packfileinfo packfileinfo;
@@ -320,7 +320,7 @@ fetch_receive_pack(struct fetch_handler *chandler, const char **want,
 	packfd = pack_mkstemp(path, "tmp_pack_XXXXXX", packtmp,
 	    sizeof(packtmp), true);
 
-	fetch_build_request(want, nwant, &content);
+	transport_build_request(want, nwant, &content);
 	stream = chandler->get_pack_stream(chandler, content);
 	proto_process_pack(packfd, stream);
 	fclose(stream);
