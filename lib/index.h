@@ -35,11 +35,6 @@
 
 /* Header source Documentation/technical/index-format.txt */
 
-#define	NULLCHAR	1
-#define SPACECHAR	1
-#define NEWLINE		1
-#define EXT_SIZE_FIXED	NULLCHAR + SPACECHAR + NEWLINE + HASH_SIZE/2
-
 struct indexhdr {
 	char			sig[4];		/* Cache type */
 	uint32_t		version;	/* Version Number */
@@ -111,9 +106,9 @@ struct subtree {
 struct treeleaf {
 	int			ext_size;
 	uint8_t			sha[HASH_SIZE/2];
-	unsigned int		entry_count;
-	unsigned int		local_tree_count;
-	unsigned int		total_tree_count;
+	int			entry_count;		/* -1: invalidated */
+	int			local_tree_count;
+	int			total_tree_count;
 	struct			subtree *subtree;
 };
 

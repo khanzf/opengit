@@ -109,10 +109,7 @@ iterate_tree(struct decompressed_object *decompressed_object, tree_handler tree_
 		sha_bin_to_str(shabin, shastr);
 		shastr[HASH_SIZE] = '\0';
 
-		/*
-		 * Determine the type. A gitlink (submodule) names a commit in
-		 * another repository, so it is never in this object store.
-		 */
+		/* A gitlink's commit is in another repository */
 		type = OBJ_UNKNOWN;
 		if (strcmp(mode, "160000") == 0)
 			type = OBJ_COMMIT;
@@ -202,26 +199,11 @@ sha_bin_to_str(uint8_t *bin, char *str)
 }
 
 /*
- * Description: Convert a binary format to a string
+ * Description: Converts a hex hash to binary, the 20 bytes in order, as
+ * git stores hashes in objects and the index
  * Arguments: 1) char[HASH_SIZE] source, 2) Pointer to SHA output
  * which stores the output binary hash
  */
-void
-sha_str_to_bin(char *str, uint8_t *bin)
-{
-	for(int x=0;x<HASH_SIZE;x=x+2) {
-		if (str[x] >= '0' && str[x] <= '9')
-			bin[x/2] = (str[x] - '0') & 0x0f;
-		else if (str[x] >= 'a' && str[x] <= 'f')
-			bin[x/2] = (str[x] - 'a' + 10) & 0x0f;
-
-		if (str[x+1] >= '0' && str[x+1] <= '9')
-			bin[x/2] |= (str[x+1] - '0') << 4;
-		else if (str[x+1] >= 'a' && str[x+1] <= 'f')
-			bin[x/2] |= (str[x+1] - 'a' + 10) << 4;
-	}
-}
-
 void
 sha_str_to_bin_network(char *str, uint8_t *bin)
 {
@@ -238,16 +220,6 @@ sha_str_to_bin_network(char *str, uint8_t *bin)
 	}
 }
 
-/* Description: Returns number of digits in integer */
-int
-count_digits(int check)
-{
-	int digits = 1;
-	while(check /= 10)
-		digits++;
-	return (digits);
-}
-
 
 /*
  * Splits "Name <email> time tz", the value of an author or committer
@@ -258,7 +230,8 @@ count_digits(int check)
  *
  */
 static bool
-parse_ident(const char *s, char **name, char **email, time_t *when, char **tz)
+common_parse_ident(const char *s, char **name, char **email, time_t *when,
+    char **tz)
 {
 	const char *lt, *gt, *last_gt, *end, *p, *q;
 
@@ -326,11 +299,7 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 	tofree = string = strndup(header, len);
 
 	while((token = strsep(&string, "\n")) != NULL) {
-		/*
-		 * A multi-line header (gpgsig, PGP or SSH) continues while lines
-		 * start with a space; any other line ends it and is a header
-		 * of its own.
-		 */
+		/* gpgsig continues while lines start with a space */
 		if (type == COMMITCONTENT_GPGSIG) {
 			if (token[0] == ' ') {
 				size_t tlen = strlen(token + 1);
@@ -352,12 +321,9 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 
 		/* Single line */
 		if (type == COMMITCONTENT_BLANK && token[0] != ' ') {
-			/*
-			 * Object names become file paths and lookups: anything
-			 * but 40 hex digits is a corrupt commit, as in git.
-			 */
+			/* Anything but 40 hex digits is corrupt, as in git */
 			if (!strncmp(token, "tree ", 5)) {
-				if (!sha_hex_valid(token + 5)) {
+				if (!common_sha_hex_valid(token + 5)) {
 					fprintf(stderr, "fatal: bad tree pointer in commit\n");
 					exit(128);
 				}
@@ -366,7 +332,7 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 			else if (!strncmp(token, "parent ", 7)) {
 				char **parents;
 
-				if (!sha_hex_valid(token + 7)) {
+				if (!common_sha_hex_valid(token + 7)) {
 					fprintf(stderr, "fatal: bad parent in commit\n");
 					exit(128);
 				}
@@ -385,7 +351,8 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 				commitcontent->numparent++;
 			}
 			else if (!strncmp(token, "author ", 7)) {
-				if (!parse_ident(token + 7, &commitcontent->author_name,
+				if (!common_parse_ident(token + 7,
+				    &commitcontent->author_name,
 				    &commitcontent->author_email,
 				    &commitcontent->author_time,
 				    &commitcontent->author_tz)) {
@@ -394,7 +361,8 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 				}
 			}
 			else if (!strncmp(token, "committer ", 10)) {
-				if (!parse_ident(token + 10, &commitcontent->committer_name,
+				if (!common_parse_ident(token + 10,
+				    &commitcontent->committer_name,
 				    &commitcontent->committer_email,
 				    &commitcontent->committer_time,
 				    &commitcontent->committer_tz)) {
@@ -462,7 +430,7 @@ free_commitcontent(struct commitcontent *commitcontent)
 
 /* Name of an object type, or "unknown" for anything that is not one */
 const char *
-object_type_name(int type)
+common_object_type_name(int type)
 {
 	if (type < 0 || type >= (int)nitems(object_name) ||
 	    object_name[type] == NULL)
@@ -472,20 +440,15 @@ object_type_name(int type)
 
 /* Returns true if str is exactly 40 lowercase hexadecimal digits */
 bool
-sha_hex_valid(const char *str)
+common_sha_hex_valid(const char *str)
 {
 	return (str != NULL && strlen(str) == HASH_SIZE &&
 	    strspn(str, "0123456789abcdef") == HASH_SIZE);
 }
 
-/*
- * Returns true if name is a valid ref name under refs/, following git's
- * check-ref-format rules. Ref names from a server become file paths and
- * config entries, so anything that could leave .git/refs (such as "..")
- * or break a file format (control characters) is refused.
- */
+/* Whether name is a valid ref under refs/, per git check-ref-format */
 bool
-ref_name_valid(const char *name)
+common_ref_name_valid(const char *name)
 {
 	const char *c, *comp;
 	size_t len;
@@ -516,4 +479,55 @@ ref_name_valid(const char *name)
 			return (false);
 	}
 	return (true);
+}
+
+/*
+ * Returns name quoted as git prints paths (quote_c_style), so it cannot
+ * send escape sequences to the terminal. The caller frees it.
+ */
+char *
+common_quote_path(const char *name)
+{
+	const unsigned char *p;
+	char *out, *o;
+	bool need = false;
+
+	for (p = (const unsigned char *)name; *p != '\0'; p++)
+		if (*p < 0x20 || *p >= 0x7f || *p == '"' || *p == '\\')
+			need = true;
+	out = malloc(need ? strlen(name) * 4 + 3 : strlen(name) + 1);
+	if (out == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	if (!need)
+		return (strcpy(out, name));
+
+	o = out;
+	*o++ = '"';
+	for (p = (const unsigned char *)name; *p != '\0'; p++) {
+		const char *esc = NULL;
+
+		switch (*p) {
+		case '\a': esc = "\\a"; break;
+		case '\b': esc = "\\b"; break;
+		case '\t': esc = "\\t"; break;
+		case '\n': esc = "\\n"; break;
+		case '\v': esc = "\\v"; break;
+		case '\f': esc = "\\f"; break;
+		case '\r': esc = "\\r"; break;
+		case '"': esc = "\\\""; break;
+		case '\\': esc = "\\\\"; break;
+		}
+		if (esc != NULL) {
+			memcpy(o, esc, 2);
+			o += 2;
+		} else if (*p < 0x20 || *p >= 0x7f) {
+			o += sprintf(o, "\\%03o", *p);
+		} else
+			*o++ = *p;
+	}
+	*o++ = '"';
+	*o = '\0';
+	return (out);
 }

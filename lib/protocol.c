@@ -27,6 +27,7 @@
 
 #include <sys/queue.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
@@ -36,6 +37,37 @@
 #include "common.h"
 #include "protocol.h"
 
+/* The most pack data accepted from a server: ogit indexes up to 2 GiB */
+#ifndef PACK_DOWNLOAD_LIMIT
+#define PACK_DOWNLOAD_LIMIT	INT_MAX
+#endif
+
+
+/* Writes a server message, masking control characters as git does */
+static void
+proto_print_remote(FILE *fp, const unsigned char *s, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = s[i];
+
+		if (c == 0x1b && i + 1 < len && s[i + 1] == '[') {
+			size_t j = i + 2;
+
+			while (j < len && (isdigit(s[j]) || s[j] == ';'))
+				j++;
+			if (j < len && s[j] == 'm') {
+				fwrite(s + i, 1, j - i + 1, fp);
+				i = j;
+				continue;
+			}
+		}
+		if ((c < 0x20 && c != '\n' && c != '\t' && c != '\r') || c == 0x7f) {
+			fputc('^', fp);
+			fputc(c ^ 0x40, fp);
+		} else
+			fputc(c, fp);
+	}
+}
 
 size_t
 proto_process_pack(int packfd, FILE *stream)
@@ -47,6 +79,7 @@ proto_process_pack(int packfd, FILE *stream)
 	ssize_t w;
 	/* MAXPKTSIZE bytes of data, plus room to NUL-terminate a message */
 	unsigned char buf[MAXPKTSIZE + 1];
+	size_t packsize = 0;
 
 	while(1) {
 		/* Every packet starts with its length as 4 hexadecimal digits */
@@ -92,6 +125,13 @@ proto_process_pack(int packfd, FILE *stream)
 		/* side-band-64k: the first byte says which band the data is on */
 		switch (buf[0]) {
 		case 0x01:	/* Pack data */
+			/* Stop a server from filling the disk */
+			packsize += sz - 1;
+			if (packsize > PACK_DOWNLOAD_LIMIT) {
+				fprintf(stderr, "fatal: ogit does not support packs "
+				    "larger than 2 GiB yet\n");
+				exit(128);
+			}
 			w = write(packfd, buf+1, sz-1);
 			if (w != (ssize_t)(sz-1)) {
 				fprintf(stderr, "fatal: unable to write pack file: %s\n",
@@ -100,14 +140,14 @@ proto_process_pack(int packfd, FILE *stream)
 			}
 			break;
 		case 0x02:	/* Progress messages */
-			buf[sz] = '\0';
-			fprintf(stderr, "remote: %s", buf+1);
+			fprintf(stderr, "remote: ");
+			proto_print_remote(stderr, buf + 1, sz - 1);
 			if (buf[sz-1] != '\n' && buf[sz-1] != '\r')
 				fprintf(stderr, "\n");
 			break;
 		case 0x03:	/* Fatal error from the remote */
-			buf[sz] = '\0';
-			fprintf(stderr, "fatal: remote error: %s", buf+1);
+			fprintf(stderr, "fatal: remote error: ");
+			proto_print_remote(stderr, buf + 1, sz - 1);
 			if (buf[sz-1] != '\n')
 				fprintf(stderr, "\n");
 			exit(128);
@@ -253,23 +293,17 @@ proto_parse_caps(char *caps, struct smart_head *smart_head)
 		else if (!strcmp(token, "filter"))
 			smart_head->cap |= PACKPROTO_FILTER;
 		else if (!strncmp(token, "symref=HEAD:", 12)) {
-			/*
-			 * Only HEAD's target is used, and it becomes a file
-			 * name and a config entry: it must be a valid branch.
-			 */
+			/* HEAD's target becomes a path, so it must be valid */
 			const char *target = token + 12;
 
 			if (strncmp(target, "refs/heads/", 11) == 0 &&
-			    ref_name_valid(target))
+			    common_ref_name_valid(target))
 				push_ref(smart_head, token + 7);
 		}
 	}
 }
 
-/*
- * Parse out smart head response data: the ref advertisement, len bytes of
- * pkt-lines ending with a flush packet.
- */
+/* Parses the ref advertisement: len bytes of pkt-lines ending in a flush */
 int
 proto_parse_response(const char *response, size_t len,
     struct smart_head *smart_head)
@@ -322,7 +356,7 @@ proto_parse_response(const char *response, size_t len,
 		}
 		line[HASH_SIZE] = '\0';
 		name = line + HASH_SIZE + 1;
-		if (!sha_hex_valid(line)) {
+		if (!common_sha_hex_valid(line)) {
 			fprintf(stderr, "fatal: protocol error: expected sha/ref\n");
 			exit(128);
 		}
@@ -340,7 +374,7 @@ proto_parse_response(const char *response, size_t len,
 		dlen = strlen(name);
 		if (dlen > 3 && strcmp(name + dlen - 3, "^{}") == 0)
 			continue;
-		if (!ref_name_valid(name)) {
+		if (!common_ref_name_valid(name)) {
 			invalid++;
 			continue;
 		}

@@ -34,6 +34,9 @@
 #define EXIT_SUCCESS		0	/* Success */
 #define EXIT_INVALID_COMMAND	129	/* Invalid command */
 
+/* Largest object ogit holds in memory; sizes come from the network */
+#define OGIT_MAX_OBJECT_SIZE	(1UL << 30)
+
 /* Portability */
 #if defined(__FreeBSD__)
 #include <sha.h>
@@ -136,12 +139,11 @@ int			git_repository_path();
 
 void			iterate_tree(struct decompressed_object *decompressed_object, tree_handler tree_handler, void *args);
 void			sha_bin_to_str(uint8_t *bin, char *str);
-void			sha_str_to_bin(char *str, uint8_t *bin);
 void			sha_str_to_bin_network(char *str, uint8_t *bin);
-int			count_digits(int check);
-const char		*object_type_name(int type);
-bool			sha_hex_valid(const char *str);
-bool			ref_name_valid(const char *name);
+const char		*common_object_type_name(int type);
+bool			common_sha_hex_valid(const char *str);
+bool			common_ref_name_valid(const char *name);
+char			*common_quote_path(const char *name);
 void			parse_commitcontent(struct commitcontent *commitcontent, char *header,
 			    long len);
 void			free_commitcontent(struct commitcontent *commitcontent);

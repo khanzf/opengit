@@ -51,7 +51,7 @@ loose_content_handler(char *sha, inflated_handler inflated_handler, void *iarg)
 	int objectfd;
 
 	/* The name becomes a path: only a real object name may */
-	if (!sha_hex_valid(sha))
+	if (!common_sha_hex_valid(sha))
 		return (1);
 	snprintf(objectpath, sizeof(objectpath), "%s/objects/%c%c/%s", dotgitpath, sha[0], sha[1], sha+2);
 	objectfd = open(objectpath, O_RDONLY);

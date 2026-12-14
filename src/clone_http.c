@@ -73,6 +73,8 @@ http_run_service(struct clone_handler *chandler, char *service)
 #ifdef NDEBUG
 	fprintf(stderr, "debug: fetch url: %s\n", git_upload_pack);
 #endif
+	/* libfetch gives up on a read that waits longer than this */
+	fetchTimeout = CLONE_STALL_TIMEOUT;
 	savedoc = fetchurl->doc;
 	fetchurl->doc = git_upload_pack;
 	web = fetchReqHTTP(fetchurl, "GET", NULL, "*/*", "");
@@ -156,6 +158,7 @@ http_get_pack_stream(struct clone_handler *chandler, char *content)
 	FILE *packptr;
 
 	snprintf(git_upload_pack, 1000, "%s/git-upload-pack", fetchurl->doc);
+	fetchTimeout = CLONE_STALL_TIMEOUT;
 	savedoc = fetchurl->doc;
 	fetchurl->doc = git_upload_pack;
 

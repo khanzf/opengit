@@ -98,10 +98,7 @@ remote_line_value(const char *line, const char *key, size_t *vlen)
 	return (p);
 }
 
-/*
- * Writes a buffered [branch] section. If it tracks the removed remote, its
- * remote and merge settings are dropped, as git remote remove does.
- */
+/* Writes a buffered [branch] section, dropping the removed remote's settings */
 static void
 remote_flush_branch(FILE *out, struct linebuf *lb, const char *repopath)
 {
@@ -184,9 +181,8 @@ remote_remove(int argc, char *argv[], uint8_t flags)
 	}
 
 	/*
-	 * Rewrite the config as text so that sections this parser does not
-	 * understand ([branch], [user], ...) are kept. Drop the remote's own
-	 * section, and the remote/merge settings of branches that track it.
+	 * Rewrite the config as text, keeping sections this parser ignores,
+	 * but dropping the remote's section and its branches' settings.
 	 */
 	snprintf(header, sizeof(header), "[remote \"%s\"]", repopath);
 	state = KEEP;

@@ -39,31 +39,46 @@
 #include "common.h"
 #include "index.h"
 
-/* Write and update the SHA Context */
-void
-write_sha(SHA1_CTX *ctx, int fd, void *data, int len)
+/* Writes all of data; a failed or short write is fatal */
+static void
+index_write_all(int fd, const void *data, size_t len)
 {
-	write(fd, data, len);
+	const char *p = data;
+	size_t done = 0;
+	ssize_t w;
+
+	while (done < len) {
+		w = write(fd, p + done, len - done);
+		if (w == -1 && errno == EINTR)
+			continue;
+		if (w <= 0) {
+			fprintf(stderr, "fatal: unable to write index file: %s\n",
+			    w == -1 ? strerror(errno) : "short write");
+			exit(128);
+		}
+		done += w;
+	}
+}
+
+/* Write and update the SHA Context */
+static void
+write_sha(SHA1_CTX *ctx, int fd, const void *data, size_t len)
+{
+	index_write_all(fd, data, len);
 	SHA1_Update(ctx, data, len);
 }
 
-/*
- * Everything in the TREE extension comes from the index file, which may be
- * damaged or crafted: every read below stays within [*offset, end).
- */
+/* The TREE extension may be crafted: reads stay within [*offset, end) */
 static _Noreturn void
-tree_corrupt(void)
+index_tree_corrupt(void)
 {
 	fprintf(stderr, "fatal: index file corrupt (TREE)\n");
 	exit(128);
 }
 
-/*
- * Reads a decimal count followed by the byte term, as git writes them,
- * and moves *offset past both. Only an entry count may be -1.
- */
+/* Reads a decimal count and the byte term; only entry counts may be -1 */
 static int
-tree_count(const unsigned char *indexmap, off_t *offset, off_t end,
+index_tree_count(const unsigned char *indexmap, off_t *offset, off_t end,
     char term, bool allow_minus_one)
 {
 	off_t p = *offset;
@@ -75,18 +90,18 @@ tree_count(const unsigned char *indexmap, off_t *offset, off_t end,
 		p++;
 	}
 	if (p >= end || indexmap[p] < '0' || indexmap[p] > '9')
-		tree_corrupt();
+		index_tree_corrupt();
 	while (p < end && indexmap[p] >= '0' && indexmap[p] <= '9') {
 		value = value * 10 + (indexmap[p] - '0');
 		if (value > INT_MAX)
-			tree_corrupt();
+			index_tree_corrupt();
 		p++;
 	}
 	if (p >= end || indexmap[p] != term)
-		tree_corrupt();
+		index_tree_corrupt();
 	if (negative) {
 		if (!allow_minus_one || value != 1)
-			tree_corrupt();
+			index_tree_corrupt();
 		value = -1;
 	}
 	*offset = p + 1;
@@ -113,15 +128,10 @@ tree_entry(unsigned char *indexmap, off_t *offset, off_t end, int ext_size)
 
 #define TREE_NEED(n) do {						\
 	if (*offset + (off_t)(n) > end)					\
-		tree_corrupt();						\
+		index_tree_corrupt();					\
 } while (0)
 
-	/*
-	 * The smallest subtree entry, "\0" "0 0\n", is 5 bytes: there cannot
-	 * be more subtrees than that allows. This bounds every allocation
-	 * below by the size of the extension and keeps the counts from
-	 * overflowing.
-	 */
+	/* Each subtree entry is at least 5 bytes, which bounds the count */
 	max_trees = (end - *offset) / 5;
 
 	treeleaf = malloc(sizeof(struct treeleaf));
@@ -131,10 +141,10 @@ tree_entry(unsigned char *indexmap, off_t *offset, off_t end, int ext_size)
 	}
 
 	treeleaf->ext_size = ext_size;
-	entry_count = tree_count(indexmap, offset, end, ' ', true);
-	trees = tree_count(indexmap, offset, end, '\n', false);
+	entry_count = index_tree_count(indexmap, offset, end, ' ', true);
+	trees = index_tree_count(indexmap, offset, end, '\n', false);
 	if (trees > max_trees)
-		tree_corrupt();
+		index_tree_corrupt();
 
 	/* Assign values to treeleaf */
 	treeleaf->entry_count = entry_count;
@@ -164,24 +174,24 @@ tree_entry(unsigned char *indexmap, off_t *offset, off_t end, int ext_size)
 		TREE_NEED(1);
 		nul = memchr(indexmap + *offset, '\0', end - *offset);
 		if (nul == NULL)
-			tree_corrupt();
+			index_tree_corrupt();
 		/* A path that does not fit would be written back truncated */
 		if (nul - (indexmap + *offset) >= PATH_MAX)
-			tree_corrupt();
+			index_tree_corrupt();
 		memcpy(treeleaf->subtree[s].path, indexmap + *offset,
 		    nul - (indexmap + *offset) + 1);
 		*offset = nul - indexmap + 1;
 
-		treeleaf->subtree[s].entries = tree_count(indexmap, offset, end,
-		    ' ', true);
-		treeleaf->subtree[s].sub_count = tree_count(indexmap, offset,
-		    end, '\n', false);
+		treeleaf->subtree[s].entries = index_tree_count(indexmap,
+		    offset, end, ' ', true);
+		treeleaf->subtree[s].sub_count = index_tree_count(indexmap,
+		    offset, end, '\n', false);
 
 		/* Is this the best approach? The size of the trees grows */
 		if (treeleaf->subtree[s].sub_count > 0) {
 			/* Both are at most max_trees: the sum cannot overflow */
 			if ((long)trees + treeleaf->subtree[s].sub_count > max_trees)
-				tree_corrupt();
+				index_tree_corrupt();
 			trees+=treeleaf->subtree[s].sub_count;
 			grown = realloc(treeleaf->subtree, sizeof(struct subtree) * trees);
 			if (grown == NULL) {
@@ -328,19 +338,48 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 			off_t t = data + 1; /* Skip the root's empty path and NUL */
 
 			if (extsize < 1 || indexmap[data] != '\0')
-				tree_corrupt();
+				index_tree_corrupt();
 
 			indextree->treeleaf = tree_entry(indexmap, &t,
 			    data + extsize, extsize);
 		} else if (sig[0] < 'A' || sig[0] > 'Z') {
 			/* Extensions starting with A-Z are optional, others are not */
-			fprintf(stderr, "fatal: index uses %.4s extension, which "
-			    "ogit does not understand\n", sig);
+			char name[5];
+
+			memcpy(name, sig, 4);
+			name[4] = '\0';
+			fprintf(stderr, "fatal: index uses %s extension, which "
+			    "ogit does not understand\n",
+			    common_quote_path(name));
 			exit(128);
 		}
 
 		offset = data + extsize;
 	}
+}
+
+/* One TREE entry as git writes it; with ctx NULL it only measures */
+static size_t
+index_tree_entry_out(SHA1_CTX *ctx, int fd, const char *path, int entries,
+    int subtrees, const uint8_t *sha)
+{
+	char counts[32];
+	int n;
+
+	if (entries < -1 || subtrees < 0) {
+		fprintf(stderr, "fatal: ogit: bad cache-tree counts for %s\n",
+		    common_quote_path(path));
+		exit(128);
+	}
+	n = snprintf(counts, sizeof(counts), "%d %d\n", entries, subtrees);
+	if (ctx != NULL) {
+		write_sha(ctx, fd, path, strlen(path));
+		write_sha(ctx, fd, "", 1);
+		write_sha(ctx, fd, counts, n);
+		if (entries >= 0)
+			write_sha(ctx, fd, sha, HASH_SIZE/2);
+	}
+	return (strlen(path) + 1 + n + (entries >= 0 ? HASH_SIZE/2 : 0));
 }
 
 /*
@@ -351,30 +390,23 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 static void
 write_tree(SHA1_CTX *indexctx, struct indextree *indextree, int indexfd)
 {
-	int x;
-	char tmp[100];
+	uint32_t x;
 	struct treeleaf *treeleaf = indextree->treeleaf;
 
+	/* Measured now: the tree data may have changed since it was read */
+	index_calculate_tree_ext_size(treeleaf);
 	write_sha(indexctx, indexfd, "TREE", 4);
 
 	x = htonl(treeleaf->ext_size);
 	write_sha(indexctx, indexfd, &x, 4);
 
-	write_sha(indexctx, indexfd, "\x00", 1);
-	x = snprintf(tmp, 100, "%u %u\n", treeleaf->entry_count, treeleaf->local_tree_count);
-	write_sha(indexctx, indexfd, tmp, x);
-
-	write_sha(indexctx, indexfd, treeleaf->sha, HASH_SIZE/2);
-
-	for(int s = 0;s<treeleaf->total_tree_count;s++) {
-		/* Write the path directly, it may be longer than tmp */
-		write_sha(indexctx, indexfd, treeleaf->subtree[s].path,
-		    strlen(treeleaf->subtree[s].path));
-		write_sha(indexctx, indexfd, "\x00", 1);
-		x = snprintf(tmp, 100, "%u %u\n", treeleaf->subtree[s].entries, treeleaf->subtree[s].sub_count);
-		write_sha(indexctx, indexfd, tmp, x);
-		write_sha(indexctx, indexfd, treeleaf->subtree[s].sha, HASH_SIZE/2);
-	}
+	/* The root's path is empty */
+	index_tree_entry_out(indexctx, indexfd, "", treeleaf->entry_count,
+	    treeleaf->local_tree_count, treeleaf->sha);
+	for (int s = 0; s < treeleaf->total_tree_count; s++)
+		index_tree_entry_out(indexctx, indexfd,
+		    treeleaf->subtree[s].path, treeleaf->subtree[s].entries,
+		    treeleaf->subtree[s].sub_count, treeleaf->subtree[s].sha);
 }
 
 /*
@@ -393,7 +425,6 @@ index_write(struct indextree *indextree, int indexfd)
 	int padding;
 	uint32_t fourbyte;
 	uint16_t twobyte;
-	uint8_t onebyte;
 
 	SHA1_Init(&indexctx);
 
@@ -437,10 +468,8 @@ index_write(struct indextree *indextree, int indexfd)
 		fourbyte = htonl(dircleaf[i].size);
 		write_sha(&indexctx, indexfd, &fourbyte, 4);
 
-		for(int v=0;v<HASH_SIZE/2;v++){
-			onebyte = (dircleaf[i].sha[v] << 4) | (dircleaf[i].sha[v] >> 4);
-			write_sha(&indexctx, indexfd, &onebyte, 1);
-		}
+		/* Stored as git stores it: the hash's bytes, in order */
+		write_sha(&indexctx, indexfd, dircleaf[i].sha, HASH_SIZE/2);
 		/* The low 12 bits of the flags hold the name length, capped at 0xfff */
 		twobyte = MIN(strlen(dircleaf[i].name), 0xfff);
 		twobyte = htons(twobyte);
@@ -464,13 +493,13 @@ index_write(struct indextree *indextree, int indexfd)
 
 	/* Write the trailing SHA */
 	SHA1_Final((unsigned char *)sha, &indexctx);
-	write(indexfd, sha, HASH_SIZE/2);
+	index_write_all(indexfd, sha, HASH_SIZE/2);
 }
 
 static _Noreturn void
 index_path_too_long(const char *path)
 {
-	fprintf(stderr, "fatal: path too long: %s\n", path);
+	fprintf(stderr, "fatal: path too long: %s\n", common_quote_path(path));
 	exit(128);
 }
 
@@ -501,8 +530,10 @@ index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, vo
 		/* lstat(2): a symlink's own stat data goes in the index */
 		ret = lstat(indexpath->fullpath, &sb);
 		if (ret == -1) {
+			const char *why = strerror(errno);
+
 			fprintf(stderr, "Unable to generate index file, %s: %s\n",
-			    indexpath->fullpath, strerror(errno));
+			    common_quote_path(indexpath->fullpath), why);
 			exit(128);
 		}
 		grown = realloc(indextree->dircleaf, sizeof(struct dircleaf) * (indextree->entries+1));
@@ -519,11 +550,7 @@ index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, vo
 		curleaf->mtime_nsec	= sb.st_mtim.tv_nsec;
 		curleaf->dev		= sb.st_dev;
 		curleaf->ino		= sb.st_ino;
-		/*
-		 * Git only accepts 100644, 100755, 120000 and 160000 here, which
-		 * is exactly the mode recorded in the tree. st_mode would carry
-		 * the umask and the directory bits of a submodule.
-		 */
+		/* Use the tree's mode: st_mode would add the umask */
 		curleaf->mode		= strtol(mode, NULL, 8);
 		/* A submodule's entry is a directory, git stores no size for it */
 		if (curleaf->mode == 0160000)
@@ -535,7 +562,7 @@ index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, vo
 		curleaf->flags		= 0x0000;
 		curleaf->flags2		= 0x0000;
 
-		sha_str_to_bin(sha, curleaf->sha);
+		sha_str_to_bin_network(sha, curleaf->sha);
 		strlcpy(curleaf->name, path, PATH_MAX);
 
 		indextree->entries++;
@@ -598,35 +625,24 @@ index_generate_treedata(char *mode, uint8_t type, char *sha, char *filename, voi
 }
 
 /*
- * Calculate the size of the tree extension
- * The TREE header size is calculated with two parts.
- * 1. The main tree part:
- *    - The initial NULL char (1 byte)
- *    - The length of the entry_count in ASCII (variable size)
- *    - The space character (1 byte)
- *    - The length of the total_tree_count in ASCII (variable size)
- *    - The newline char (1 byte)
- *    - The SHA in bin format (20 bytes)
- * 2. The subtree sections:
- *    - The size of the tree name (variable size)
- *    - The closing NULL character (1 byte)
- *    - The size of the entries in ASCII (variable size)
- *    - The space character (1 byte)
- *    - The size of the subtrees in ASCII (variable size)
- *    - The newline char (1 byte)
- *    - The SHA in bin format (20 bytes)
- * I slightly rearranged these additions out of order, but the sum is the same
- * */
+ * Calculates the size of the TREE extension: the root's entry (with an
+ * empty path) and each subtree's, measured by index_tree_entry_out(), which
+ * write_tree() then writes.
+ */
 void
 index_calculate_tree_ext_size(struct treeleaf *treeleaf)
 {
-	treeleaf->ext_size += count_digits(treeleaf->entry_count) + count_digits(treeleaf->total_tree_count);
-	treeleaf->ext_size += EXT_SIZE_FIXED;
+	size_t size;
 
-	for(int r=0;r<treeleaf->total_tree_count;r++) {
-		treeleaf->ext_size += strlen(treeleaf->subtree[r].path);
-		treeleaf->ext_size += count_digits(treeleaf->subtree[r].entries);
-		treeleaf->ext_size += count_digits(treeleaf->subtree[r].sub_count);
-		treeleaf->ext_size += EXT_SIZE_FIXED;
+	size = index_tree_entry_out(NULL, -1, "", treeleaf->entry_count,
+	    treeleaf->local_tree_count, treeleaf->sha);
+	for (int r = 0; r < treeleaf->total_tree_count; r++)
+		size += index_tree_entry_out(NULL, -1,
+		    treeleaf->subtree[r].path, treeleaf->subtree[r].entries,
+		    treeleaf->subtree[r].sub_count, treeleaf->subtree[r].sha);
+	if (size > INT32_MAX) {
+		fprintf(stderr, "fatal: ogit: cache-tree extension too large\n");
+		exit(128);
 	}
+	treeleaf->ext_size = size;
 }

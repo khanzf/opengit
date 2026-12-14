@@ -181,10 +181,7 @@ config_parser()
 	return (0);
 }
 
-/*
- * Writes a subsection name, as in [branch "<name>"], escaping '"' and '\'
- * the way git does. Branch names come from the server.
- */
+/* Writes a subsection name, escaping '"' and '\' as git does */
 static void
 ini_write_subsection(int fd, const char *section, const char *name)
 {
@@ -197,11 +194,7 @@ ini_write_subsection(int fd, const char *section, const char *name)
 	dprintf(fd, "\"]\n");
 }
 
-/*
- * Writes "\t<key> = <value>\n", quoting the value as git does when it
- * holds a comment character (# or ;), a quote, a backslash, or leading or
- * trailing space. A ref name may contain '#' and ';'.
- */
+/* Writes "\t<key> = <value>\n", quoting the value as git does */
 static void
 ini_write_value(int fd, const char *key, const char *value)
 {

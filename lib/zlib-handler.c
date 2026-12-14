@@ -44,6 +44,13 @@ buffer_cb(unsigned char *buf, int size, int deflated_size, void *arg)
 
 	unsigned char *grown;
 
+	/* Objects are held whole: refuse to grow one past the limit */
+	if (size < 0 ||
+	    (unsigned long)size > OGIT_MAX_OBJECT_SIZE - decompressed_object->size) {
+		fprintf(stderr, "fatal: object larger than 1 GiB, which ogit does "
+		    "not support\n");
+		exit(128);
+	}
 	grown = realloc(decompressed_object->data, decompressed_object->size + size);
 	if (grown == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
@@ -110,20 +117,15 @@ write_cb(unsigned char *buf, int size, int __unused deflate_bytes, void *arg)
  *   buffer, calculate a value with them or write them somewhere
  */
 static _Noreturn void
-inflate_corrupt(const char *what)
+zlib_inflate_corrupt(const char *what)
 {
 	fprintf(stderr, "fatal: corrupt object in pack: %s\n", what);
 	exit(128);
 }
 
-/*
- * With strict set, the stream must inflate to exactly expected bytes: more
- * is refused before it reaches the handler (a few compressed bytes can
- * inflate to gigabytes), and an error, a short stream or a size mismatch
- * end the program. Pack objects declare their size in their header.
- */
+/* With strict, the stream must inflate to exactly expected bytes */
 static int
-inflate_stream(int sourcefd, deflated_handler deflated_handler, void *darg,
+zlib_inflate_stream(int sourcefd, deflated_handler deflated_handler, void *darg,
     inflated_handler inflated_handler, void *arg, unsigned long expected,
     bool strict) {
 	unsigned long total = 0;
@@ -171,12 +173,13 @@ inflate_stream(int sourcefd, deflated_handler deflated_handler, void *darg,
 			case Z_MEM_ERROR:
 				(void)inflateEnd(&strm);
 				if (strict)
-					inflate_corrupt("inflate failed");
+					zlib_inflate_corrupt("inflate failed");
 				return (ret);
 			}
 			have = CHUNK - strm.avail_out;
 			if (strict && have > expected - total)
-				inflate_corrupt("larger than its declared size");
+				zlib_inflate_corrupt(
+				    "larger than its declared size");
 			total += have;
 
 			// Return value of 0 code means exit
@@ -197,9 +200,9 @@ inflate_stream(int sourcefd, deflated_handler deflated_handler, void *darg,
 end_inflation:
 	(void)inflateEnd(&strm);
 	if (strict && ret != Z_STREAM_END)
-		inflate_corrupt("truncated");
+		zlib_inflate_corrupt("truncated");
 	if (strict && total != expected)
-		inflate_corrupt("smaller than its declared size");
+		zlib_inflate_corrupt("smaller than its declared size");
 	return (ret == Z_STREAM_END ? Z_OK : Z_DATA_ERROR);
 }
 
@@ -207,17 +210,17 @@ int
 deflate_caller(int sourcefd, deflated_handler deflated_handler, void *darg,
     inflated_handler inflated_handler, void *arg)
 {
-	return (inflate_stream(sourcefd, deflated_handler, darg,
+	return (zlib_inflate_stream(sourcefd, deflated_handler, darg,
 	    inflated_handler, arg, 0, false));
 }
 
-/* Inflates an object that must be exactly expected bytes, see inflate_stream */
+/* Inflates an object that must be exactly expected bytes */
 int
-deflate_caller_sized(int sourcefd, deflated_handler deflated_handler,
+zlib_deflate_caller_sized(int sourcefd, deflated_handler deflated_handler,
     void *darg, inflated_handler inflated_handler, void *arg,
     unsigned long expected)
 {
-	return (inflate_stream(sourcefd, deflated_handler, darg,
+	return (zlib_inflate_stream(sourcefd, deflated_handler, darg,
 	    inflated_handler, arg, expected, true));
 }
 

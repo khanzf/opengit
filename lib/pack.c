@@ -64,8 +64,8 @@ write_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
 	struct writer_args *writer_args = pargs;
 	if (objectinfo->ptype != OBJ_OFS_DELTA) {
 		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		deflate_caller_sized(packfd, NULL, NULL, write_cb, writer_args,
-		    objectinfo->psize);
+		zlib_deflate_caller_sized(packfd, NULL, NULL, write_cb,
+		    writer_args, objectinfo->psize);
 	}
 	else {
 		pack_delta_content(packfd, objectinfo, NULL);
@@ -121,17 +121,13 @@ readvint(unsigned char **datap, unsigned char *top)
 }
 
 static void
-applypatch_corrupt(const char *what)
+pack_applypatch_corrupt(const char *what)
 {
 	fprintf(stderr, "fatal: corrupt delta in pack file: %s\n", what);
 	exit(128);
 }
 
-/*
- * Applies a delta to base, the result goes in objectinfo->data. Every read
- * from the delta and every write to the result is bounds checked, as the
- * pack comes from the remote.
- */
+/* Applies a delta to base into objectinfo->data, bounds checking it all */
 void
 applypatch(struct decompressed_object *base, struct decompressed_object *delta, struct objectinfo *objectinfo)
 {
@@ -146,9 +142,12 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
 
 	size = readvint(&data, top);
 	if (size != base->size)
-		applypatch_corrupt("base size does not match");
+		pack_applypatch_corrupt("base size does not match");
 
 	size = readvint(&data, top);
+	/* The result is allocated whole: a delta may declare any size */
+	if (size > OGIT_MAX_OBJECT_SIZE)
+		pack_applypatch_corrupt("result larger than 1 GiB");
 
 	objectinfo->data = malloc(size > 0 ? size : 1);
 	if (objectinfo->data == NULL) {
@@ -169,7 +168,8 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
 			for (bit = 0; bit < 4; bit++) {
 				if (opcode & BIT(bit)) {
 					if (data >= top)
-						applypatch_corrupt("truncated copy");
+						pack_applypatch_corrupt(
+						    "truncated copy");
 					cp_off |= (unsigned long)*data++ << (bit * 8);
 				}
 			}
@@ -178,7 +178,8 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
 			for (bit = 0; bit < 3; bit++) {
 				if (opcode & BIT(bit + 4)) {
 					if (data >= top)
-						applypatch_corrupt("truncated copy");
+						pack_applypatch_corrupt(
+						    "truncated copy");
 					cp_size |= (unsigned long)*data++ << (bit * 8);
 				}
 			}
@@ -187,25 +188,28 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
 				cp_size = 0x10000;
 
 			if (cp_off > base->size || cp_size > base->size - cp_off)
-				applypatch_corrupt("copy outside the base object");
+				pack_applypatch_corrupt(
+				    "copy outside the base object");
 			if (cp_size > (unsigned long)(outend - out))
-				applypatch_corrupt("copy past the end of the result");
+				pack_applypatch_corrupt(
+				    "copy past the end of the result");
 			memcpy(out, (char *) base->data + cp_off, cp_size);
 			out += cp_size;
 		} else if (opcode) {
 			if (opcode > (unsigned long)(top - data))
-				applypatch_corrupt("truncated insert");
+				pack_applypatch_corrupt("truncated insert");
 			if (opcode > (unsigned long)(outend - out))
-				applypatch_corrupt("insert past the end of the result");
+				pack_applypatch_corrupt(
+				    "insert past the end of the result");
 			memcpy(out, data, opcode);
 			out += opcode;
 			data += opcode;
 		} else
-			applypatch_corrupt("unexpected opcode 0x00");
+			pack_applypatch_corrupt("unexpected opcode 0x00");
 	}
 
 	if (out != outend)
-		applypatch_corrupt("result size does not match");
+		pack_applypatch_corrupt("result size does not match");
 }
 
 /*
@@ -252,7 +256,7 @@ pack_get_object_meta(int packfd, int offset, struct packfileinfo *packfileinfo,
 			SHA1_Init(&index_generate_arg.shactx);
 			pack_delta_content(packfd, &objectinfo, packctx);
 			hdrlen = snprintf(hdr, sizeof(hdr), "%s %lu",
-			    object_type_name(objectinfo.ftype),
+			    common_object_type_name(objectinfo.ftype),
 			    objectinfo.isize) + 1;
 			SHA1_Update(&index_generate_arg.shactx, hdr, hdrlen);
 			SHA1_Update(&index_generate_arg.shactx,
@@ -277,14 +281,14 @@ pack_get_object_meta(int packfd, int offset, struct packfileinfo *packfileinfo,
 			SHA1_Init(&index_generate_arg.shactx);
 
 			hdrlen = snprintf(hdr, sizeof(hdr), "%s %lu",
-			    object_type_name(objectinfo.ftype),
+			    common_object_type_name(objectinfo.ftype),
 			    objectinfo.psize) + 1;
 			SHA1_Update(&index_generate_arg.shactx, hdr, hdrlen);
 			two_darg.crc = &objectinfo.crc;
 			two_darg.sha = packctx;
-			deflate_caller_sized(packfd, zlib_update_crc_sha, &two_darg,
-			    pack_get_index_bytes_cb, &index_generate_arg,
-			    objectinfo.psize);
+			zlib_deflate_caller_sized(packfd, zlib_update_crc_sha,
+			    &two_darg, pack_get_index_bytes_cb,
+			    &index_generate_arg, objectinfo.psize);
 
 			SHA1_Final(index_entry[x].digest,
 			    &index_generate_arg.shactx);
@@ -319,10 +323,7 @@ write_hash_count(int idxfd, struct packfileinfo *packfileinfo,
 
 	hashnum = 0;
 
-	/*
-	 * Fan-out table: entry x is the number of objects whose first
-	 * digest byte is <= x. Never read past the last index entry.
-	 */
+	/* Fan-out entry x counts the objects whose first byte is <= x */
 	for (x=0;x<256;x++) {
 		while (hashnum < packfileinfo->nobjects &&
 		    index_entry[hashnum].digest[0] == x)
@@ -399,13 +400,8 @@ pack_build_index(int idxfd, struct packfileinfo *packfileinfo,
 }
 
 /*
- * Delta base cache. A deltified object is built by inflating its chain's
- * base and applying each delta in turn; objects in the same chain share
- * that work, so the results (base, each intermediate and the final object)
- * are kept, keyed by the pack and the offset of their data. Like git's
- * core.deltaBaseCacheLimit, the cache holds at most 96 MiB, dropping the
- * least recently used entries first. Packs are told apart by device,
- * inode, size and modification time, as their descriptors get reused.
+ * Delta base cache: built objects by pack and offset, at most 96 MiB,
+ * least recently used dropped first (core.deltaBaseCacheLimit).
  */
 #ifndef DCACHE_LIMIT
 #define DCACHE_LIMIT	(96UL * 1024 * 1024)
@@ -434,7 +430,7 @@ static TAILQ_HEAD(dcache_lru_head, dcache_entry) dcache_lru = TAILQ_HEAD_INITIAL
 static unsigned long dcache_bytes;
 
 static bool
-dcache_pack_id(int packfd, struct dcache_pack *pack)
+pack_dcache_pack_id(int packfd, struct dcache_pack *pack)
 {
 	struct stat sb;
 
@@ -448,7 +444,7 @@ dcache_pack_id(int packfd, struct dcache_pack *pack)
 }
 
 static bool
-dcache_same_pack(const struct dcache_pack *a, const struct dcache_pack *b)
+pack_dcache_same_pack(const struct dcache_pack *a, const struct dcache_pack *b)
 {
 	return (a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
 	    a->mtime.tv_sec == b->mtime.tv_sec &&
@@ -456,25 +452,27 @@ dcache_same_pack(const struct dcache_pack *a, const struct dcache_pack *b)
 }
 
 static unsigned
-dcache_hash(const struct dcache_pack *pack, unsigned long offset)
+pack_dcache_hash(const struct dcache_pack *pack, unsigned long offset)
 {
 	return ((unsigned)(((unsigned long)pack->ino * 31 + offset) *
 	    2654435761UL) % DCACHE_BUCKETS);
 }
 
 static struct dcache_entry **
-dcache_find(const struct dcache_pack *pack, unsigned long offset)
+pack_dcache_find(const struct dcache_pack *pack, unsigned long offset)
 {
 	struct dcache_entry **ep;
 
-	for (ep = &dcache[dcache_hash(pack, offset)]; *ep; ep = &(*ep)->hnext)
-		if ((*ep)->offset == offset && dcache_same_pack(&(*ep)->pack, pack))
+	for (ep = &dcache[pack_dcache_hash(pack, offset)]; *ep;
+	    ep = &(*ep)->hnext)
+		if ((*ep)->offset == offset &&
+		    pack_dcache_same_pack(&(*ep)->pack, pack))
 			return (ep);
 	return (NULL);
 }
 
 static void
-dcache_remove(struct dcache_entry **ep)
+pack_dcache_remove(struct dcache_entry **ep)
 {
 	struct dcache_entry *e = *ep;
 
@@ -487,12 +485,12 @@ dcache_remove(struct dcache_entry **ep)
 
 /* On a hit, obj gets a copy of the cached object, for the caller to free */
 static bool
-dcache_get(const struct dcache_pack *pack, unsigned long offset,
+pack_dcache_get(const struct dcache_pack *pack, unsigned long offset,
     struct decompressed_object *obj)
 {
 	struct dcache_entry **ep, *e;
 
-	ep = dcache_find(pack, offset);
+	ep = pack_dcache_find(pack, offset);
 	if (ep == NULL)
 		return (false);
 	e = *ep;
@@ -511,7 +509,7 @@ dcache_get(const struct dcache_pack *pack, unsigned long offset,
 
 /* Caches a copy of obj */
 static void
-dcache_put(const struct dcache_pack *pack, unsigned long offset,
+pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
     const struct decompressed_object *obj)
 {
 	struct dcache_entry **ep, *e;
@@ -519,12 +517,12 @@ dcache_put(const struct dcache_pack *pack, unsigned long offset,
 
 	if (obj->size > DCACHE_LIMIT / 4)
 		return;		/* Would push out too much else */
-	if ((ep = dcache_find(pack, offset)) != NULL)
-		dcache_remove(ep);
+	if ((ep = pack_dcache_find(pack, offset)) != NULL)
+		pack_dcache_remove(ep);
 	while (dcache_bytes + obj->size > DCACHE_LIMIT &&
 	    !TAILQ_EMPTY(&dcache_lru)) {
 		e = TAILQ_LAST(&dcache_lru, dcache_lru_head);
-		dcache_remove(dcache_find(&e->pack, e->offset));
+		pack_dcache_remove(pack_dcache_find(&e->pack, e->offset));
 	}
 
 	e = malloc(sizeof(*e));
@@ -537,7 +535,7 @@ dcache_put(const struct dcache_pack *pack, unsigned long offset,
 	e->offset = offset;
 	e->size = obj->size;
 	e->deflated_size = obj->deflated_size;
-	h = dcache_hash(pack, offset);
+	h = pack_dcache_hash(pack, offset);
 	e->hnext = dcache[h];
 	dcache[h] = e;
 	TAILQ_INSERT_HEAD(&dcache_lru, e, lru);
@@ -579,13 +577,13 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 	delta_object.deflated_size = 0;
 
 	/*
-	 * Start from the cached object nearest the end of the chain. With a
-	 * packctx (index-pack) the object's own delta must still be read, as
-	 * it goes into the crc32 and SHA.
+	 * Start from the cached object nearest the chain's end. index-pack
+	 * still reads the object's own delta, for its crc32 and SHA.
 	 */
-	cacheable = dcache_pack_id(packfd, &pack);
+	cacheable = pack_dcache_pack_id(packfd, &pack);
 	for (q = (packctx ? 1 : 0); cacheable && q < objectinfo->ndeltas; q++) {
-		if (dcache_get(&pack, objectinfo->deltas[q], &base_object)) {
+		if (pack_dcache_get(&pack, objectinfo->deltas[q],
+		    &base_object)) {
 			start = q;
 			break;
 		}
@@ -598,13 +596,14 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 	}
 
 	if (start == -1) {
-		if (!cacheable ||
-		    !dcache_get(&pack, objectinfo->ofsbase, &base_object)) {
+		if (!cacheable || !pack_dcache_get(&pack, objectinfo->ofsbase,
+		    &base_object)) {
 			lseek(packfd, objectinfo->ofsbase, SEEK_SET);
-			deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
+			zlib_deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
 			    &base_object, objectinfo->basesize);
 			if (cacheable)
-				dcache_put(&pack, objectinfo->ofsbase, &base_object);
+				pack_dcache_put(&pack, objectinfo->ofsbase,
+				    &base_object);
 		}
 		q = objectinfo->ndeltas - 1;
 	} else
@@ -622,11 +621,12 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 			struct two_darg two_darg;
 			two_darg.crc =  &objectinfo->crc;
 			two_darg.sha = packctx;
-			deflate_caller_sized(packfd, zlib_update_crc_sha, &two_darg,
-			    buffer_cb, &delta_object, objectinfo->deltasizes[q]);
+			zlib_deflate_caller_sized(packfd, zlib_update_crc_sha,
+			    &two_darg, buffer_cb, &delta_object,
+			    objectinfo->deltasizes[q]);
 		}
 		else
-			deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
+			zlib_deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
 			    &delta_object, objectinfo->deltasizes[q]);
 
 
@@ -637,7 +637,8 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 		base_object.size = objectinfo->isize;
 		base_object.deflated_size = delta_object.deflated_size;
 		if (cacheable)
-			dcache_put(&pack, objectinfo->deltas[q], &base_object);
+			pack_dcache_put(&pack, objectinfo->deltas[q],
+			    &base_object);
 	}
 
 	/*
@@ -659,13 +660,7 @@ pack_get_index_bytes_cb(unsigned char *buf, int size, int deflated_bytes, void *
 	return (buf);
 }
 
-/*
- * Packs opened by object lookups. Each .idx stays mapped and each .pack
- * open for the life of the process, so reading an object no longer scans
- * the pack directory, maps the index and opens and checks the pack again.
- * A lookup that finds nothing rescans the directory once for packs added
- * since (clone and index-pack create them while running).
- */
+/* Packs opened by lookups, kept open and mapped for the process's life */
 struct pack_cache {
 	char		 idxpath[PATH_MAX];
 	unsigned char	*idxmap;
@@ -712,10 +707,7 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 		exit(128);
 	}
 
-	/*
-	 * Header, fan-out, then 20-byte names, 4-byte CRCs, 4-byte offsets
-	 * and two 20-byte checksums: the file must hold all of them.
-	 */
+	/* The .idx must hold its header, fan-out, names, CRCs and offsets */
 	nobjects = ntohl(((struct fan *)(pc->idxmap + 8))->count[255]);
 	if (pc->idxsize < 8 + sizeof(struct fan) + nobjects * 28 + 40) {
 		fprintf(stderr, "error: index file %s is too small\n", idxpath);
@@ -836,7 +828,7 @@ pack_lookup(const char *sha_str, struct pack_cache **found)
 	uint8_t sha_bin[20];
 	off_t offset;
 
-	if (!sha_hex_valid(sha_str))
+	if (!common_sha_hex_valid(sha_str))
 		return (-1);
 	sha_str_to_bin_network((char *)sha_str, sha_bin);
 
@@ -892,13 +884,9 @@ pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packc
 		exit(128);
 	}
 	nobjects = ntohl(nobjects);
-	/*
-	 * The count comes from the pack and sizes allocations: each object
-	 * takes at least 2 bytes between the 12-byte header and the 20-byte
-	 * trailer, so a larger count is a lie.
-	 */
+	/* Each object takes at least 9 bytes, which bounds the count */
 	if (fstat(packfd, &sb) != 0 || nobjects > INT_MAX ||
-	    (off_t)nobjects > (sb.st_size >= 32 ? (sb.st_size - 32) / 2 : 0)) {
+	    (off_t)nobjects > (sb.st_size >= 32 ? (sb.st_size - 32) / 9 : 0)) {
 		fprintf(stderr, "fatal: pack claims more objects than it can hold\n");
 		exit(128);
 	}
@@ -908,12 +896,7 @@ pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packc
 	return (12);
 }
 
-/*
- * Reads every object of a pack to build its index entries, as clone and
- * index-pack do, and checks the pack against its trailing checksum. The
- * index ogit writes holds 32-bit offsets only, so larger packs are refused.
- * The caller frees the result.
- */
+/* Reads all objects for index entries and checks the trailing SHA-1 */
 struct index_entry *
 pack_index_objects(int packfd, struct packfileinfo *packfileinfo,
     SHA1_CTX *packctx, SHA1_CTX *idxctx)
@@ -1005,11 +988,7 @@ pack_header_byte(int packfd, SHA1_CTX *packctx, uLong *crc)
 	return (c);
 }
 
-/*
- * Reads a type and size header at the current position. Returns the number
- * of bytes it used. Types 0 and 5 are invalid, and OBJ_REF_DELTA is not
- * supported yet: both end the program rather than be misread.
- */
+/* Reads a type and size header; returns its length. Bad types are fatal */
 static unsigned long
 pack_read_type_size(int packfd, unsigned *type, unsigned long *size,
     SHA1_CTX *packctx, uLong *crc)
@@ -1030,6 +1009,9 @@ pack_read_type_size(int packfd, unsigned *type, unsigned long *size,
 		shift += 7;
 		used++;
 	}
+	if (*size > OGIT_MAX_OBJECT_SIZE)
+		pack_corrupt("object larger than 1 GiB, which ogit does not "
+		    "support");
 
 	switch (*type) {
 	case OBJ_COMMIT:
@@ -1048,11 +1030,7 @@ pack_read_type_size(int packfd, unsigned *type, unsigned long *size,
 	return (used);
 }
 
-/*
- * Reads the negative offset of an OBJ_OFS_DELTA's base, for the object at
- * offset. The base must lie after the pack header and before the object.
- * Returns the base's offset; *hdrsize gets the bytes used.
- */
+/* Reads an OFS_DELTA's base offset, which must fall within the pack */
 static unsigned long
 pack_read_ofs_base(int packfd, unsigned long offset, unsigned long *hdrsize,
     SHA1_CTX *packctx, uLong *crc)
@@ -1077,11 +1055,8 @@ pack_read_ofs_base(int packfd, unsigned long offset, unsigned long *hdrsize,
 }
 
 /*
- * Headers already read, by pack and offset. Walking a delta chain reads the
- * header of every object down to the base, and index-pack walks the chain
- * of every delta in turn: re-reading them from the pack made a crafted pack
- * of long chains take time quadratic in its size. Only checked values are
- * stored. Packs are told apart as in the delta base cache.
+ * Headers already read, by pack and offset, so that walking every
+ * delta chain in index-pack is not quadratic.
  */
 #define HMEMO_BUCKETS	65536
 #define HMEMO_LIMIT	(1 << 20)	/* Entries; the table starts over then */
@@ -1100,25 +1075,26 @@ static struct hmemo *hmemo[HMEMO_BUCKETS];
 static size_t hmemo_count;
 
 static unsigned
-hmemo_hash(const struct dcache_pack *pack, unsigned long offset)
+pack_hmemo_hash(const struct dcache_pack *pack, unsigned long offset)
 {
 	return ((unsigned)((((unsigned long)pack->ino * 31 + offset) *
 	    0x9E3779B97F4A7C15UL) >> 40) % HMEMO_BUCKETS);
 }
 
 static struct hmemo *
-hmemo_find(const struct dcache_pack *pack, unsigned long offset)
+pack_hmemo_find(const struct dcache_pack *pack, unsigned long offset)
 {
 	struct hmemo *m;
 
-	for (m = hmemo[hmemo_hash(pack, offset)]; m; m = m->next)
-		if (m->offset == offset && dcache_same_pack(&m->pack, pack))
+	for (m = hmemo[pack_hmemo_hash(pack, offset)]; m; m = m->next)
+		if (m->offset == offset &&
+		    pack_dcache_same_pack(&m->pack, pack))
 			return (m);
 	return (NULL);
 }
 
 static void
-hmemo_flush(void)
+pack_hmemo_flush(void)
 {
 	struct hmemo *m, *next;
 
@@ -1134,18 +1110,18 @@ hmemo_flush(void)
 
 /* Reads, checks and remembers the header at offset */
 static struct hmemo *
-hmemo_read(int packfd, const struct dcache_pack *pack, bool have_pack,
+pack_hmemo_read(int packfd, const struct dcache_pack *pack, bool have_pack,
     unsigned long offset)
 {
 	static struct hmemo scratch;
 	struct hmemo *m;
 	unsigned long used, ofshdr = 0;
 
-	if (have_pack && (m = hmemo_find(pack, offset)) != NULL)
+	if (have_pack && (m = pack_hmemo_find(pack, offset)) != NULL)
 		return (m);
 
 	if (have_pack && hmemo_count >= HMEMO_LIMIT)
-		hmemo_flush();
+		pack_hmemo_flush();
 	m = have_pack ? malloc(sizeof(*m)) : &scratch;
 	if (m == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
@@ -1162,7 +1138,7 @@ hmemo_read(int packfd, const struct dcache_pack *pack, bool have_pack,
 	m->offset = offset;
 
 	if (have_pack) {
-		unsigned h = hmemo_hash(pack, offset);
+		unsigned h = pack_hmemo_hash(pack, offset);
 
 		m->pack = *pack;
 		m->next = hmemo[h];
@@ -1172,11 +1148,7 @@ hmemo_read(int packfd, const struct dcache_pack *pack, bool have_pack,
 	return (m);
 }
 
-/*
- * Walks an OBJ_OFS_DELTA chain from the base of the object whose own delta
- * data starts at first_delta. A loop, not recursion, so that a long chain
- * cannot exhaust the stack.
- */
+/* Walks an OFS_DELTA chain in a loop: a long one cannot exhaust the stack */
 static void
 pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
     unsigned long first_size, struct objectinfo *objectinfo)
@@ -1187,7 +1159,7 @@ pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
 	bool have_pack;
 	int n = 0, cap = 0;
 
-	have_pack = dcache_pack_id(packfd, &pack);
+	have_pack = pack_dcache_pack_id(packfd, &pack);
 
 	for (;;) {
 		if (n == cap) {
@@ -1206,7 +1178,7 @@ pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
 			continue;
 		}
 
-		m = hmemo_read(packfd, &pack, have_pack, base);
+		m = pack_hmemo_read(packfd, &pack, have_pack, base);
 		if (m->type != OBJ_OFS_DELTA) {
 			objectinfo->ftype = m->type;
 			objectinfo->ofsbase = m->data;
@@ -1269,11 +1241,7 @@ pack_object_header(int packfd, unsigned long offset,
 	}
 }
 
-/*
- * Returns the pack offset of sha from a version 2 index of idxsize bytes,
- * or -1 if it is not there. Offsets with the top bit set index the table
- * of 64-bit offsets that packs over 2 GiB use; every read is bounds checked.
- */
+/* Returns sha's pack offset from a v2 index, or -1; reads are checked */
 off_t
 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 {
@@ -1309,10 +1277,7 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 	// Point to SHA entries
 	entries = (struct entry *)(idxmap + idx_offset);
 
-	/*
-	 * The entries are sorted, and the fan-out table gives the range that
-	 * starts with the same first byte: binary search within it.
-	 */
+	/* Binary search within the fan-out range */
 	{
 		size_t lo, hi, mid;
 		int c;
@@ -1408,7 +1373,7 @@ pack_buffer_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
 		decompressed_object->data = NULL;
 		decompressed_object->deflated_size = 0;
 		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
+		zlib_deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
 		    decompressed_object, objectinfo->psize);
 	}
 	else {

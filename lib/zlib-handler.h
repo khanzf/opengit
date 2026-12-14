@@ -46,7 +46,8 @@ typedef unsigned char	*inflated_handler(unsigned char *, int, int, void *);
 
 int			 deflate_caller(int sourcefd, deflated_handler deflated_handler, void *darg,
 			     inflated_handler inflated_handler, void *arg);
-int			 deflate_caller_sized(int sourcefd, deflated_handler deflated_handler,
+int			 zlib_deflate_caller_sized(int sourcefd,
+			     deflated_handler deflated_handler,
 			     void *darg, inflated_handler inflated_handler, void *arg,
 			     unsigned long expected);
 unsigned char		*write_cb(unsigned char *buf, int size, int __unused deflate_bytes, void *arg);

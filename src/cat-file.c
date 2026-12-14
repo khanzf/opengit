@@ -121,7 +121,12 @@ cat_loose_object_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 static void
 print_tree(char *mode, uint8_t type, char *sha, char *filename, void *args)
 {
-	printf("%06d %s %s\t%s\n", atoi(mode), object_type_name(type), sha, filename);
+	char *quoted = common_quote_path(filename);
+
+	/* Quoted as git prints it: a name may hold control characters */
+	printf("%06d %s %s\t%s\n", atoi(mode), common_object_type_name(type),
+	    sha, quoted);
+	free(quoted);
 }
 
 /* Print out content of pack objects */
@@ -136,8 +141,8 @@ print_content(int packfd, struct objectinfo *objectinfo, char *sha)
 		writer_args.fd = STDOUT_FILENO;
 		writer_args.sent = 0;
 		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		deflate_caller_sized(packfd, NULL, NULL, write_cb, &writer_args,
-		    objectinfo->psize);
+		zlib_deflate_caller_sized(packfd, NULL, NULL, write_cb,
+		    &writer_args, objectinfo->psize);
 	}
 	else {
 		pack_delta_content(packfd, objectinfo, NULL);
@@ -157,7 +162,7 @@ print_size(int packfd, struct objectinfo *objectinfo)
 		decompressed_object.data = NULL;
 		decompressed_object.deflated_size = 0;
 		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
+		zlib_deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
 		    &decompressed_object, objectinfo->psize);
 		printf("%lu\n", decompressed_object.size);
 		free(decompressed_object.data);

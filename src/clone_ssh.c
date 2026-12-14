@@ -27,6 +27,7 @@
 
 #include <sys/param.h>
 #include <assert.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,10 +105,7 @@ setup_connection(struct clone_handler *chandler)
 	size_t len;
 	pid_t pid;
 
-	/*
-	 * ssh hands the command to the remote shell, so quote the path in
-	 * single quotes as git does, each ' becoming '\''.
-	 */
+	/* Quote the path for the remote shell, as git does */
 	len = strlen("git-upload-pack ''") + 1;
 	for (s = conn_ssh->ssh_path; *s; s++)
 		len += (*s == '\'') ? 4 : 1;
@@ -135,10 +133,7 @@ setup_connection(struct clone_handler *chandler)
 		goto out;
 
 	if (pid == 0) {
-		/*
-		 * The child keeps the user's stderr, so that ssh's own messages
-		 * (host key prompts, authentication failures) are seen.
-		 */
+		/* Keep stderr, for ssh's prompts and errors */
 		if (dup2(filedes1[0], STDIN_FILENO) == -1 ||
 		    dup2(filedes2[1], STDOUT_FILENO) == -1)
 			_exit(127);
@@ -178,10 +173,7 @@ out:
 	exit(128);
 }
 
-/*
- * funopen(3) read function: hands out data from conn_ssh->buf, refilling it
- * from the ssh pipe once it has all been used.
- */
+/* funopen(3) read function, refilling conn_ssh->buf from the pipe */
 static int
 ssh_readfn(void *v, char *buf, int len)
 {
@@ -192,9 +184,19 @@ ssh_readfn(void *v, char *buf, int len)
 		return (0);
 
 	if (conn_ssh->buf == NULL || conn_ssh->bpos >= conn_ssh->bsize) {
+		struct pollfd pfd;
+
 		conn_ssh->buf = realloc(conn_ssh->buf, len);
 		if (conn_ssh->buf == NULL)
 			return (-1);
+		/* A server that sends nothing for this long is given up on */
+		pfd.fd = conn_ssh->in;
+		pfd.events = POLLIN;
+		if (poll(&pfd, 1, CLONE_STALL_TIMEOUT * 1000) == 0) {
+			fprintf(stderr, "fatal: the remote end sent nothing for %d "
+			    "seconds\n", CLONE_STALL_TIMEOUT);
+			exit(128);
+		}
 		b = read(conn_ssh->in, conn_ssh->buf, len);
 		if (b <= 0) {
 			/* EOF (0) or error (-1) */
@@ -244,6 +246,24 @@ FILE *
 ssh_get_pack_stream(struct clone_handler *chandler, char *content)
 {
 	struct conn_ssh *conn_ssh = chandler->conn_data;
-	write(conn_ssh->out, content, strlen(content));
-	return fdopen(conn_ssh->in, "r");
+	size_t len = strlen(content), done = 0;
+	ssize_t w;
+	FILE *stream;
+
+	while (done < len) {
+		w = write(conn_ssh->out, content + done, len - done);
+		if (w <= 0) {
+			fprintf(stderr, "fatal: unable to write to remote: %s\n",
+			    strerror(errno));
+			exit(128);
+		}
+		done += w;
+	}
+	/* Read through ssh_readfn, for its timeout and any data it holds */
+	stream = funopen(conn_ssh, ssh_readfn, ssh_writefn, NULL, NULL);
+	if (stream == NULL) {
+		fprintf(stderr, "Failed to open stream, exiting.\n");
+		exit(128);
+	}
+	return (stream);
 }

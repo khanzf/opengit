@@ -76,11 +76,7 @@ static struct clone_handler *default_handler = NULL;
 /* Set while a clone is in progress: removed if the clone fails */
 static char *clone_cleanup_dir = NULL;
 
-/*
- * Description: Removes a partially created clone, like git does when a clone
- * fails. Registered with atexit(3), as most errors exit(3) from deep inside
- * the library. FTS_PHYSICAL: symlinks inside the clone are never followed.
- */
+/* Description: Removes a failed, partial clone, as git does (atexit(3)) */
 static void
 clone_cleanup(void)
 {
@@ -184,14 +180,11 @@ populate_symrefs(char *repodir, struct smart_head *smart_head)
 	struct symref *ref;
 	FILE *symfile;
 
-	/*
-	 * HEAD -> refs/heads/master. Only HEAD is written, to a fixed path:
-	 * a name from the server never becomes a file name here.
-	 */
+	/* Only HEAD is written: server names never become file names */
 	STAILQ_FOREACH(ref, &smart_head->symrefs, link) {
 		if (strcmp(ref->symbol, "HEAD") != 0 ||
 		    strncmp(ref->path, "refs/heads/", 11) != 0 ||
-		    !ref_name_valid(ref->path))
+		    !common_ref_name_valid(ref->path))
 			continue;
 		snprintf(path, sizeof(path), "%s/.git/HEAD", repodir);
 		symfile = fopen(path, "w");
@@ -206,21 +199,16 @@ populate_symrefs(char *repodir, struct smart_head *smart_head)
 	}
 }
 
-/*
- * Description: Returns the branch name the remote HEAD points to, taken from
- * the symref=HEAD:refs/heads/<name> capability. Falls back to "master" if the
- * server did not advertise one, or advertised an invalid one: the name
- * becomes a path under .git/refs/heads and a config section.
- */
+/* Description: The remote HEAD's branch, or "master" if none is valid */
 static const char *
-head_branch_name(struct smart_head *smart_head)
+clone_head_branch_name(struct smart_head *smart_head)
 {
 	struct symref *ref;
 
 	STAILQ_FOREACH(ref, &smart_head->symrefs, link) {
 		if (strcmp(ref->symbol, "HEAD") == 0 &&
 		    strncmp(ref->path, "refs/heads/", 11) == 0 &&
-		    ref_name_valid(ref->path))
+		    common_ref_name_valid(ref->path))
 			return (ref->path + 11);
 	}
 
@@ -272,16 +260,7 @@ clone_initial_config(char *uri, char *repodir, const char *branchname)
 	close(fd);
 }
 
-/*
- * Description: Used to loop through each tree object and iteratively
- * through each sub-tree object.
- * Handler for iterate_tree
- */
-/*
- * Description: Whether a tree entry's name is safe to create on disk. Like
- * git, refuse names that would leave the directory or touch .git, which a
- * malicious repository could otherwise use to write outside the clone.
- */
+/* Description: Whether a tree entry's name is safe to check out */
 static bool
 clone_valid_tree_name(const char *name)
 {
@@ -295,10 +274,8 @@ clone_valid_tree_name(const char *name)
 }
 
 /*
- * Description: Creates a directory of the work tree. One that already
- * exists is used only if it really is a directory: a tree may list a name
- * twice, first as a symlink to somewhere else and then as a directory, and
- * writing into the symlink would put files outside the clone.
+ * Description: Creates a work tree directory. An existing one must be a
+ * real directory, not a symlink a crafted tree put there.
  */
 static void
 clone_mkdir(const char *path)
@@ -313,11 +290,12 @@ clone_mkdir(const char *path)
 		return;
 	if (error == EEXIST) {
 		fprintf(stderr, "fatal: refusing to check out into %s: "
-		    "it exists and is not a directory\n", path);
+		    "it exists and is not a directory\n",
+		    common_quote_path(path));
 		exit(128);
 	}
-	fprintf(stderr, "fatal: unable to create %s: %s\n", path,
-	    strerror(error));
+	fprintf(stderr, "fatal: unable to create %s: %s\n",
+	    common_quote_path(path), strerror(error));
 	exit(128);
 }
 
@@ -336,15 +314,16 @@ generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *ar
 	int n;
 
 	if (!clone_valid_tree_name(filename)) {
-		fprintf(stderr, "fatal: refusing to check out invalid path '%s'\n",
-		    filename);
+		fprintf(stderr, "fatal: refusing to check out invalid path %s\n",
+		    common_quote_path(filename));
 		exit(128);
 	}
 	/* fn points into prefix, a PATH_MAX buffer */
 	n = snprintf(fn, PATH_MAX - (fn - prefix), "/%s", filename);
 	if (n < 0 || n >= PATH_MAX - (fn - prefix)) {
 		*fn = '\0';
-		fprintf(stderr, "fatal: path too long: %s/%s\n", prefix, filename);
+		fprintf(stderr, "fatal: path too long: %s/%s\n",
+		    common_quote_path(prefix), common_quote_path(filename));
 		exit(128);
 	}
 
@@ -373,8 +352,10 @@ generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *ar
 		}
 		link = strndup(link ? link : "", target.size);
 		if (link == NULL || symlink(link, buildpath) != 0) {
+			const char *why = strerror(errno);
+
 			fprintf(stderr, "fatal: unable to create symlink %s: %s\n",
-			    buildpath, strerror(errno));
+			    common_quote_path(buildpath), why);
 			exit(128);
 		}
 		free(link);
@@ -385,15 +366,16 @@ generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *ar
 		int buildfd;
 
 		/*
-		 * Git only records 644 or 755. O_EXCL: the clone is new, so a
-		 * file that is already there means a duplicate entry, and it
-		 * also refuses to write through a symlink.
+		 * O_EXCL
+		 * O_NOFOLLOW: refuse duplicate entries and symlinks
 		 */
 		buildfd = open(buildpath, O_CREAT|O_WRONLY|O_EXCL|O_NOFOLLOW,
 		    (lmode & 0111) ? 0755 : 0644);
 		if (buildfd == -1) {
-			fprintf(stderr, "fatal: unable to create %s: %s\n", buildpath,
-			    strerror(errno));
+			const char *why = strerror(errno);
+
+			fprintf(stderr, "fatal: unable to create %s: %s\n",
+			    common_quote_path(buildpath), why);
 			exit(128);
 		}
 		writer_args.fd = buildfd;
@@ -413,10 +395,7 @@ clone_generic_build_done(char **content, int content_length)
 	return (13); // Always the same length
 }
 
-/*
- * Only the capabilities argument is optional: the protocol sends them on the
- * first want line only.
- */
+/* Only the capabilities argument is optional: they go on the first want */
 static int
 clone_generic_build_want(char **content, int content_length,
     const char *capabilities, const char *sha)
@@ -444,11 +423,7 @@ clone_generic_build_want(char **content, int content_length,
 	return (len);
 }
 
-/*
- * Description: Whether a ref advertised by the server is cloned. Only
- * branches and tags are fetched, not server-specific refs such as GitHub's
- * refs/pull/N/head, and not the peeled "^{}" entries of annotated tags.
- */
+/* Description: Whether a ref is cloned: branches and tags, not peeled */
 static bool
 clone_wanted_ref(const struct ref *ref)
 {
@@ -569,11 +544,7 @@ again:
 	bool inservice = false;
 	size_t added = 0;
 
-	/*
-	 * Read the ref advertisement, packet by packet, until its flush.
-	 * The server decides how much it sends: refuse an absurd amount
-	 * rather than grow without limit.
-	 */
+	/* Read the ref advertisement up to its flush, with a size cap */
 	do {
 		/* Read the packet size: 4 hexadecimal digits */
 		r = fread(out, 1, PKTSIZELEN, stream);
@@ -712,7 +683,8 @@ write_refs_head_sha(struct smart_head *s_head, char *repodir,
 
 	/* The name becomes a path: it must be a valid branch name */
 	snprintf(headrefpath, PATH_MAX, "refs/heads/%s", branchname);
-	if (!ref_name_valid(headrefpath) || !sha_hex_valid(s_head->sha)) {
+	if (!common_ref_name_valid(headrefpath) ||
+	    !common_sha_hex_valid(s_head->sha)) {
 		fprintf(stderr, "fatal: invalid branch name or object name "
 		    "from remote\n");
 		exit(128);
@@ -859,10 +831,11 @@ clone_main(int argc, char *argv[])
 	if (!STAILQ_EMPTY(&smart_head.symrefs))
 		populate_symrefs(repodir, &smart_head);
 	/* Write the initial config file */
-	clone_initial_config(uri, repodir, head_branch_name(&smart_head));
+	clone_initial_config(uri, repodir, clone_head_branch_name(&smart_head));
 
 	/* Write the sha of the remote HEAD's branch */
-	write_refs_head_sha(&smart_head, repodir, head_branch_name(&smart_head));
+	write_refs_head_sha(&smart_head, repodir,
+	    clone_head_branch_name(&smart_head));
 
 	/* Retrieve the commit header and parse it out */
 	decompressed_object.data = NULL;
@@ -900,10 +873,8 @@ clone_main(int argc, char *argv[])
 
 	indexpath.current_position = 0;
 
-	treeleaf.ext_size = 0;
 	ITERATE_TREE(commitcontent.treesha, index_generate_treedata, &indexpath);
 
-	index_calculate_tree_ext_size(&treeleaf);
 
 	strlcpy(inodepath, dotgitpath, PATH_MAX);
 	strlcat(inodepath, "/index", PATH_MAX);

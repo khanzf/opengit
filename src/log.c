@@ -86,11 +86,7 @@ log_usage(int type)
 	exit(128);
 }
 
-/*
- * .mailmap support. git log applies the mailmap by default (log.mailmap),
- * so the author shown is the mapped one. Entries are kept as read; see
- * gitmailmap(5) for the four line forms.
- */
+/* Mailmap entries, applied by default as in git log; see gitmailmap(5) */
 struct mailmap_entry {
 	char	*old_name;	/* NULL: any name with old_email */
 	char	*old_email;
@@ -113,10 +109,7 @@ log_trimdup(const char *s, size_t len)
 	return (len > 0 ? strndup(s, len) : NULL);
 }
 
-/*
- * Parses "[name] <email>" at *p, advancing *p past the '>'.
- * Returns false if there is no <email>.
- */
+/* Parses "[name] <email>" at *p; false if there is no <email> */
 static bool
 log_mailmap_ident(const char **p, char **name, char **email, bool allow_empty)
 {
@@ -250,11 +243,7 @@ log_map_author(const char **name, const char **email)
 		*name = e->new_name;
 }
 
-/*
- * Abbreviated object names, as in "Merge: 85debd7 a249cdc". Like git, the
- * minimum length grows with the number of packed objects (at least 7), and
- * a name is lengthened until no other object shares its prefix.
- */
+/* Abbreviated names, lengthened until unique, at least 7 like git */
 static unsigned char *packed_shas;	/* Sorted, 20 bytes each */
 static size_t npacked_shas;
 static int abbrev_min = 7;
@@ -343,7 +332,7 @@ log_abbrev_len(const char *sha)
 
 	sha_str_to_bin_network((char *)sha, bin);
 
-	/* Neighbours in the sorted list share the longest prefixes */
+	/* Neighbors in the sorted list share the longest prefixes */
 	while (lo < hi) {
 		size_t mid = (lo + hi) / 2;
 
@@ -390,10 +379,7 @@ log_abbrev_len(const char *sha)
 	return (c > HASH_SIZE ? HASH_SIZE : c);
 }
 
-/*
- * Date in git's default format, in the author's own time zone:
- * "Fri Jan 19 04:26:13 2024 -0500"
- */
+/* Date in git's default format, in the author's time zone */
 static void
 log_format_date(time_t t, const char *tz, char *buf, size_t bufsize)
 {
@@ -417,10 +403,7 @@ log_format_date(time_t t, const char *tz, char *buf, size_t bufsize)
 	    tzval < 0 ? '-' : '+', labs(tzval));
 }
 
-/*
- * Display width of len bytes of UTF-8, or -1 if they are not valid UTF-8
- * or hold control characters (git then stops expanding tabs on the line).
- */
+/* Display width of UTF-8 text, or -1 if invalid or with control characters */
 static int
 log_utf8_width(const char *s, size_t len)
 {
@@ -473,11 +456,7 @@ log_rtrim_len(const char *s)
 	return (len);
 }
 
-/*
- * The message as git log prints it: leading and trailing blank lines
- * dropped, trailing whitespace trimmed, every line indented by 4 spaces
- * (blank ones too), and nothing at all for an empty message.
- */
+/* Prints the message as git log does, indented by 4 spaces */
 static void
 log_print_message(struct commitcontent *commitcontent)
 {
@@ -508,7 +487,7 @@ log_print_commit(struct commitcontent *commitcontent)
 	const char *email = commitcontent->author_email;
 	char datestr[64];
 
-	/* git's colour for the commit line is yellow, reset with \e[m */
+	/* git's color for the commit line is yellow, reset with \e[m */
 	printf("%scommit %s%s\n", color ? "\033[33m" : "",
 	    commitcontent->commitsha, color ? "\033[m" : "");
 
@@ -541,10 +520,7 @@ log_is_sha(const char *str)
 	return (strspn(str, "0123456789abcdef") >= HASH_SIZE);
 }
 
-/*
- * Reads a small file such as HEAD or a loose ref into buf, NUL-terminated
- * with the trailing newline removed. Returns false if it cannot be read.
- */
+/* Reads a small file such as HEAD into buf, without its newline */
 static bool
 log_read_line(const char *path, char *buf, size_t bufsize)
 {
@@ -635,11 +611,7 @@ log_get_start_sha(struct logarg *logarg)
 	exit(128);
 }
 
-/*
- * The walk. Like git log without other options: start at HEAD, always show
- * the queued commit with the newest committer date, and queue each parent
- * the first time it is seen. Commits with equal dates keep queue order.
- */
+/* Commit queue: newest committer date first, as git log walks */
 struct log_commit {
 	char			 sha[HASH_SIZE + 1];
 	time_t			 date;		/* Committer date */
@@ -802,14 +774,11 @@ log_main(int argc, char *argv[])
 
 	argc--; argv++;
 
-	/* git's default colour is "auto": only on a terminal, never for dumb */
+	/* git's default color is "auto": only on a terminal, never for dumb */
 	term = getenv("TERM");
 	color = isatty(STDOUT_FILENO) && !(term && strcmp(term, "dumb") == 0);
 
-	/*
-	 * "-<n>" (e.g. -3) is a count, which getopt_long(3) cannot express:
-	 * take those out first. Stop at "--".
-	 */
+	/* Take out "-<n>" counts, which getopt_long(3) cannot parse */
 	for (i = j = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--") == 0) {
 			while (i < argc)

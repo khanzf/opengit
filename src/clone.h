@@ -29,6 +29,11 @@
 #ifndef __CLONE_H__
 #define __CLONE_H__
 
+/* Seconds without data before a clone gives up */
+#ifndef CLONE_STALL_TIMEOUT
+#define CLONE_STALL_TIMEOUT	300
+#endif
+
 #include <sys/queue.h>
 #include "lib/common.h"
 #include "lib/protocol.h"
