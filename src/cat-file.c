@@ -46,6 +46,7 @@
 #include "lib/loose.h"
 #include "lib/pack.h"
 #include "lib/ini.h"
+#include "lib/ref.h"
 #include "cat-file.h"
 
 static struct option long_options[] =
@@ -224,21 +225,13 @@ cat_file_get_content(char *sha_str, uint8_t flags)
 	}
 }
 
-/* Returns true if str is a full 40-character hexadecimal object name */
-static bool
-cat_file_valid_sha(const char *str)
-{
-	if (str == NULL || strlen(str) != HASH_SIZE)
-		return (false);
-	return (strspn(str, "0123456789abcdef") == HASH_SIZE);
-}
-
 int
 cat_file_main(int argc, char *argv[])
 {
 	int ret = 0;
 	int ch;
 	char *sha_str = NULL;
+	char sha[HASH_SIZE + 1];
 	uint8_t flags = 0;
 
 	argc--; argv++;
@@ -264,15 +257,25 @@ cat_file_main(int argc, char *argv[])
 
 	if (flags == 0)
 		cat_file_usage(EXIT_INVALID_COMMAND);
-	/* Refs such as HEAD are not resolved, only full object names */
-	if (!cat_file_valid_sha(sha_str)) {
-		fprintf(stderr, "fatal: Not a valid object name %s\n",
-		    sha_str ? sha_str : "");
-		exit(128);
-	}
 
 	if (git_repository_path() != 0) {
 		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git\n");
+		exit(128);
+	}
+
+	/* A full or short object ID, or a ref */
+	if (!ref_resolve(sha_str, sha)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", sha_str);
+		exit(128);
+	}
+	/* A full object ID is taken as is, so it may not exist */
+	if (!ref_object_exists(sha)) {
+		if (flags == CAT_FILE_PRINT)
+			fprintf(stderr, "fatal: Not a valid object name %s\n",
+			    sha_str);
+		else
+			fprintf(stderr, "fatal: ogit cat-file: could not get "
+			    "object info\n");
 		exit(128);
 	}
 
@@ -280,7 +283,7 @@ cat_file_main(int argc, char *argv[])
 		case CAT_FILE_PRINT:
 		case CAT_FILE_TYPE:
 		case CAT_FILE_SIZE:
-			cat_file_get_content(sha_str, flags);
+			cat_file_get_content(sha, flags);
 	}
 
 	return (ret);

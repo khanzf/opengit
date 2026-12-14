@@ -26,6 +26,7 @@
  */
 
 
+#include <dirent.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -121,6 +122,37 @@ loose_content_handler(char *sha, inflated_handler inflated_handler, void *iarg)
 		loose_corrupt(sha);
 
 	return (0);
+}
+
+/* Pass each loose object whose name starts with hex (len >= 2) to cb */
+void
+loose_find_prefix(const char *hex, size_t len,
+    void (*cb)(const unsigned char *, void *), void *arg)
+{
+	char dir[PATH_MAX], name[HASH_SIZE + 1];
+	unsigned char bin[20];
+	struct dirent *de;
+	DIR *d;
+
+	if (len < 2 || len > HASH_SIZE)
+		return;
+	snprintf(dir, sizeof(dir), "%s/objects/%.2s", dotgitpath, hex);
+	d = opendir(dir);
+	if (d == NULL)
+		return;
+	/* objects/xx/ holds the other 38 hexadecimal digits of each name */
+	while ((de = readdir(d)) != NULL) {
+		if (strlen(de->d_name) != HASH_SIZE - 2 ||
+		    strspn(de->d_name, "0123456789abcdef") != HASH_SIZE - 2 ||
+		    strncmp(de->d_name, hex + 2, len - 2) != 0)
+			continue;
+		memcpy(name, hex, 2);
+		memcpy(name + 2, de->d_name, HASH_SIZE - 2);
+		name[HASH_SIZE] = '\0';
+		sha_str_to_bin_network(name, bin);
+		cb(bin, arg);
+	}
+	closedir(d);
 }
 
 /*

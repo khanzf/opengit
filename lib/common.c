@@ -446,6 +446,21 @@ common_sha_hex_valid(const char *str)
 	    strspn(str, "0123456789abcdef") == HASH_SIZE);
 }
 
+/* Whether the 20-byte sha starts with the len lowercase hexadecimal digits */
+bool
+common_sha_has_prefix(const unsigned char *sha, const char *hex, size_t len)
+{
+	static const char digits[] = "0123456789abcdef";
+	int nibble;
+
+	for (size_t i = 0; i < len && i < HASH_SIZE; i++) {
+		nibble = i % 2 == 0 ? sha[i / 2] >> 4 : sha[i / 2] & 0x0f;
+		if (digits[nibble] != hex[i])
+			return (false);
+	}
+	return (true);
+}
+
 /* Whether name is a valid ref under refs/, per git check-ref-format */
 bool
 common_ref_name_valid(const char *name)

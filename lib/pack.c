@@ -1237,6 +1237,50 @@ pack_cache_find(const uint8_t *sha_bin, struct pack_cache **found)
 	return (-1);
 }
 
+/* Pass each packed object whose name starts with hex (len >= 2) to cb */
+void
+pack_find_prefix(const char *hex, size_t len,
+    void (*cb)(const unsigned char *, void *), void *arg)
+{
+	const unsigned char *names;
+	struct fan *fans;
+	size_t lo, hi, n;
+	unsigned int first;
+
+	if (len < 2 || sscanf(hex, "%2x", &first) != 1 || first > 0xff)
+		return;
+	pack_cache_scan();
+	for (int i = 0; i < pack_cache_count; i++) {
+		/* pack_cache_open checked the size, check the header */
+		if (memcmp(pack_cache[i].idxmap, "\377tOc\0\0\0\2", 8) != 0)
+			continue;
+		fans = (struct fan *)(pack_cache[i].idxmap + 8);
+		names = pack_cache[i].idxmap + 8 + sizeof(struct fan);
+		n = ntohl(fans->count[255]);
+		/* The fan-out gives the names starting with that first byte */
+		lo = first == 0 ? 0 : ntohl(fans->count[first - 1]);
+		hi = ntohl(fans->count[first]);
+		if (hi > n)
+			hi = n;
+		for (size_t j = lo; j < hi; j++)
+			if (common_sha_has_prefix(names + j * 20, hex, len))
+				cb(names + j * 20, arg);
+	}
+}
+
+/* Number of objects in the repository's packs, as git counts for abbrev */
+unsigned long
+pack_count_objects(void)
+{
+	unsigned long count = 0;
+
+	pack_cache_scan();
+	for (int i = 0; i < pack_cache_count; i++)
+		count += ntohl(((struct fan *)
+		    (pack_cache[i].idxmap + 8))->count[255]);
+	return (count);
+}
+
 /* Offset of an object and the pack holding it, or -1 if it is not packed */
 static off_t
 pack_lookup(const char *sha_str, struct pack_cache **found)

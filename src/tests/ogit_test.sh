@@ -56,7 +56,7 @@ log_body()
 	atf_check -x "head -2 ${wrkdir}/.log | tail -1 | grep -qe '^Author:'"
 	atf_check -x "head -3 ${wrkdir}/.log | tail -1 | grep -qEe '^Date:.+[+-][0-9]{4}$'"
 	atf_check -x "head -4 ${wrkdir}/.log | tail -1 | grep -qe '^$'"
-	atf_check -x "grep -q '^Initial Commit.$\$' ${wrkdir}/.log"
+	atf_check -x "grep -q '^    Initial Commit.$\$' ${wrkdir}/.log"
 	atf_check_equal "${lines}" "5"
 
 	touch foo

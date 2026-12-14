@@ -142,6 +142,8 @@ void			sha_bin_to_str(uint8_t *bin, char *str);
 void			sha_str_to_bin_network(char *str, uint8_t *bin);
 const char		*common_object_type_name(int type);
 bool			common_sha_hex_valid(const char *str);
+bool			common_sha_has_prefix(const unsigned char *sha,
+			    const char *hex, size_t len);
 bool			common_ref_name_valid(const char *name);
 char			*common_quote_path(const char *name);
 void			parse_commitcontent(struct commitcontent *commitcontent, char *header,
