@@ -34,7 +34,7 @@
 #define EXIT_SUCCESS		0	/* Success */
 #define EXIT_INVALID_COMMAND	129	/* Invalid command */
 
-/* Largest object ogit holds in memory; sizes come from the network */
+/* Largest object ogit holds in memory, since sizes come from the network */
 #define OGIT_MAX_OBJECT_SIZE	(1UL << 30)
 
 /* Portability */

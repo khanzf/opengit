@@ -56,8 +56,8 @@ static struct option long_options[] =
 static int
 hash_object_usage(int type)
 {
-	fprintf(stderr, "usage: git hash-object [-t <type>] [-w] [--path=<file> | --no-filters] [--stdin] [--] <file>...\n");
-	fprintf(stderr, "   or: git hash-object  --stdin-paths\n");
+	fprintf(stderr, "usage: ogit hash-object [-t <type>] [-w] [--path=<file> | --no-filters] [--stdin] [--] <file>...\n");
+	fprintf(stderr, "   or: ogit hash-object  --stdin-paths\n");
 	fprintf(stderr, "\n");
 	fprintf(stderr, "    -t <type>\t\tobject type\n");
 	fprintf(stderr, "    -w\t\t\twrite the object into the object database\n");

@@ -39,7 +39,7 @@
 #include "common.h"
 #include "index.h"
 
-/* Writes all of data; a failed or short write is fatal */
+/* Write all of data or die */
 static void
 index_write_all(int fd, const void *data, size_t len)
 {
@@ -76,7 +76,7 @@ index_tree_corrupt(void)
 	exit(128);
 }
 
-/* Reads a decimal count and the byte term; only entry counts may be -1 */
+/* Read a decimal count and the byte term. Only entry counts may be -1 */
 static int
 index_tree_count(const unsigned char *indexmap, off_t *offset, off_t end,
     char term, bool allow_minus_one)
@@ -112,7 +112,7 @@ index_tree_count(const unsigned char *indexmap, off_t *offset, off_t end,
  * Description: Captures the cache tree data
  * The data runs from *offset to end, starting right after the root entry's
  * empty path and its NUL. Each entry is "<entries> <subtrees>\n" and, unless
- * <entries> is -1 (an invalidated entry), a 20-byte sha; each subtree entry
+ * <entries> is -1 (an invalidated entry), a 20-byte sha. Each subtree entry
  * is preceded by its path and a NUL.
  * ToFree: Requires treeleaf->subtree to be freed
  */
@@ -358,7 +358,7 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 	}
 }
 
-/* One TREE entry as git writes it; with ctx NULL it only measures */
+/* Write one TREE entry as git does, or only measure it if ctx is NULL */
 static size_t
 index_tree_entry_out(SHA1_CTX *ctx, int fd, const char *path, int entries,
     int subtrees, const uint8_t *sha)

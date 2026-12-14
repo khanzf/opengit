@@ -29,6 +29,7 @@
 #define PACK_H
 
 #include <sys/types.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <zlib.h>
 #include "common.h"
@@ -145,6 +146,12 @@ void		 pack_write_64bit_table(int idxfd,
 		     struct index_entry *index_entry, SHA1_CTX *idxctx);
 void		 write_checksums(int idxfd, struct packfileinfo *packfileinfo, SHA1_CTX *idxctx);
 void		 pack_build_index(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
+int		 pack_mkstemp(const char *path, const char *template, char *tmp,
+		     size_t len, bool umasked);
+void		 pack_rename(const char *from, const char *to);
+void		 pack_write_index_files(struct packfileinfo *packfileinfo,
+		     struct index_entry *index_entry, SHA1_CTX *idxctx,
+		     const char *idxpath, const char *revpath, bool umasked);
 int		 sortindexentry(const void *a, const void *b);
 int		 read_sha_update(void *buf, size_t count, void *arg);
 void		 pack_content_handler(char *sha, packhandler packhandler, void *args);

@@ -182,7 +182,7 @@ clone_prepare_dir(const char *dir)
 static void
 clone_usage(FILE *fp)
 {
-	fprintf(fp, "usage: git clone [--] <repo> [<dir>]\n");
+	fprintf(fp, "usage: ogit clone [--] <repo> [<dir>]\n");
 }
 
 static struct option long_options[] =
@@ -566,26 +566,21 @@ clone_generic(struct clone_handler *chandler, char *repodir,
 	struct smart_head *smart_head)
 {
 	int packfd;
-	int idxfd;
 	struct packfileinfo packfileinfo;
 	struct index_entry *index_entry;
-	char path[PATH_MAX];
-	char srcpath[PATH_MAX];
-	int ret;
+	char path[PATH_MAX], packtmp[PATH_MAX];
+	char packpath[PATH_MAX], idxpath[PATH_MAX], revpath[PATH_MAX];
+	int len, ret;
 	FILE *stream;
 	char *response;
 	char *newpath;
 	SHA1_CTX packctx;
 	SHA1_CTX idxctx;
 
-	strlcpy(path, dotgitpath, PATH_MAX);
-
-	strlcat(path, "objects/pack/_tmp.pack", PATH_MAX);
-	packfd = open(path, O_RDWR | O_CREAT, 0660);
-	if (packfd == -1) {
-		fprintf(stderr, "1 Unable to open file %s.\n", path);
-		exit(-1);
-	}
+	/* Downloaded under a temporary name, as git does, then named */
+	snprintf(path, PATH_MAX, "%sobjects/pack/", dotgitpath);
+	packfd = pack_mkstemp(path, "tmp_pack_XXXXXX", packtmp,
+	    sizeof(packtmp), true);
 again:
 	response = NULL;
 	stream = chandler->run_service(chandler, "git-upload-pack");
@@ -706,41 +701,32 @@ again:
 	/* Index every object, checking the pack against its checksum */
 	index_entry = pack_index_objects(packfd, &packfileinfo, &packctx,
 	    &idxctx);
-	close(packfd);
+	if (fsync(packfd) == -1 || close(packfd) == -1) {
+		fprintf(stderr, "fatal: unable to write %s: %s\n", packtmp,
+		    strerror(errno));
+		exit(128);
+	}
 
 	/* Sort the index entry */
 	qsort(index_entry, packfileinfo.nobjects, sizeof(struct index_entry),
 	    sortindexentry);
 
-	strlcpy(path, dotgitpath, PATH_MAX);
-	strlcat(path, "objects/pack/_tmp.idx", PATH_MAX);
-	idxfd = open(path, O_RDWR | O_CREAT, 0660);
-	if (idxfd == -1) {
-		fprintf(stderr, "Unable to open packout.idx for writing.\n");
-		ret = -1;
-		goto out;
+	/* pack-<checksum>.pack, .rev and .idx, named and ordered as git does */
+	len = snprintf(path, PATH_MAX, "%sobjects/pack/pack-", dotgitpath);
+	for (int x = 0; x < 20 && len < PATH_MAX; x++)
+		len += snprintf(path + len, PATH_MAX - len, "%02x",
+		    packfileinfo.sha[x]);
+	if (len + 5 >= PATH_MAX) {
+		fprintf(stderr, "fatal: path too long: %s\n", path);
+		exit(128);
 	}
-
-	pack_build_index(idxfd, &packfileinfo, index_entry, &idxctx);
+	snprintf(packpath, PATH_MAX, "%s.pack", path);
+	snprintf(idxpath, PATH_MAX, "%s.idx", path);
+	snprintf(revpath, PATH_MAX, "%s.rev", path);
+	pack_rename(packtmp, packpath);
+	pack_write_index_files(&packfileinfo, index_entry, &idxctx, idxpath,
+	    revpath, true);
 	free(index_entry);
-	close(idxfd);
-
-	char *suffix = path;
-	strncpy(path, dotgitpath, PATH_MAX);
-	suffix += strlcat(path, "objects/pack/pack-", PATH_MAX);
-	for(int x=0;x<20;x++)
-		snprintf(suffix+(x*2), 3, "%02x", packfileinfo.sha[x]);
-
-	/* Rename pack and index files */
-	strlcat(suffix, ".pack", PATH_MAX);
-
-	strncpy(srcpath, dotgitpath, PATH_MAX);
-	strlcat(srcpath, "objects/pack/_tmp.pack", PATH_MAX);
-	rename(srcpath, path);
-
-	strlcpy(srcpath+strlen(srcpath)-4, "idx", 4);
-	strlcpy(path+strlen(path)-4, "idx", 4);
-	rename(srcpath, path);
 	ret = 0;
 out:
 	return (ret);
@@ -838,7 +824,7 @@ clone_main(int argc, char *argv[])
 			clone_usage(stderr);
 			return (129);
 		}
-	/* Skip the options, and a "--"; argv[0] stays the command name */
+	/* Skip the options and a "--", keeping argv[0] as the command name */
 	argc -= optind - 1;
 	argv += optind - 1;
 

@@ -83,7 +83,7 @@ parse_color_opt(const char *optarg)
 void
 usage()
 {
-	printf("usage: git <command> [<args>]\n\n");
+	printf("usage: ogit <command> [<args>]\n\n");
 	printf("These are common OpenGit commands used in various situations:\n\n");
 	printf("start a working area\n");
 	printf("   clone         Clone a repository into a new directory\n");

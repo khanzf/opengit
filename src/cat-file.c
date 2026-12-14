@@ -56,7 +56,7 @@ static struct option long_options[] =
 int
 cat_file_usage(int type)
 {
-	fprintf(stderr, "usage: git cat-file (-t [--allow-unknown-type] | -s [--allow-unknown-type] | -e | -p | <type> | --textconv | --filters) [--path=<path>] <object>\n");
+	fprintf(stderr, "usage: ogit cat-file (-t [--allow-unknown-type] | -s [--allow-unknown-type] | -e | -p | <type> | --textconv | --filters) [--path=<path>] <object>\n");
 	fprintf(stderr, "\n");
 	exit(type);
 }

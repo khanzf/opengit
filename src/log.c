@@ -56,7 +56,7 @@
 #include "log.h"
 #include "ogit.h"
 
-/* -n <n>, --max-count=<n> or -<n>; negative means no limit, as in git */
+/* -n <n>, --max-count=<n> or -<n>. Negative means no limit, as in git */
 static long limit = -1;
 
 #define OPT_NO_COLOR	256
@@ -72,8 +72,8 @@ static struct option long_options[] =
 void
 log_usage(int type)
 {
-	fprintf(stderr, "usage: git log [<options>] [<revision-range>] [[--] <path>...]\n");
-	fprintf(stderr, "   or: git show [<options>] <object>...\n\n");
+	fprintf(stderr, "usage: ogit log [<options>] [<revision-range>] [[--] <path>...]\n");
+	fprintf(stderr, "   or: ogit show [<options>] <object>...\n\n");
 	fprintf(stderr, "    -q, --quiet           suppress diff output\n");
 	fprintf(stderr, "    --source              show source\n");
 	fprintf(stderr, "    --use-mailmap         Use mail map file\n");
@@ -86,7 +86,7 @@ log_usage(int type)
 	exit(128);
 }
 
-/* Mailmap entries, applied by default as in git log; see gitmailmap(5) */
+/* Mailmap entries, applied by default as in git log (see gitmailmap(5)) */
 struct mailmap_entry {
 	char	*old_name;	/* NULL: any name with old_email */
 	char	*old_email;
@@ -109,7 +109,7 @@ log_trimdup(const char *s, size_t len)
 	return (len > 0 ? strndup(s, len) : NULL);
 }
 
-/* Parses "[name] <email>" at *p; false if there is no <email> */
+/* Parse "[name] <email>" at *p, return false if there is no <email> */
 static bool
 log_mailmap_ident(const char **p, char **name, char **email, bool allow_empty)
 {
@@ -228,7 +228,7 @@ log_read_mailmap(void)
 	free(line);
 }
 
-/* Maps *name and *email through the mailmap; the results are not to be freed */
+/* Map *name and *email through the mailmap, do not free the results */
 static void
 log_map_author(const char **name, const char **email)
 {
@@ -556,7 +556,7 @@ log_packed_ref(const char *ref, char *sha)
 	fp = fopen(path, "r");
 	if (fp == NULL)
 		return (false);
-	/* Lines are "<sha> <ref>"; '#' starts a comment, '^' a peeled tag */
+	/* Lines are "<sha> <ref>", '#' starts a comment and '^' a peeled tag */
 	while (getline(&line, &linecap, fp) != -1) {
 		line[strcspn(line, "\r\n")] = '\0';
 		if (!log_is_sha(line) || line[HASH_SIZE] != ' ')

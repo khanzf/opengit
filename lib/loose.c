@@ -126,7 +126,7 @@ loose_content_handler(char *sha, inflated_handler inflated_handler, void *iarg)
 /*
  * Description: Recover lose object headers
  * A loose object starts with "<type> <size>\0". Returns the length of that
- * header, never more than size; anything malformed is OBJ_UNKNOWN with a
+ * header, never more than size. Anything malformed is OBJ_UNKNOWN with a
  * length of 0.
  */
 int

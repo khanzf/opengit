@@ -51,7 +51,7 @@ static struct option long_options[] =
 int
 update_index_usage(int type)
 {
-	fprintf(stderr, "usage: git update-index [<options>] [--] [<file>...]\n");
+	fprintf(stderr, "usage: ogit update-index [<options>] [--] [<file>...]\n");
 	return (0);
 }
 
@@ -63,7 +63,7 @@ update_index_open_index(FILE **indexptr)
 	snprintf(indexpath, sizeof(indexpath), "%s/index", dotgitpath);
 	printf("File: %s\n", indexpath);
 
-	/* "rw" is not a valid fopen(3) mode; the index is only read here */
+	/* The index is only read here, and "rw" is not a valid fopen(3) mode */
 	*indexptr = fopen(indexpath, "r");
 	if (*indexptr == NULL) {
 		fprintf(stderr, "Unable to open %s: %s\n", indexpath,

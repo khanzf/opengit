@@ -48,6 +48,9 @@
 #include "common.h"
 #include "ini.h"
 
+/* Set by a short sha_write(), checked by pack_write_index_files() */
+static int pack_write_errno;
+
 /*
  * This function is a wrapper for write(1) and also updates
  * a SHA context the data
@@ -55,8 +58,14 @@
 ssize_t
 sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx)
 {
+	ssize_t w;
+
 	SHA1_Update(idxctx, buf, nbytes);
-	return (write(fd, buf, nbytes));
+	w = write(fd, buf, nbytes);
+	/* Noted for pack_write_index_files(), which checks it */
+	if (w != (ssize_t)nbytes && pack_write_errno == 0)
+		pack_write_errno = (w == -1) ? errno : EIO;
+	return (w);
 }
 
 void
@@ -71,6 +80,7 @@ write_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
 	else {
 		pack_delta_content(packfd, objectinfo, NULL);
 		write(writer_args->fd, objectinfo->data, objectinfo->isize);
+
 		free(objectinfo->data);
 		free(objectinfo->deltas);
 	}
@@ -349,6 +359,7 @@ pack_delta_digest(struct objectinfo *objectinfo, unsigned char *digest)
 	SHA1_Update(&ctx, hdr, hdrlen);
 	SHA1_Update(&ctx, objectinfo->data, objectinfo->isize);
 	SHA1_Final(digest, &ctx);
+
 	/* Both are allocated in pack_delta_content */
 	free(objectinfo->data);
 	free(objectinfo->deltas);
@@ -361,7 +372,7 @@ pack_count_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 	return (buf);
 }
 
-/* Reads past a delta's data, for the pack's SHA and its crc; returns its end */
+/* Read past a delta's data for the pack's SHA and crc, return its end */
 static off_t
 pack_skip_delta(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 {
@@ -426,6 +437,7 @@ pack_resolve_deferred(int packfd, struct pack_resolver *r)
 				queue[tail++] = next;
 		}
 	}
+
 	free(queue);
 
 	/* A base that is not in the pack: a thin pack, or a corrupt one */
@@ -504,6 +516,7 @@ pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo
 
 	if (r.ndeferred > 0)
 		pack_resolve_deferred(packfd, &r);
+
 	free(r.nodes);
 	free(r.deferred);
 	return (offset);
@@ -630,6 +643,156 @@ pack_build_index(int idxfd, struct packfileinfo *packfileinfo,
 }
 
 /*
+ * The .idx and .rev files are written as git writes them: each to a
+ * temporary file beside it, made read-only, then renamed into place.
+ */
+
+/*
+ * Makes <dir of path>/<template> with mkstemp(3), read-only as git makes
+ * it: 0444, less the umask when umasked is set (clone, not index-pack).
+ */
+int
+pack_mkstemp(const char *path, const char *template, char *tmp, size_t len,
+    bool umasked)
+{
+	const char *slash;
+	mode_t mask;
+	int fd;
+
+	slash = strrchr(path, '/');
+	if (snprintf(tmp, len, "%.*s%s", slash ? (int)(slash - path + 1) : 0,
+	    path, template) >= (int)len) {
+		fprintf(stderr, "fatal: path too long: %s\n", path);
+		exit(128);
+	}
+	fd = mkstemp(tmp);
+	if (fd == -1) {
+		fprintf(stderr, "fatal: unable to create temporary file "
+		    "%s: %s\n", tmp, strerror(errno));
+		exit(128);
+	}
+	/* The fd stays writable */
+	mask = umask(0);
+	umask(mask);
+	(void)fchmod(fd, umasked ? 0444 & ~mask : 0444);
+	return (fd);
+}
+
+/* Rename a finished temporary file, or remove it and die */
+void
+pack_rename(const char *from, const char *to)
+{
+	if (rename(from, to) == -1) {
+		fprintf(stderr, "fatal: unable to rename %s to %s: %s\n", from,
+		    to, strerror(errno));
+		(void)unlink(from);
+		exit(128);
+	}
+}
+
+struct pack_rev_pos {
+	off_t		offset;
+	uint32_t	pos;		/* Its place in the .idx */
+};
+
+static int
+pack_rev_cmp(const void *a, const void *b)
+{
+	off_t x = ((const struct pack_rev_pos *)a)->offset;
+	off_t y = ((const struct pack_rev_pos *)b)->offset;
+
+	return ((x > y) - (x < y));
+}
+
+/*
+ * The reverse index: "RIDX", version 1, SHA-1, then the .idx position of
+ * each object in pack order, the pack's checksum and a checksum of it all.
+ */
+static void
+pack_write_rev(int fd, struct packfileinfo *packfileinfo,
+    struct index_entry *index_entry)
+{
+	struct pack_rev_pos *order;
+	uint32_t *table, hdr[3];
+	unsigned char sum[20];
+	SHA1_CTX ctx;
+	int n = packfileinfo->nobjects;
+
+	order = reallocarray(NULL, n > 0 ? n : 1, sizeof(*order));
+	table = reallocarray(NULL, n > 0 ? n : 1, sizeof(*table));
+	if (order == NULL || table == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	for (int i = 0; i < n; i++) {
+		order[i].offset = index_entry[i].offset;
+		order[i].pos = i;
+	}
+	qsort(order, n, sizeof(*order), pack_rev_cmp);
+	for (int i = 0; i < n; i++)
+		table[i] = htonl(order[i].pos);
+
+	SHA1_Init(&ctx);
+	memcpy(hdr, "RIDX", 4);
+	hdr[1] = htonl(1);
+	hdr[2] = htonl(1);
+	sha_write(fd, hdr, sizeof(hdr), &ctx);
+	sha_write(fd, table, sizeof(*table) * n, &ctx);
+	sha_write(fd, packfileinfo->sha, 20, &ctx);
+	SHA1_Final(sum, &ctx);
+	sha_write(fd, sum, 20, &ctx);
+
+	free(order);
+	free(table);
+}
+
+/* Check the writes to tmp and close it, or remove it and die */
+static void
+pack_finish_tmp(int fd, const char *tmp)
+{
+	if (pack_write_errno == 0 && fsync(fd) == -1)
+		pack_write_errno = errno;
+	if (close(fd) == -1 && pack_write_errno == 0)
+		pack_write_errno = errno;
+	if (pack_write_errno != 0) {
+		fprintf(stderr, "fatal: unable to write %s: %s\n", tmp,
+		    strerror(pack_write_errno));
+		(void)unlink(tmp);
+		exit(128);
+	}
+}
+
+/*
+ * Writes idxpath and revpath for a pack whose entries are sorted by SHA.
+ * Unlike git index-pack, git clone applies the umask to them.
+ * The .rev goes into place before the .idx, which readers look for.
+ */
+void
+pack_write_index_files(struct packfileinfo *packfileinfo,
+    struct index_entry *index_entry, SHA1_CTX *idxctx, const char *idxpath,
+    const char *revpath, bool umasked)
+{
+	char idxtmp[PATH_MAX], revtmp[PATH_MAX];
+	int fd;
+
+	pack_write_errno = 0;
+	fd = pack_mkstemp(idxpath, "tmp_idx_XXXXXX", idxtmp, sizeof(idxtmp),
+	    umasked);
+	pack_build_index(fd, packfileinfo, index_entry, idxctx);
+	pack_finish_tmp(fd, idxtmp);
+
+	fd = pack_mkstemp(revpath, "tmp_rev_XXXXXX", revtmp, sizeof(revtmp),
+	    umasked);
+	pack_write_rev(fd, packfileinfo, index_entry);
+	if (pack_write_errno != 0)
+		(void)unlink(idxtmp);
+	pack_finish_tmp(fd, revtmp);
+
+	pack_rename(revtmp, revpath);
+	pack_rename(idxtmp, idxpath);
+}
+
+/*
  * Delta base cache: built objects by pack and offset, at most 96 MiB,
  * least recently used dropped first (core.deltaBaseCacheLimit).
  */
@@ -709,6 +872,7 @@ pack_dcache_remove(struct dcache_entry **ep)
 	*ep = e->hnext;
 	TAILQ_REMOVE(&dcache_lru, e, lru);
 	dcache_bytes -= e->size;
+
 	free(e->data);
 	free(e);
 }
@@ -861,8 +1025,10 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 
 
 		applypatch(&base_object, &delta_object, objectinfo);
+		/* Base object and deltas no longer needed */
 		free(base_object.data);
 		free(delta_object.data);
+
 		base_object.data = objectinfo->data;
 		base_object.size = objectinfo->isize;
 		base_object.deflated_size = delta_object.deflated_size;
@@ -1053,7 +1219,7 @@ pack_cache_ref_lookup(const unsigned char *sha, void *arg)
 	return (offset);
 }
 
-/* Finds sha in the cached packs; returns its offset or -1 */
+/* Find sha in the cached packs and return its offset, or -1 */
 static off_t
 pack_cache_find(const uint8_t *sha_bin, struct pack_cache **found)
 {
@@ -1220,7 +1386,7 @@ pack_corrupt(const char *what)
 	exit(128);
 }
 
-/* Reads one byte of an object header; a short read is a corrupt pack */
+/* Read one byte of an object header or die if the pack is cut short */
 static uint8_t
 pack_header_byte(int packfd, SHA1_CTX *packctx, uLong *crc)
 {
@@ -1233,7 +1399,7 @@ pack_header_byte(int packfd, SHA1_CTX *packctx, uLong *crc)
 	return (c);
 }
 
-/* Reads a type and size header; returns its length. Bad types are fatal */
+/* Read a type and size header and return its length. Bad types are fatal */
 static unsigned long
 pack_read_type_size(int packfd, unsigned *type, unsigned long *size,
     SHA1_CTX *packctx, uLong *crc)
@@ -1329,7 +1495,8 @@ pack_ref_base(const unsigned char *sha, pack_ref_lookup *lookup, void *larg,
  * delta chain in index-pack is not quadratic.
  */
 #define HMEMO_BUCKETS	65536
-#define HMEMO_LIMIT	(1 << 20)	/* Entries; the table starts over then */
+/* Entries before the table starts over */
+#define HMEMO_LIMIT	(1 << 20)
 
 struct hmemo {
 	struct dcache_pack	 pack;
@@ -1489,6 +1656,7 @@ pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
 	objectinfo->deltasizes = objectinfo->deltas + n;
 	memcpy(objectinfo->deltasizes, sizes, sizeof(unsigned long) * n);
 	objectinfo->ndeltas = n;
+
 	free(offsets);
 	free(sizes);
 	return;
@@ -1500,7 +1668,7 @@ nomem:
 /*
  * A REF_DELTA's base is found with lookup, in the same pack. If lookup
  * does not know it, objectinfo->missing_base is set and the chain is not
- * walked; index-pack resolves such an object once it knows the base.
+ * walked. index-pack resolves such an object once it knows the base.
  */
 void
 pack_object_header(int packfd, unsigned long offset,
@@ -1543,7 +1711,7 @@ pack_object_header(int packfd, unsigned long offset,
 	    objectinfo->psize, lookup, larg, objectinfo);
 }
 
-/* Returns sha's pack offset from a v2 index, or -1; reads are checked */
+/* Return sha's pack offset from a v2 index, or -1. Reads are checked */
 off_t
 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 {

@@ -249,7 +249,7 @@ common_parse_ident(const char *s, char **name, char **email, time_t *when,
 	*name = strndup(p, end - p);
 	*email = strndup(lt + 1, gt - lt - 1);
 
-	/* Date and zone; missing or bad ones read as 0 +0000, as in git */
+	/* Date and zone, missing or bad ones read as 0 +0000 as in git */
 	*when = 0;
 	*tz = NULL;
 	for (p = last_gt + 1; isspace((unsigned char)*p); p++)
@@ -393,7 +393,7 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 void
 free_commitcontent(struct commitcontent *commitcontent)
 {
-	/* free(3) accepts NULL; reset each pointer so a second call is safe */
+	/* Reset each pointer so a second call is safe */
 	free(commitcontent->author_name);
 	free(commitcontent->author_email);
 	free(commitcontent->author_tz);
