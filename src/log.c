@@ -100,13 +100,21 @@ static int mailmap_count;
 static char *
 log_trimdup(const char *s, size_t len)
 {
+	char *out;
+
 	while (len > 0 && isspace((unsigned char)*s)) {
 		s++;
 		len--;
 	}
 	while (len > 0 && isspace((unsigned char)s[len - 1]))
 		len--;
-	return (len > 0 ? strndup(s, len) : NULL);
+	if (len == 0)
+		return (NULL);
+	if ((out = strndup(s, len)) == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	return (out);
 }
 
 /* Parse "[name] <email>" at *p, return false if there is no <email> */
@@ -125,6 +133,10 @@ log_mailmap_ident(const char **p, char **name, char **email, bool allow_empty)
 		return (false);
 	*name = log_trimdup(*p, left - *p);
 	*email = strndup(left + 1, right - left - 1);
+	if (*email == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
 	*p = right + 1;
 	return (true);
 }
@@ -171,8 +183,7 @@ log_mailmap_add(char *new_name, char *new_email, char *old_name, char *old_email
 		e->new_email = NULL;
 	} else {
 		free(old_name);
-		if (old_email != e->old_email)
-			free(old_email);
+		free(old_email);
 	}
 	/* Later lines for the same identity add to or override earlier ones */
 	if (new_name) {

@@ -37,10 +37,60 @@
 #include "protocol.h"
 
 
-/* Writes a server message, masking control characters as git does */
+/* One line of server output, written to stderr with one write(2) as git does */
+struct proto_line {
+	char	buf[4096];
+	size_t	len;
+	bool	midline;	/* From "remote: " to the \r or \n */
+};
+
+/* Write all n bytes to stderr, retrying after a signal */
 static void
-proto_print_remote(FILE *fp, const unsigned char *s, size_t len)
+proto_write_stderr(const char *s, size_t n)
 {
+	ssize_t w;
+
+	while (n > 0) {
+		w = write(STDERR_FILENO, s, n);
+		if (w == -1 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			break;
+		s += w;
+		n -= w;
+	}
+}
+
+/* Write out what the line holds */
+static void
+proto_line_flush(struct proto_line *line)
+{
+	proto_write_stderr(line->buf, line->len);
+	line->len = 0;
+}
+
+/* Add n bytes, flushing first if they don't fit, so long lines stay bounded */
+static void
+proto_line_add(struct proto_line *line, const void *s, size_t n)
+{
+	if (line->len + n > sizeof(line->buf))
+		proto_line_flush(line);
+	/* Too big to hold, so it goes out by itself */
+	if (n > sizeof(line->buf)) {
+		proto_write_stderr(s, n);
+		return;
+	}
+	memcpy(line->buf + line->len, s, n);
+	line->len += n;
+}
+
+/* Add a server message, masking control characters as git does */
+static void
+proto_line_add_remote(struct proto_line *line, const unsigned char *s,
+    size_t len)
+{
+	char masked[2];
+
 	for (size_t i = 0; i < len; i++) {
 		unsigned char c = s[i];
 
@@ -50,17 +100,70 @@ proto_print_remote(FILE *fp, const unsigned char *s, size_t len)
 			while (j < len && (isdigit(s[j]) || s[j] == ';'))
 				j++;
 			if (j < len && s[j] == 'm') {
-				fwrite(s + i, 1, j - i + 1, fp);
+				proto_line_add(line, &s[i], j - i + 1);
 				i = j;
 				continue;
 			}
 		}
-		if ((c < 0x20 && c != '\n' && c != '\t' && c != '\r') || c == 0x7f) {
-			fputc('^', fp);
-			fputc(c ^ 0x40, fp);
+		if ((c < 0x20 && c != '\n' && c != '\t' && c != '\r') ||
+		    c == 0x7f) {
+			masked[0] = '^';
+			masked[1] = c ^ 0x40;
+			proto_line_add(line, masked, 2);
 		} else
-			fputc(c, fp);
+			proto_line_add(line, &c, 1);
 	}
+}
+
+/*
+ * Print band 2 as git does. A line may span packets, and each one starts
+ * with "remote: " and ends with a suffix that clears what it overwrote.
+ */
+static void
+proto_print_progress(struct proto_line *line, const unsigned char *s,
+    size_t len, const char *suffix)
+{
+	const unsigned char *brk;
+	size_t linelen;
+
+	while (len > 0) {
+		brk = s;
+		while (brk < s + len && *brk != '\r' && *brk != '\n')
+			brk++;
+		linelen = brk - s;
+
+		/* A break that ends a line from the last packet */
+		if (line->midline && linelen == 0 && brk < s + len)
+			proto_line_add(line, suffix, strlen(suffix));
+		if (!line->midline)
+			proto_line_add(line, "remote: ", 8);
+		line->midline = true;
+		if (linelen > 0) {
+			proto_line_add_remote(line, s, linelen);
+			if (brk < s + len)
+				proto_line_add(line, suffix, strlen(suffix));
+		}
+		/* The rest of the line comes in the next packet */
+		if (brk == s + len)
+			break;
+
+		/* After \r the next update starts over on the same line */
+		proto_line_add(line, brk, 1);
+		proto_line_flush(line);
+		line->midline = false;
+		len -= linelen + 1;
+		s = brk + 1;
+	}
+}
+
+/* End a line the server left open */
+static void
+proto_line_end(struct proto_line *line)
+{
+	if (line->midline)
+		proto_line_add(line, "\n", 1);
+	proto_line_flush(line);
+	line->midline = false;
 }
 
 size_t
@@ -73,6 +176,15 @@ proto_process_pack(int packfd, FILE *stream)
 	ssize_t w;
 	/* MAXPKTSIZE bytes of data, plus room to NUL-terminate a message */
 	unsigned char buf[MAXPKTSIZE + 1];
+	struct proto_line line = { .len = 0, .midline = false };
+	const char *suffix;
+	const char *term = getenv("TERM");
+
+	/* Clear the end of a line with \033[K on a terminal, else spaces */
+	if (isatty(STDERR_FILENO) && term != NULL && strcmp(term, "dumb") != 0)
+		suffix = "\033[K";
+	else
+		suffix = "        ";
 
 	while(1) {
 		/* Every packet starts with its length as 4 hexadecimal digits */
@@ -88,6 +200,7 @@ proto_process_pack(int packfd, FILE *stream)
 			exit(128);
 		}
 		if (pktsize == 0) {
+			proto_line_end(&line);
 #ifdef NDEBUG
 			fprintf(stderr, "debug: end of pack stream\n");
 #endif
@@ -126,16 +239,15 @@ proto_process_pack(int packfd, FILE *stream)
 			}
 			break;
 		case 0x02:	/* Progress messages */
-			fprintf(stderr, "remote: ");
-			proto_print_remote(stderr, buf + 1, sz - 1);
-			if (buf[sz-1] != '\n' && buf[sz-1] != '\r')
-				fprintf(stderr, "\n");
+			proto_print_progress(&line, buf + 1, sz - 1, suffix);
 			break;
 		case 0x03:	/* Fatal error from the remote */
-			fprintf(stderr, "fatal: remote error: ");
-			proto_print_remote(stderr, buf + 1, sz - 1);
+			proto_line_end(&line);
+			proto_line_add(&line, "fatal: remote error: ", 21);
+			proto_line_add_remote(&line, buf + 1, sz - 1);
 			if (buf[sz-1] != '\n')
-				fprintf(stderr, "\n");
+				proto_line_add(&line, "\n", 1);
+			proto_line_flush(&line);
 			exit(128);
 		default:
 			fprintf(stderr, "fatal: protocol error: bad band #%d\n",
