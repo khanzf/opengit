@@ -26,7 +26,10 @@
  */
 
 #include <sys/param.h>
+#include <sys/wait.h>
 #include <assert.h>
+#include <ctype.h>
+#include <signal.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,62 +40,213 @@
 #include <fetch.h>
 #include <errno.h>
 #include <regex.h>
+#include <stdbool.h>
 #include "lib/pack.h"
 #include "lib/protocol.h"
 #include "clone.h"
 
-/* Match the ssh scheme */
+/* The ssh child, ended at exit so it never outlives ogit */
+static pid_t ssh_pid = -1;
+static bool ssh_kill_registered = false;
+
+/* atexit(3): ends ssh if it is still running, then reaps it */
+static void
+ssh_kill(void)
+{
+	if (ssh_pid == -1)
+		return;
+	if (waitpid(ssh_pid, NULL, WNOHANG) == 0) {
+		(void)kill(ssh_pid, SIGKILL);
+		(void)waitpid(ssh_pid, NULL, 0);
+	}
+	ssh_pid = -1;
+}
+
+/* A copy of len bytes of s, with its %XX escapes decoded as git does */
+static char *
+ssh_url_decode(const char *s, size_t len)
+{
+	char hex[3], *out, *p;
+	size_t i;
+
+	out = p = malloc(len + 1);
+	if (out == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	for (i = 0; i < len; i++) {
+		if (s[i] == '%' && i + 2 < len &&
+		    isxdigit((unsigned char)s[i + 1]) &&
+		    isxdigit((unsigned char)s[i + 2])) {
+			hex[0] = s[i + 1];
+			hex[1] = s[i + 2];
+			hex[2] = '\0';
+			*p = (char)strtol(hex, NULL, 16);
+			if (*p == '\0') {
+				fprintf(stderr, "fatal: URL holds an encoded "
+				    "NUL byte\n");
+				exit(128);
+			}
+			p++;
+			i += 2;
+		} else
+			*p++ = s[i];
+	}
+	*p = '\0';
+	return (out);
+}
+
+/*
+ * Parses ssh://[user@]host[:port]/path (or git+ssh://, ssh+git://).
+ * Returns false if uri is not such a URL.
+ */
+static bool
+ssh_parse_url(struct conn_ssh *conn_ssh, const char *uri)
+{
+	static const char *schemes[] = { "ssh://", "git+ssh://", "ssh+git://" };
+	const char *auth, *host, *hostend, *after, *path, *s;
+	size_t i, n = 0;
+
+	for (i = 0; i < nitems(schemes); i++) {
+		n = strlen(schemes[i]);
+		if (strncmp(uri, schemes[i], n) == 0)
+			break;
+	}
+	if (i == nitems(schemes))
+		return (false);
+
+	auth = uri + n;
+	path = strchr(auth, '/');
+	if (path == NULL) {
+		fprintf(stderr, "fatal: no path specified; see 'git help pull' "
+		    "for valid url syntax\n");
+		exit(128);
+	}
+
+	/* The user ends at the last '@', as ssh splits it */
+	host = auth;
+	for (s = auth; s < path; s++)
+		if (*s == '@')
+			host = s + 1;
+	if (host - auth > 1)
+		conn_ssh->ssh_user = ssh_url_decode(auth, host - auth - 1);
+
+	/* An IPv6 address is in brackets, as it holds ':' */
+	if (*host == '[') {
+		hostend = memchr(host, ']', path - host);
+		if (hostend == NULL)
+			goto bad;
+		conn_ssh->ssh_host = ssh_url_decode(host + 1,
+		    hostend - host - 1);
+		after = hostend + 1;
+	} else {
+		hostend = memchr(host, ':', path - host);
+		if (hostend == NULL)
+			hostend = path;
+		conn_ssh->ssh_host = ssh_url_decode(host, hostend - host);
+		after = hostend;
+	}
+	if (conn_ssh->ssh_host[0] == '\0')
+		goto bad;
+
+	/* An empty port, as in "host:/path", leaves the choice to ssh */
+	if (after < path) {
+		if (*after != ':')
+			goto bad;
+		after++;
+		if (after < path) {
+			conn_ssh->ssh_port = strndup(after, path - after);
+			if (conn_ssh->ssh_port == NULL) {
+				fprintf(stderr, "Unable to allocate memory\n");
+				exit(ENOMEM);
+			}
+			for (s = conn_ssh->ssh_port; isdigit((unsigned char)*s);
+			    s++)
+				;
+			if (*s != '\0' || s - conn_ssh->ssh_port > 5 ||
+			    atoi(conn_ssh->ssh_port) < 1 ||
+			    atoi(conn_ssh->ssh_port) > 65535) {
+				fprintf(stderr, "fatal: strange port '%s' "
+				    "blocked\n", conn_ssh->ssh_port);
+				exit(128);
+			}
+		}
+	}
+
+	/* "/~user/repo" is relative to a home directory, as in git */
+	if (path[1] == '~')
+		path++;
+	conn_ssh->ssh_path = ssh_url_decode(path, strlen(path));
+	return (true);
+bad:
+	fprintf(stderr, "fatal: invalid ssh URL '%s'\n", uri);
+	exit(128);
+}
+
+/* Match the ssh scheme: an ssh:// URL, or scp-style [user@]host:path */
 int
 match_ssh(struct clone_handler *chandler, char *uri)
 {
 #define MAXGROUPS 5
+	struct conn_ssh *conn_ssh;
 	regex_t gitpath;
 	regmatch_t m[MAXGROUPS];
 	int r;
 
-	/* scp-style: [user@]host:path, the path may hold any character */
-	r = regcomp(&gitpath, "^(([^@/:]+)@)?([^@/:]+):(.+)$", REG_EXTENDED);
-	assert(r == 0);
+	conn_ssh = calloc(1, sizeof(struct conn_ssh));
+	if (conn_ssh == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
 
-	r = regexec(&gitpath, uri, MAXGROUPS, m, 0);
-	regfree(&gitpath);
-	/* "scheme://..." is a URL, not an scp-style path */
-	if (r == 0 && strncmp(uri + m[4].rm_so, "//", 2) == 0)
-		r = REG_NOMATCH;
-	if (r == 0) {
-		struct conn_ssh *conn_ssh = calloc(1, sizeof(struct conn_ssh));
-		if (conn_ssh == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+	if (!ssh_parse_url(conn_ssh, uri)) {
+		/* scp-style: [user@]host:path, any characters in the path */
+		r = regcomp(&gitpath, "^(([^@/:]+)@)?([^@/:]+):(.+)$",
+		    REG_EXTENDED);
+		assert(r == 0);
+
+		r = regexec(&gitpath, uri, MAXGROUPS, m, 0);
+		regfree(&gitpath);
+		/* "scheme://..." is a URL, not an scp-style path */
+		if (r == 0 && strncmp(uri + m[4].rm_so, "//", 2) == 0)
+			r = REG_NOMATCH;
+		if (r != 0) {
+			free(conn_ssh);
+			return (0);
 		}
 		/* The user is optional: without it, ssh picks the user */
 		if (m[2].rm_so != -1)
-			conn_ssh->ssh_user = strndup(uri+m[2].rm_so, m[2].rm_eo - m[2].rm_so);
-		else
-			conn_ssh->ssh_user = NULL;
-		conn_ssh->ssh_host = strndup(uri+m[3].rm_so, m[3].rm_eo - m[3].rm_so);
-		conn_ssh->ssh_path = strndup(uri+m[4].rm_so, m[4].rm_eo - m[4].rm_so);
-		/* Would be taken as an ssh option */
-		if (conn_ssh->ssh_host[0] == '-' ||
-		    (conn_ssh->ssh_user && conn_ssh->ssh_user[0] == '-')) {
-			fprintf(stderr, "fatal: strange hostname '%s' blocked\n",
-			    conn_ssh->ssh_host);
-			exit(128);
+			conn_ssh->ssh_user = strndup(uri + m[2].rm_so,
+			    m[2].rm_eo - m[2].rm_so);
+		conn_ssh->ssh_host = strndup(uri + m[3].rm_so,
+		    m[3].rm_eo - m[3].rm_so);
+		conn_ssh->ssh_path = strndup(uri + m[4].rm_so,
+		    m[4].rm_eo - m[4].rm_so);
+		if (conn_ssh->ssh_host == NULL || conn_ssh->ssh_path == NULL ||
+		    (m[2].rm_so != -1 && conn_ssh->ssh_user == NULL)) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
 		}
-		conn_ssh->port = SSH_PORT;
-		conn_ssh->bpos = 0;
-		conn_ssh->bsize = 0;
-		conn_ssh->buf = NULL;
+	}
 
-		conn_ssh->path = &conn_ssh->ssh_path;
-		chandler->conn_data = conn_ssh;
-		chandler->path = &conn_ssh->ssh_path;
+	/* Would be taken as an ssh option */
+	if (conn_ssh->ssh_host[0] == '-' ||
+	    (conn_ssh->ssh_user && conn_ssh->ssh_user[0] == '-')) {
+		fprintf(stderr, "fatal: strange hostname '%s' blocked\n",
+		    conn_ssh->ssh_host);
+		exit(128);
+	}
+	conn_ssh->bpos = 0;
+	conn_ssh->bsize = 0;
+	conn_ssh->buf = NULL;
+
+	conn_ssh->path = &conn_ssh->ssh_path;
+	chandler->conn_data = conn_ssh;
+	chandler->path = &conn_ssh->ssh_path;
 #ifdef NDEBUG
 	fprintf(stderr, "debug: Matched as ssh\n");
 #endif
-		return 1;
-	}
-	return 0;
+	return 1;
 }
 
 void
@@ -102,8 +256,10 @@ setup_connection(struct clone_handler *chandler)
 	int filedes1[2], filedes2[2];
 	char *command, *p;
 	const char *s;
+	char *args[10];
 	size_t len;
 	pid_t pid;
+	int n;
 
 	/* Quote the path for the remote shell, as git does */
 	len = strlen("git-upload-pack ''") + 1;
@@ -128,6 +284,8 @@ setup_connection(struct clone_handler *chandler)
 	if (pipe(filedes2) == -1)
 		goto out;
 
+	/* A retry (with ".git" added) replaces the earlier ssh */
+	ssh_kill();
 	pid = fork();
 	if (pid == -1)
 		goto out;
@@ -141,24 +299,39 @@ setup_connection(struct clone_handler *chandler)
 		close(filedes1[1]);
 		close(filedes2[0]);
 		close(filedes2[1]);
+		n = 0;
+		args[n++] = "ssh";
+		if (conn_ssh->ssh_port != NULL) {
+			args[n++] = "-p";
+			args[n++] = conn_ssh->ssh_port;
+		}
+		if (conn_ssh->ssh_user != NULL) {
+			args[n++] = "-l";
+			args[n++] = conn_ssh->ssh_user;
+		}
+		args[n++] = "--";
+		args[n++] = conn_ssh->ssh_host;
+		args[n++] = command;
+		args[n] = NULL;
 #ifdef NDEBUG
-		fprintf(stderr, "debug: Executing /usr/bin/ssh %s%s %s %s\n",
-		    conn_ssh->ssh_user ? "-l " : "",
-		    conn_ssh->ssh_user ? conn_ssh->ssh_user : "",
-		    conn_ssh->ssh_host, command);
+		fprintf(stderr, "debug: Executing /usr/bin/ssh");
+		for (n = 1; args[n] != NULL; n++)
+			fprintf(stderr, " %s", args[n]);
+		fprintf(stderr, "\n");
 #endif
-		if (conn_ssh->ssh_user != NULL)
-			execl("/usr/bin/ssh", "ssh", "-l", conn_ssh->ssh_user,
-			    "--", conn_ssh->ssh_host, command, (char *)NULL);
-		else
-			execl("/usr/bin/ssh", "ssh", "--", conn_ssh->ssh_host,
-			    command, (char *)NULL);
-		/* Only reached if execl(3) failed */
+		execv("/usr/bin/ssh", args);
+		/* Only reached if execv(3) failed */
 		fprintf(stderr, "fatal: unable to run /usr/bin/ssh: %s\n",
 		    strerror(errno));
 		_exit(127);
 	}
 
+	/* A stalled or failed clone must not leave ssh running */
+	if (!ssh_kill_registered) {
+		atexit(ssh_kill);
+		ssh_kill_registered = true;
+	}
+	ssh_pid = pid;
 	close(filedes1[0]);
 	close(filedes2[1]);
 	conn_ssh->out = filedes1[1];

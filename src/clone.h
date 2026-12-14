@@ -38,8 +38,6 @@
 #include "lib/common.h"
 #include "lib/protocol.h"
 
-#define SSH_PORT	22
-
 struct clone_handler;
 
 /* uri, destdir, smart_head */
@@ -68,7 +66,7 @@ struct conn_ssh {
 
 	char		 *ssh_user;
 	char		 *ssh_host;
-	int		  port;
+	char		 *ssh_port;	// NULL: ssh picks the port
 	char		 *ssh_path;
 	int		  in;
 	int		  out;

@@ -68,6 +68,12 @@ match_http(struct clone_handler *chandler, char *uri)
 {
 	struct url *fetchurl = fetchParseURL(uri);
 
+	/* libfetch also parses ftp://, file:// and ssh://; only take http(s) */
+	if (fetchurl != NULL && strcmp(fetchurl->scheme, SCHEME_HTTP) != 0 &&
+	    strcmp(fetchurl->scheme, SCHEME_HTTPS) != 0) {
+		fetchFreeURL(fetchurl);
+		fetchurl = NULL;
+	}
 	if (fetchurl != NULL) {
 		struct conn_http *conn_http = malloc(sizeof(struct conn_http));
 		conn_http->fetchurl = fetchurl;
