@@ -38,6 +38,30 @@
 #include "lib/protocol.h"
 #include "clone.h"
 
+/* Longest request path ogit sends: nginx's default header buffer, 8k */
+#define HTTP_MAX_PATH	8192
+
+/* Returns doc and suffix joined, refusing paths servers would not take */
+static char *
+http_request_path(const char *doc, const char *suffix)
+{
+	char *path;
+	int len;
+
+	len = asprintf(&path, "%s%s", doc, suffix);
+	if (len == -1) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	if (len > HTTP_MAX_PATH) {
+		fprintf(stderr,
+		    "fatal: repository URL too long (over %d bytes)\n",
+		    HTTP_MAX_PATH);
+		exit(128);
+	}
+	return (path);
+}
+
 /* Match the http(s)? scheme */
 int
 match_http(struct clone_handler *chandler, char *uri)
@@ -62,14 +86,17 @@ match_http(struct clone_handler *chandler, char *uri)
 FILE *
 http_run_service(struct clone_handler *chandler, char *service)
 {
-	char *savedoc;
+	char *savedoc, *suffix, *git_upload_pack;
 	FILE *web;
 	struct conn_http *conn_http = chandler->conn_data;
 	struct url *fetchurl = conn_http->fetchurl;
-	char git_upload_pack[1000];
 
-	snprintf(git_upload_pack, 1000, "%s/info/refs?service=%s",
-		fetchurl->doc, service);
+	if (asprintf(&suffix, "/info/refs?service=%s", service) == -1) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	git_upload_pack = http_request_path(fetchurl->doc, suffix);
+	free(suffix);
 #ifdef NDEBUG
 	fprintf(stderr, "debug: fetch url: %s\n", git_upload_pack);
 #endif
@@ -144,6 +171,7 @@ http_run_service(struct clone_handler *chandler, char *service)
 	fprintf(stderr, "debug: libfetch response: %s\n", errmsg);
 #endif
 	fetchurl->doc = savedoc;
+	free(git_upload_pack);
 	return web;
 }
 
@@ -151,13 +179,12 @@ http_run_service(struct clone_handler *chandler, char *service)
 FILE *
 http_get_pack_stream(struct clone_handler *chandler, char *content)
 {
-	char *savedoc;
-	char git_upload_pack[1000];
+	char *savedoc, *git_upload_pack;
 	struct conn_http *conn_http = chandler->conn_data;
 	struct url *fetchurl = conn_http->fetchurl;
 	FILE *packptr;
 
-	snprintf(git_upload_pack, 1000, "%s/git-upload-pack", fetchurl->doc);
+	git_upload_pack = http_request_path(fetchurl->doc, "/git-upload-pack");
 	fetchTimeout = CLONE_STALL_TIMEOUT;
 	savedoc = fetchurl->doc;
 	fetchurl->doc = git_upload_pack;
@@ -170,6 +197,7 @@ http_get_pack_stream(struct clone_handler *chandler, char *content)
 		exit(128);
 	}
 	fetchurl->doc = savedoc;
+	free(git_upload_pack);
 
 	return packptr;
 }
