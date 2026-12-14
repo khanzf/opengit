@@ -222,8 +222,8 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
  * - The start of the objects offset (not the header)
  */
 
-int
-pack_get_object_meta(int packfd, int offset, struct packfileinfo *packfileinfo,
+off_t
+pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry,
     SHA1_CTX *packctx, SHA1_CTX *idxctx)
 {
@@ -356,16 +356,39 @@ write_crc_table(int idxfd, struct packfileinfo *packfileinfo,
 	}
 }
 
+/* Offsets above this go in the 64-bit table, as git writes them */
+#define PACK_IDX_OFF32_LIMIT	0x7fffffff
+
 inline void
 write_32bit_table(int idxfd, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry, SHA1_CTX *idxctx)
 {
-	uint64_t offsettmp;
+	uint32_t off32, nlarge = 0;
+	int x;
+
+	/* A large offset is stored as its index in the 64-bit table */
+	for (x = 0; x < packfileinfo->nobjects; x++) {
+		if (index_entry[x].offset > PACK_IDX_OFF32_LIMIT)
+			off32 = htonl(0x80000000 | nlarge++);
+		else
+			off32 = htonl((uint32_t)index_entry[x].offset);
+		sha_write(idxfd, &off32, 4, idxctx);
+	}
+}
+
+/* The 64-bit offsets, in the order write_32bit_table() numbered them */
+void
+pack_write_64bit_table(int idxfd, struct packfileinfo *packfileinfo,
+    struct index_entry *index_entry, SHA1_CTX *idxctx)
+{
+	uint64_t off64;
 	int x;
 
 	for (x = 0; x < packfileinfo->nobjects; x++) {
-		offsettmp = htonl(index_entry[x].offset);
-		sha_write(idxfd, &offsettmp, 4, idxctx);
+		if (index_entry[x].offset <= PACK_IDX_OFF32_LIMIT)
+			continue;
+		off64 = htobe64((uint64_t)index_entry[x].offset);
+		sha_write(idxfd, &off64, 8, idxctx);
 	}
 }
 
@@ -394,7 +417,8 @@ pack_build_index(int idxfd, struct packfileinfo *packfileinfo,
 	write_crc_table(idxfd, packfileinfo, index_entry, idxctx);
 	/* Write the 32-bit offset table */
 	write_32bit_table(idxfd, packfileinfo, index_entry, idxctx);
-	/* Currently does not write large files */
+	/* Write the 64-bit offset table, for packs over 2 GiB */
+	pack_write_64bit_table(idxfd, packfileinfo, index_entry, idxctx);
 	/* Write the SHA1 checksum of the corresponding packfile */
 	write_checksums(idxfd, packfileinfo, idxctx);
 }
@@ -904,16 +928,11 @@ pack_index_objects(int packfd, struct packfileinfo *packfileinfo,
 	struct index_entry *index_entry;
 	unsigned char trailer[20];
 	struct stat sb;
-	int offset;
+	off_t offset;
 
 	if (fstat(packfd, &sb) != 0) {
 		fprintf(stderr, "fatal: cannot stat pack file: %s\n",
 		    strerror(errno));
-		exit(128);
-	}
-	if (sb.st_size > INT_MAX) {
-		fprintf(stderr, "fatal: ogit does not support packs larger than "
-		    "2 GiB yet\n");
 		exit(128);
 	}
 	if (sb.st_size < 32) {
@@ -933,7 +952,7 @@ pack_index_objects(int packfd, struct packfileinfo *packfileinfo,
 	SHA1_Final(packfileinfo->sha, packctx);
 
 	/* The objects end where the trailer starts, and nothing follows it */
-	if ((off_t)offset + 20 != sb.st_size ||
+	if (offset + 20 != sb.st_size ||
 	    pread(packfd, trailer, 20, offset) != 20 ||
 	    memcmp(trailer, packfileinfo->sha, 20) != 0) {
 		fprintf(stderr, "fatal: pack is corrupted (SHA1 mismatch)\n");

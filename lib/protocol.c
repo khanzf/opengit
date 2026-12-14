@@ -27,7 +27,6 @@
 
 #include <sys/queue.h>
 #include <ctype.h>
-#include <limits.h>
 #include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
@@ -36,11 +35,6 @@
 #include <unistd.h>
 #include "common.h"
 #include "protocol.h"
-
-/* The most pack data accepted from a server: ogit indexes up to 2 GiB */
-#ifndef PACK_DOWNLOAD_LIMIT
-#define PACK_DOWNLOAD_LIMIT	INT_MAX
-#endif
 
 
 /* Writes a server message, masking control characters as git does */
@@ -79,7 +73,6 @@ proto_process_pack(int packfd, FILE *stream)
 	ssize_t w;
 	/* MAXPKTSIZE bytes of data, plus room to NUL-terminate a message */
 	unsigned char buf[MAXPKTSIZE + 1];
-	size_t packsize = 0;
 
 	while(1) {
 		/* Every packet starts with its length as 4 hexadecimal digits */
@@ -125,13 +118,6 @@ proto_process_pack(int packfd, FILE *stream)
 		/* side-band-64k: the first byte says which band the data is on */
 		switch (buf[0]) {
 		case 0x01:	/* Pack data */
-			/* Stop a server from filling the disk */
-			packsize += sz - 1;
-			if (packsize > PACK_DOWNLOAD_LIMIT) {
-				fprintf(stderr, "fatal: ogit does not support packs "
-				    "larger than 2 GiB yet\n");
-				exit(128);
-			}
 			w = write(packfd, buf+1, sz-1);
 			if (w != (ssize_t)(sz-1)) {
 				fprintf(stderr, "fatal: unable to write pack file: %s\n",

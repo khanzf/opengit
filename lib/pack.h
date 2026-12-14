@@ -93,7 +93,7 @@ struct objectinfo {
 
 /* Used to store object information when creating the index */
 struct index_entry {
-	int		offset;
+	off_t		offset;
 	int		type;
 	uLong		crc;
 	unsigned char	digest[20];
@@ -116,7 +116,7 @@ struct index_entry *pack_index_objects(int packfd, struct packfileinfo *packfile
 int		 pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packctx);
 void		 pack_object_header(int packfd, unsigned long offset,
 		     struct objectinfo *objectinfo, SHA1_CTX *packctx);
-int		 pack_get_object_meta(int packfd, int offset, struct packfileinfo *packfileinfo, struct index_entry *index_entry,
+off_t		 pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo, struct index_entry *index_entry,
 		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
 unsigned char	*pack_get_index_bytes_cb(unsigned char *buf, int size, int deflated_bytes, void *arg);
 void		 pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx);
@@ -126,6 +126,9 @@ void		 write_hash_count(int idxfd, struct packfileinfo *packfileinfo,
 void		 write_hashes(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
 void		 write_crc_table(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
 void		 write_32bit_table(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
+void		 pack_write_64bit_table(int idxfd,
+		     struct packfileinfo *packfileinfo,
+		     struct index_entry *index_entry, SHA1_CTX *idxctx);
 void		 write_checksums(int idxfd, struct packfileinfo *packfileinfo, SHA1_CTX *idxctx);
 void		 pack_build_index(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
 int		 sortindexentry(const void *a, const void *b);
