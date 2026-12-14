@@ -83,6 +83,8 @@ struct objectinfo {
 	unsigned long	ofsbase;	// Offset of object + object hdr
 	unsigned long	ofshdrsize;	// The sizeof the ofs hdr 
 	unsigned long	*deltas;	// Offset of deltas + delta hdrs
+	unsigned long	*deltasizes;	// Their declared sizes, in the same block
+	unsigned long	basesize;	// Declared size of the chain's base
 	int		ndeltas;	// Number of deltas
 
 	unsigned char	*data;		// Pointer to inflated data
@@ -106,16 +108,21 @@ struct index_generate_arg {
 typedef void 	 packhandler(int, struct objectinfo *, void *);
 
 ssize_t		 sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx);
-int		 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap);
-int		 pack_get_packfile_offset(char *sha_str, char *filename);
+off_t		 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap,
+		     size_t idxsize);
+off_t		 pack_get_packfile_offset(char *sha_str, char *filename);
+struct index_entry *pack_index_objects(int packfd, struct packfileinfo *packfileinfo,
+		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
 int		 pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packctx);
-void		 pack_object_header(int packfd, int offset, struct objectinfo *objectinfo, SHA1_CTX *packctx);
+void		 pack_object_header(int packfd, unsigned long offset,
+		     struct objectinfo *objectinfo, SHA1_CTX *packctx);
 int		 pack_get_object_meta(int packfd, int offset, struct packfileinfo *packfileinfo, struct index_entry *index_entry,
 		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
 unsigned char	*pack_get_index_bytes_cb(unsigned char *buf, int size, int deflated_bytes, void *arg);
 void		 pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx);
 void		 write_index_header(int idxfd, SHA1_CTX *idxctx);
-void		 write_hash_count(int idxfd, struct index_entry *index_entry, SHA1_CTX *idxctx);
+void		 write_hash_count(int idxfd, struct packfileinfo *packfileinfo,
+		    struct index_entry *index_entry, SHA1_CTX *idxctx);
 void		 write_hashes(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
 void		 write_crc_table(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
 void		 write_32bit_table(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);

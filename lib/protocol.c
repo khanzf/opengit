@@ -26,6 +26,8 @@
  */
 
 #include <sys/queue.h>
+#include <ctype.h>
+#include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,50 +40,81 @@
 size_t
 proto_process_pack(int packfd, FILE *stream)
 {
-	int pktsize;
+	char lenbuf[PKTSIZELEN + 1];
+	char *endptr;
+	long pktsize;
 	size_t sz;
-	unsigned char buf[MAXPKTSIZE];
+	ssize_t w;
+	/* MAXPKTSIZE bytes of data, plus room to NUL-terminate a message */
+	unsigned char buf[MAXPKTSIZE + 1];
 
 	while(1) {
-		fscanf(stream, "%04x", &pktsize);
+		/* Every packet starts with its length as 4 hexadecimal digits */
+		if (fread(lenbuf, 1, PKTSIZELEN, stream) != PKTSIZELEN) {
+			fprintf(stderr, "fatal: the remote end hung up unexpectedly\n");
+			exit(128);
+		}
+		lenbuf[PKTSIZELEN] = '\0';
+		pktsize = strtol(lenbuf, &endptr, 16);
+		if (*endptr != '\0') {
+			fprintf(stderr, "fatal: protocol error: bad line length "
+			    "character: %.4s\n", lenbuf);
+			exit(128);
+		}
 		if (pktsize == 0) {
 #ifdef NDEBUG
 			fprintf(stderr, "debug: end of pack stream\n");
 #endif
 			break;
 		}
-
-#ifdef NDEBUG
-		fprintf(stderr, "debug: packet size: %d\n", pktsize);
-#endif
-		sz = fread(buf, 1, pktsize-PKTSIZELEN, stream);
-		if (sz != pktsize - PKTSIZELEN) {
-			fprintf(stderr, "Unable to read correct number of bytes from packet, exiting.\n");
-			exit(sz);
+		if (pktsize <= PKTSIZELEN || pktsize > MAXPKTSIZE + PKTSIZELEN) {
+			fprintf(stderr, "fatal: protocol error: bad line length %ld\n",
+			    pktsize);
+			exit(128);
 		}
 
-		if (memcmp(buf, "NAK\n", 4)==0) {
+#ifdef NDEBUG
+		fprintf(stderr, "debug: packet size: %ld\n", pktsize);
+#endif
+		sz = fread(buf, 1, pktsize-PKTSIZELEN, stream);
+		if (sz != (size_t)(pktsize - PKTSIZELEN)) {
+			fprintf(stderr, "fatal: the remote end hung up unexpectedly\n");
+			exit(128);
+		}
+
+		if (sz >= 4 && memcmp(buf, "NAK\n", 4)==0) {
 #ifdef NDEBUG
 			fprintf(stderr, "debug: received NAK packet\n");
 #endif
+			continue;
 		}
-		else if (buf[0] == 0x02) {
-			if (buf[sz] != '\n') {
-				buf[sz] = '\0';
-				printf("remote: %s", buf);
+
+		/* side-band-64k: the first byte says which band the data is on */
+		switch (buf[0]) {
+		case 0x01:	/* Pack data */
+			w = write(packfd, buf+1, sz-1);
+			if (w != (ssize_t)(sz-1)) {
+				fprintf(stderr, "fatal: unable to write pack file: %s\n",
+				    strerror(errno));
+				exit(128);
 			}
-			else {
-				printf("remote: %s\n", buf);
-			}
-#ifdef NDEBUG
-			fprintf(stderr, "debug: received server msg packet\n");
-#endif
-		}
-		else {
-#ifdef NDEBUG
-			fprintf(stderr, "debug: received pack packet\n");
-#endif
-			write(packfd, buf+1, pktsize-5);
+			break;
+		case 0x02:	/* Progress messages */
+			buf[sz] = '\0';
+			fprintf(stderr, "remote: %s", buf+1);
+			if (buf[sz-1] != '\n' && buf[sz-1] != '\r')
+				fprintf(stderr, "\n");
+			break;
+		case 0x03:	/* Fatal error from the remote */
+			buf[sz] = '\0';
+			fprintf(stderr, "fatal: remote error: %s", buf+1);
+			if (buf[sz-1] != '\n')
+				fprintf(stderr, "\n");
+			exit(128);
+		default:
+			fprintf(stderr, "fatal: protocol error: bad band #%d\n",
+			    buf[0]);
+			exit(128);
 		}
 	}
 
@@ -125,100 +158,211 @@ out:
 }
 
 /*
- * Parse out smart head response data
+ * Reads the pkt-line at *pos in buf, which holds len bytes. Returns 1 with
+ * the line's data in *data and *dlen, 0 for a flush packet, and exits on
+ * anything malformed: every length comes from the server.
+ */
+static int
+proto_next_pkt(const char *buf, size_t len, size_t *pos, const char **data,
+    size_t *dlen)
+{
+	size_t n = 0;
+	int i;
+
+	if (len - *pos < PKTSIZELEN)
+		goto bad;
+	for (i = 0; i < PKTSIZELEN; i++) {
+		char c = buf[*pos + i];
+
+		n <<= 4;
+		if (c >= '0' && c <= '9')
+			n |= c - '0';
+		else if (c >= 'a' && c <= 'f')
+			n |= c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F')
+			n |= c - 'A' + 10;
+		else
+			goto bad;
+	}
+	if (n == 0) {
+		*pos += PKTSIZELEN;
+		return (0);
+	}
+	if (n < PKTSIZELEN || n > MAXPKTSIZE + PKTSIZELEN || n > len - *pos)
+		goto bad;
+	*data = buf + *pos + PKTSIZELEN;
+	*dlen = n - PKTSIZELEN;
+	*pos += n;
+	return (1);
+bad:
+	fprintf(stderr, "fatal: protocol error: bad ref advertisement\n");
+	exit(128);
+}
+
+static void
+proto_parse_caps(char *caps, struct smart_head *smart_head)
+{
+	char *token, *string = caps;
+
+	while((token = strsep(&string, " ")) != NULL) {
+		if (!strcmp(token, "multi_ack"))
+			smart_head->cap |= PACKPROTO_MULTI_ACK;
+		else if (!strcmp(token, "multi_ack_detailed"))
+			smart_head->cap |= PACKPROTO_MULTI_ACK_DETAILED;
+		else if (!strcmp(token, "no-done"))
+			smart_head->cap |= PACKPROTO_MULTI_NO_DONE;
+		else if (!strcmp(token, "thin-pack"))
+			smart_head->cap |= PACKPROTO_THIN_PACK;
+		else if (!strcmp(token, "side-band"))
+			smart_head->cap |= PACKPROTO_SIDE_BAND;
+		else if (!strcmp(token, "side-band-64k"))
+			smart_head->cap |= PACKPROTO_SIDE_BAND_64K;
+		else if (!strcmp(token, "ofs-delta"))
+			smart_head->cap |= PACKPROTO_OFS_DELTA;
+		else if (!strncmp(token, "agent=", 6))
+			smart_head->cap |= PACKPROTO_AGENT;
+		else if (!strcmp(token, "shallow"))
+			smart_head->cap |= PACKPROTO_SHALLOW;
+		else if (!strcmp(token, "deepen-since"))
+			smart_head->cap |= PACKPROTO_DEEPEN_SINCE;
+		else if (!strcmp(token, "deepen-not"))
+			smart_head->cap |= PACKPROTO_DEEPEN_NOT;
+		else if (!strcmp(token, "deepen-relative"))
+			smart_head->cap |= PACKPROTO_DEEPEN_RELATIVE;
+		else if (!strcmp(token, "no-progress"))
+			smart_head->cap |= PACKPROTO_NO_PROGRESS;
+		else if (!strcmp(token, "include-tag"))
+			smart_head->cap |= PACKPROTO_INCLUDE_TAG;
+		else if (!strcmp(token, "report-status"))
+			smart_head->cap |= PACKPROTO_REPORT_STATUS;
+		else if (!strcmp(token, "delete-refs"))
+			smart_head->cap |= PACKPROTO_DELETE_REFS;
+		else if (!strcmp(token, "quiet"))
+			smart_head->cap |= PACKPROTO_QUIET;
+		else if (!strcmp(token, "atomic"))
+			smart_head->cap |= PACKPROTO_ATOMIC;
+		else if (!strcmp(token, "push-options"))
+			smart_head->cap |= PACKPROTO_PUSH_OPTIONS;
+		else if (!strcmp(token, "allow-tip-sha1-in-want"))
+			smart_head->cap |= PACKPROTO_ALLOW_TIP_SHA1_IN_WANT;
+		else if (!strcmp(token, "allow-reachable-sha1-in-want"))
+			smart_head->cap |= PACKPROTO_ALLOW_REACHABLE_SHA1_IN_WANT;
+		else if (!strcmp(token, "push-cert") ||
+		    !strncmp(token, "push-cert=", 10))
+			smart_head->cap |= PACKPROTO_PUSH_CERT;
+		else if (!strcmp(token, "filter"))
+			smart_head->cap |= PACKPROTO_FILTER;
+		else if (!strncmp(token, "symref=HEAD:", 12)) {
+			/*
+			 * Only HEAD's target is used, and it becomes a file
+			 * name and a config entry: it must be a valid branch.
+			 */
+			const char *target = token + 12;
+
+			if (strncmp(target, "refs/heads/", 11) == 0 &&
+			    ref_name_valid(target))
+				push_ref(smart_head, token + 7);
+		}
+	}
+}
+
+/*
+ * Parse out smart head response data: the ref advertisement, len bytes of
+ * pkt-lines ending with a flush packet.
  */
 int
-proto_parse_response(char *response, struct smart_head *smart_head)
+proto_parse_response(const char *response, size_t len,
+    struct smart_head *smart_head)
 {
-	char *position;
-	char *token, *string, *tofree;
-	long offset;
-	int count;
+	/* One packet's data, NUL-terminated for the string functions */
+	char line[MAXPKTSIZE + 1];
+	const char *data;
+	size_t pos = 0, dlen;
+	struct ref *newrefs;
+	char *name, *nul;
+	int count = 0, invalid = 0;
+	bool first = true;
 
-	position = response;
-	sscanf(position, "%04lx", &offset);
-	if (strncmp(position+PKTSIZELEN, "# service=", 10)==0) {
-		// XXX Record service name
-		position += offset;
-		/* The first four bytes are 0000, check and skip ahead */
-		if (strncmp(position, PKTFLUSH, PKTSIZELEN))
+	if (proto_next_pkt(response, len, &pos, &data, &dlen) == 0)
+		return (EINVAL);
+	if (dlen >= 10 && memcmp(data, "# service=", 10) == 0) {
+		/* Smart HTTP: the service line, then a flush */
+		if (proto_next_pkt(response, len, &pos, &data, &dlen) != 0)
 			return (EINVAL);
-		position += PKTSIZELEN;
-		sscanf(position, "%04lx", &offset);
+		if (proto_next_pkt(response, len, &pos, &data, &dlen) == 0)
+			return (EINVAL);
 	}
-	position += PKTSIZELEN;
-	strlcpy(smart_head->sha, position, HASH_SIZE+1);
 
-	tofree = string = strndup(position+41+strlen(position+41)+1,
-	    offset-(47+strlen(position+41)));
+	do {
+		memcpy(line, data, dlen);
+		line[dlen] = '\0';
+		if (dlen > 0 && line[dlen - 1] == '\n')
+			line[--dlen] = '\0';
 
-	while((token = strsep(&string, " \n")) != NULL) {    
-		if (!strncmp(token, "multi_ack", 9))    
-			smart_head->cap |= PACKPROTO_MULTI_ACK;    
-		else if (!strncmp(token, "multi_ack_detailed", 18))     
-			smart_head->cap |= PACKPROTO_MULTI_ACK_DETAILED;    
-		else if (!strncmp(token, "no-done", 7))    
-			smart_head->cap |= PACKPROTO_MULTI_NO_DONE;    
-		else if (!strncmp(token, "thin-pack", 9))      
-			smart_head->cap |= PACKPROTO_THIN_PACK;    
-		else if (!strncmp(token, "side-band", 9))      
-			smart_head->cap |= PACKPROTO_SIDE_BAND;       
-		else if (!strncmp(token, "side-band-64k", 13))     
-			smart_head->cap |= PACKPROTO_SIDE_BAND_64K;    
-		else if (!strncmp(token, "ofs-delta", 9))      
-			smart_head->cap |= PACKPROTO_OFS_DELTA;    
-		else if (!strncmp(token, "agent", 5))      
-			smart_head->cap |= PACKPROTO_AGENT;    
-		else if (!strncmp(token, "shallow", 7))      
-			smart_head->cap |= PACKPROTO_SHALLOW;	
-		else if (!strncmp(token, "deepen-since", 12))     
-			smart_head->cap |= PACKPROTO_DEEPEN_SINCE;    
-		else if (!strncmp(token, "deepen-not", 10))     
-			smart_head->cap |= PACKPROTO_DEEPEN_NOT;	
-		else if (!strncmp(token, "deepen-relative", 15))     
-			smart_head->cap |= PACKPROTO_DEEPEN_RELATIVE;    
-		else if (!strncmp(token, "no-progress", 11))     
-			smart_head->cap |= PACKPROTO_NO_PROGRESS;    
-		else if (!strncmp(token, "include-tag", 11))     
-			smart_head->cap |= PACKPROTO_INCLUDE_TAG;     
-		else if (!strncmp(token, "report-status", 13))     
-			smart_head->cap |= PACKPROTO_REPORT_STATUS;    
-		else if (!strncmp(token, "delete-refs", 11))     
-			smart_head->cap |= PACKPROTO_DELETE_REFS;    
-		else if (!strncmp(token, "quiet", 5))      
-			smart_head->cap |= PACKPROTO_QUIET;    
-		else if (!strncmp(token, "atomic", 6))    
-			smart_head->cap |= PACKPROTO_ATOMIC;    
-		else if (!strncmp(token, "push-options", 12))    
-			smart_head->cap |= PACKPROTO_PUSH_OPTIONS;    
-		else if (!strncmp(token, "allow-tip-sha1-in-want", 22))    
-			smart_head->cap |= PACKPROTO_ALLOW_TIP_SHA1_IN_WANT;    
-		else if (!strncmp(token, "allow-reachable-sha1-in-want", 28))    
-			smart_head->cap |= PACKPROTO_ALLOW_REACHABLE_SHA1_IN_WANT;    
-		else if (!strncmp(token, "push-cert", 9))    
-			smart_head->cap |= PACKPROTO_PUSH_CERT;    
-		else if (!strncmp(token, "filter", 6))    
-			smart_head->cap |= PACKPROTO_FILTER;    
-		else if (!strncmp(token, "symref", 6))    
-			push_ref(smart_head, strstr(token, "=") + 1);    
-	}    
-	free(tofree);
+		if (strncmp(line, "ERR ", 4) == 0) {
+			/* Not printed as is: it could hold terminal escapes */
+			fprintf(stderr, "fatal: remote error: ");
+			for (char *c = line + 4; *c != '\0'; c++)
+				fputc(isprint((unsigned char)*c) ? *c : '?', stderr);
+			fputc('\n', stderr);
+			exit(128);
+		}
 
-	position += offset - PKTSIZELEN;
+		/* The first line carries the capabilities after a NUL */
+		if (first) {
+			nul = memchr(line, '\0', dlen);
+			if (nul != NULL)
+				proto_parse_caps(nul + 1, smart_head);
+		}
 
-	/* Iterate through the refs */
-	count = 0;
-	while(strncmp(position, PKTFLUSH, PKTSIZELEN)) {
-		smart_head->refs = realloc(smart_head->refs, sizeof(struct smart_head) * (count+1));
-		sscanf(position, "%04lx", &offset);
-		strlcpy(smart_head->refs[count].sha, position+PKTSIZELEN, HASH_SIZE+1);
+		/* "<40 hex digits> <name>" */
+		if (strlen(line) < HASH_SIZE + 2 || line[HASH_SIZE] != ' ') {
+			fprintf(stderr, "fatal: protocol error: expected sha/ref\n");
+			exit(128);
+		}
+		line[HASH_SIZE] = '\0';
+		name = line + HASH_SIZE + 1;
+		if (!sha_hex_valid(line)) {
+			fprintf(stderr, "fatal: protocol error: expected sha/ref\n");
+			exit(128);
+		}
 
-		smart_head->refs[count].path = strndup(position+PKTSIZELEN+41,
-		    offset-(PKTSIZELEN+42));
+		if (first) {
+			strlcpy(smart_head->sha, line, HASH_SIZE+1);
+			first = false;
+			/* HEAD, or "capabilities^{}" in an empty repository */
+			if (strcmp(name, "HEAD") == 0 ||
+			    strcmp(name, "capabilities^{}") == 0)
+				continue;
+		}
 
-		position += offset;
+		/* Peeled tags ("refs/tags/v1^{}") are not cloned */
+		dlen = strlen(name);
+		if (dlen > 3 && strcmp(name + dlen - 3, "^{}") == 0)
+			continue;
+		if (!ref_name_valid(name)) {
+			invalid++;
+			continue;
+		}
+
+		newrefs = realloc(smart_head->refs, sizeof(struct ref) * (count+1));
+		if (newrefs == NULL) {
+			smart_head->refcount = count;
+			return (ENOMEM);
+		}
+		smart_head->refs = newrefs;
+		strlcpy(smart_head->refs[count].sha, line, HASH_SIZE+1);
+		smart_head->refs[count].path = strdup(name);
+		if (smart_head->refs[count].path == NULL) {
+			smart_head->refcount = count;
+			return (ENOMEM);
+		}
 		count++;
-	}
+	} while (proto_next_pkt(response, len, &pos, &data, &dlen) == 1);
+
+	if (invalid > 0)
+		fprintf(stderr, "warning: ignoring %d refs with invalid names\n",
+		    invalid);
 	smart_head->refcount = count;
 	return (0);
 }

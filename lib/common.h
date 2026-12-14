@@ -28,6 +28,7 @@
 #define __COMMON_H__
 
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #define EXIT_SUCCESS		0	/* Success */
@@ -106,7 +107,7 @@ extern const char *object_name[];
 #define SOURCE_PACK		0
 #define SOURCE_LOOSE		1
 
-#define CONTENT_HANDLER(sha, loose_handler, pack_handler, args) {	\
+#define CONTENT_HANDLER(sha, loose_handler, pack_handler, args) do {	\
 	if (loose_content_handler(sha, loose_handler, args))		\
 		pack_content_handler(sha, pack_handler, args);		\
 } while(0)
@@ -114,8 +115,8 @@ extern const char *object_name[];
 // XXX This may need to be migrated to a generic "object.h" or the like
 #include "loose.h"
 #include "pack.h"
-#define ITERATE_TREE(treesha, tree_handler, args) {					\
-	struct decompressed_object decompressed_object;					\
+#define ITERATE_TREE(treesha, tree_handler, args) do {					\
+	struct decompressed_object decompressed_object = { NULL, 0, 0 };		\
 	CONTENT_HANDLER(treesha, buffer_cb, pack_buffer_cb, &decompressed_object);	\
 	iterate_tree(&decompressed_object, tree_handler, args);				\
 } while(0)
@@ -138,6 +139,9 @@ void			sha_bin_to_str(uint8_t *bin, char *str);
 void			sha_str_to_bin(char *str, uint8_t *bin);
 void			sha_str_to_bin_network(char *str, uint8_t *bin);
 int			count_digits(int check);
+const char		*object_type_name(int type);
+bool			sha_hex_valid(const char *str);
+bool			ref_name_valid(const char *name);
 void			parse_commitcontent(struct commitcontent *commitcontent, char *header,
 			    long len);
 void			free_commitcontent(struct commitcontent *commitcontent);

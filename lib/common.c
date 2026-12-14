@@ -32,9 +32,10 @@
 #include <libgen.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
-#include <regex.h>
+#include <stdbool.h>
 
 #include "common.h"
 #include "pack.h"
@@ -71,33 +72,52 @@ const char *object_name[] = {
 void
 iterate_tree(struct decompressed_object *decompressed_object, tree_handler tree_handler, void *args)
 {
-	long offset = 0;
-	long space;
+	unsigned char *data = decompressed_object->data;
+	unsigned long size = decompressed_object->size;
+	unsigned long offset = 0;
+	unsigned char *sp, *nul;
+	size_t modelen;
 	uint8_t *shabin;
 	char shastr[HASH_SIZE+1], mode[7];
 	char *filename;
 	uint8_t type;
 
-	while(offset<decompressed_object->size) {
+	/* Each entry is "<mode> <filename>\0<20-byte binary sha>" */
+	while (data != NULL && offset < size) {
 		/* Get the file mode */
-		strlcpy(mode, (char *)decompressed_object->data+offset, 7);
-		if (mode[5] != ' ')
-			space = 6;
-		else
-			space = 5;
-		offset = offset + space;
-		mode[space] = '\0';
+		sp = memchr(data + offset, ' ', size - offset);
+		if (sp == NULL || (size_t)(sp - (data + offset)) >= sizeof(mode)) {
+			fprintf(stderr, "Malformed tree object\n");
+			break;
+		}
+		modelen = sp - (data + offset);
+		memcpy(mode, data + offset, modelen);
+		mode[modelen] = '\0';
+		offset = offset + modelen + 1;
 
-		filename = (char *)decompressed_object->data+offset+1;
-		offset = offset + strlen((char *)decompressed_object->data+offset) + 1;
+		/* Get the file name */
+		nul = memchr(data + offset, '\0', size - offset);
+		if (nul == NULL || size - (nul - data + 1) < 20) {
+			fprintf(stderr, "Malformed tree object\n");
+			break;
+		}
+		filename = (char *)data + offset;
+		offset = nul - data + 1;
 
 		/* Get the SHA, convert it to a string */
-		shabin = decompressed_object->data + offset;
+		shabin = data + offset;
 		sha_bin_to_str(shabin, shastr);
 		shastr[HASH_SIZE] = '\0';
 
-		/* Determine the type */
-		CONTENT_HANDLER(shastr, get_type_loose_cb, get_type_pack_cb, &type);
+		/*
+		 * Determine the type. A gitlink (submodule) names a commit in
+		 * another repository, so it is never in this object store.
+		 */
+		type = OBJ_UNKNOWN;
+		if (strcmp(mode, "160000") == 0)
+			type = OBJ_COMMIT;
+		else
+			CONTENT_HANDLER(shastr, get_type_loose_cb, get_type_pack_cb, &type);
 
 		if (tree_handler)
 			tree_handler(mode, type, shastr, filename, args);
@@ -112,13 +132,14 @@ iterate_tree(struct decompressed_object *decompressed_object, tree_handler tree_
 int
 git_repository_path()
 {
-	char *d = NULL;
+	char cwd[PATH_MAX];
+	char *d;
 	int s;
 	char path[PATH_MAX];
 	struct stat sb;
 	int ret = 1;
 
-	d = getcwd(d, PATH_MAX);
+	d = getcwd(cwd, sizeof(cwd));
 	if (d == NULL) {
 		fprintf(stderr, "Unable to get current directory: %s\n", strerror(errno));
 		exit(errno);
@@ -144,7 +165,6 @@ git_repository_path()
 		}
 	};
 
-	free(d);
 	return (ret);
 }
 
@@ -157,6 +177,7 @@ update_branch_pointer(char repodir, char *ref, char *sha)
 	if (reffile == NULL) {
 		exit(-1);
 	}
+	fclose(reffile);
 }
 
 /*
@@ -229,20 +250,74 @@ count_digits(int check)
 
 
 /*
- * Parse a commit header and content
+ * Splits "Name <email> time tz", the value of an author or committer
+ * header, as git does (split_ident_line): the name ends at the first '<'
+ * (trailing whitespace dropped), the email at the next '>', and the date
+ * follows the last '>'. Returns false if there is no <email>.
  * ToFree: Run the free_commitcontent() function
+ *
  */
+static bool
+parse_ident(const char *s, char **name, char **email, time_t *when, char **tz)
+{
+	const char *lt, *gt, *last_gt, *end, *p, *q;
+
+	lt = strchr(s, '<');
+	if (lt == NULL)
+		return (false);
+	gt = strchr(lt + 1, '>');
+	if (gt == NULL)
+		return (false);
+	last_gt = strrchr(gt, '>');
+
+	p = s;
+	for (end = lt; end > p && isspace((unsigned char)end[-1]); end--)
+		;
+	*name = strndup(p, end - p);
+	*email = strndup(lt + 1, gt - lt - 1);
+
+	/* Date and zone; missing or bad ones read as 0 +0000, as in git */
+	*when = 0;
+	*tz = NULL;
+	for (p = last_gt + 1; isspace((unsigned char)*p); p++)
+		;
+	for (q = p; *q >= '0' && *q <= '9'; q++)
+		;
+	if (q > p) {
+		time_t t = strtoll(p, NULL, 10);
+		for (p = q; isspace((unsigned char)*p); p++)
+			;
+		for (q = p + 1; *p != '\0' && (*p == '+' || *p == '-') &&
+		    *q >= '0' && *q <= '9'; q++)
+			;
+		/* Without a valid zone the date counts as missing */
+		if (q > p + 1 && (*p == '+' || *p == '-')) {
+			*when = t;
+			*tz = strndup(p, q - p);
+		}
+	}
+	if (*tz == NULL)
+		*tz = strdup("+0000");
+	return (true);
+}
+
 void
 parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 {
 	char *token, *tofree, *string;
 	int type = COMMITCONTENT_BLANK;
 	int size;
-	regex_t re;
-	regmatch_t m[5];
-
-	regcomp(&re, "[author|committer] (.*) <(.*)> ([0-9]*) (-?[0-9]*)", REG_EXTENDED);
-
+	/* Every field this function may leave unset starts empty */
+	commitcontent->treesha[0] = '\0';
+	commitcontent->author_name = NULL;
+	commitcontent->author_email = NULL;
+	commitcontent->author_time = 0;
+	commitcontent->author_tz = NULL;
+	commitcontent->committer_name = NULL;
+	commitcontent->committer_email = NULL;
+	commitcontent->committer_time = 0;
+	commitcontent->committer_tz = NULL;
+	commitcontent->gpgsig = NULL;
 	commitcontent->numparent = 0;
 	commitcontent->parent = NULL;
 	commitcontent->message = NULL;
@@ -251,37 +326,81 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 	tofree = string = strndup(header, len);
 
 	while((token = strsep(&string, "\n")) != NULL) {
+		/*
+		 * A multi-line header (gpgsig, PGP or SSH) continues while lines
+		 * start with a space; any other line ends it and is a header
+		 * of its own.
+		 */
+		if (type == COMMITCONTENT_GPGSIG) {
+			if (token[0] == ' ') {
+				size_t tlen = strlen(token + 1);
+				char *sig;
+
+				sig = realloc(commitcontent->gpgsig, size + 1 + tlen + 1);
+				if (sig == NULL) {
+					fprintf(stderr, "Unable to allocate memory\n");
+					exit(ENOMEM);
+				}
+				commitcontent->gpgsig = sig;
+				sig[size] = '\n';
+				memcpy(sig + size + 1, token + 1, tlen + 1);
+				size += 1 + tlen;
+				continue;
+			}
+			type = COMMITCONTENT_BLANK;
+		}
+
 		/* Single line */
 		if (type == COMMITCONTENT_BLANK && token[0] != ' ') {
+			/*
+			 * Object names become file paths and lookups: anything
+			 * but 40 hex digits is a corrupt commit, as in git.
+			 */
 			if (!strncmp(token, "tree ", 5)) {
+				if (!sha_hex_valid(token + 5)) {
+					fprintf(stderr, "fatal: bad tree pointer in commit\n");
+					exit(128);
+				}
 				strlcpy(commitcontent->treesha, token + 5, HASH_SIZE+1);
 			}
 			else if (!strncmp(token, "parent ", 7)) {
-				commitcontent->parent = realloc(commitcontent->parent,
+				char **parents;
+
+				if (!sha_hex_valid(token + 7)) {
+					fprintf(stderr, "fatal: bad parent in commit\n");
+					exit(128);
+				}
+				parents = realloc(commitcontent->parent,
 				    sizeof(char *) * (commitcontent->numparent+1));
-				commitcontent->parent[commitcontent->numparent] = malloc(HASH_SIZE+1);
-				strlcpy(commitcontent->parent[commitcontent->numparent], token+7, HASH_SIZE+1);
+				if (parents == NULL) {
+					fprintf(stderr, "Unable to allocate memory\n");
+					exit(ENOMEM);
+				}
+				commitcontent->parent = parents;
+				commitcontent->parent[commitcontent->numparent] = strdup(token + 7);
+				if (commitcontent->parent[commitcontent->numparent] == NULL) {
+					fprintf(stderr, "Unable to allocate memory\n");
+					exit(ENOMEM);
+				}
 				commitcontent->numparent++;
 			}
 			else if (!strncmp(token, "author ", 7)) {
-				if (regexec(&re, token, 5, m, 0) == REG_NOMATCH) {
+				if (!parse_ident(token + 7, &commitcontent->author_name,
+				    &commitcontent->author_email,
+				    &commitcontent->author_time,
+				    &commitcontent->author_tz)) {
 					fprintf(stderr, "Author not matched\n");
-					exit(0);
+					exit(128);
 				}
-				commitcontent->author_name = strndup(token + m[1].rm_so, m[1].rm_eo - m[1].rm_so);
-				commitcontent->author_email = strndup(token + m[2].rm_so, m[2].rm_eo - m[2].rm_so);
-				commitcontent->author_time = atol(token + m[3].rm_so);
-				commitcontent->author_tz = strndup(token + m[4].rm_so, m[4].rm_eo - m[4].rm_so);
 			}
 			else if (!strncmp(token, "committer ", 10)) {
-				if (regexec(&re, token, 5, m, 0) == REG_NOMATCH) {
+				if (!parse_ident(token + 10, &commitcontent->committer_name,
+				    &commitcontent->committer_email,
+				    &commitcontent->committer_time,
+				    &commitcontent->committer_tz)) {
 					fprintf(stderr, "Committer not matched\n");
-					exit(0);
+					exit(128);
 				}
-				commitcontent->committer_name = strndup(token + m[1].rm_so, m[1].rm_eo - m[1].rm_so);
-				commitcontent->committer_email = strndup(token + m[2].rm_so, m[2].rm_eo - m[2].rm_so);
-				commitcontent->committer_time = atol(token + m[3].rm_so);
-				commitcontent->committer_tz = strndup(token + m[4].rm_so, m[4].rm_eo - m[4].rm_so);
 			}
 			else if (!strncmp(token, "gpgsig ", 7)) {
 				type = COMMITCONTENT_GPGSIG;
@@ -291,14 +410,6 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 			else if (token[0] == '\0')
 				type = COMMITCONTENT_MESSAGE;
 		}
-		else if (type == COMMITCONTENT_GPGSIG) {
-			commitcontent->gpgsig = realloc(commitcontent->gpgsig, size + strlen(token) + 1);
-			commitcontent->gpgsig[size] = '\n';
-			strncpy(commitcontent->gpgsig + size + 1, token + 1, strlen(token));
-			size += strlen(token) + 1;
-			if (!strncmp(token, " -----END PGP SIGNATURE-----", 28))
-				type = COMMITCONTENT_BLANK;
-		}
 		else if (type == COMMITCONTENT_MESSAGE) {
 			commitcontent->message = realloc(commitcontent->message,
 			    sizeof(char *) * (commitcontent->lines+1));
@@ -307,7 +418,6 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 		}
 	}
 
-	regfree(&re);
 	free(tofree);
 }
 
@@ -315,32 +425,95 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 void
 free_commitcontent(struct commitcontent *commitcontent)
 {
-	if (commitcontent->author_name)
-		free(commitcontent->author_name);
-	if (commitcontent->author_email)
-		free(commitcontent->author_email);
-	if (commitcontent->author_tz)
-		free(commitcontent->author_tz);
+	/* free(3) accepts NULL; reset each pointer so a second call is safe */
+	free(commitcontent->author_name);
+	free(commitcontent->author_email);
+	free(commitcontent->author_tz);
+	commitcontent->author_name = NULL;
+	commitcontent->author_email = NULL;
+	commitcontent->author_tz = NULL;
 
-	if (commitcontent->committer_name)
-		free(commitcontent->committer_name);
-	if (commitcontent->committer_name)
-		free(commitcontent->committer_email);
-	if (commitcontent->committer_name)
-		free(commitcontent->committer_tz);
+	free(commitcontent->committer_name);
+	free(commitcontent->committer_email);
+	free(commitcontent->committer_tz);
+	commitcontent->committer_name = NULL;
+	commitcontent->committer_email = NULL;
+	commitcontent->committer_tz = NULL;
 
 	if (commitcontent->parent) {
-		for(int x=0;x>commitcontent->numparent;x++)
+		for(int x=0;x<commitcontent->numparent;x++)
 			free(commitcontent->parent[x]);
 		free(commitcontent->parent);
 	}
+	commitcontent->parent = NULL;
+	commitcontent->numparent = 0;
 
 	if (commitcontent->message) {
-		for(int x=0;x>commitcontent->lines;x++)
+		for(int x=0;x<commitcontent->lines;x++)
 			free(commitcontent->message[x]);
 		free(commitcontent->message);
 	}
+	commitcontent->message = NULL;
+	commitcontent->lines = 0;
 
-	if (commitcontent->gpgsig)
-		free(commitcontent->gpgsig);
+	free(commitcontent->gpgsig);
+	commitcontent->gpgsig = NULL;
+}
+
+/* Name of an object type, or "unknown" for anything that is not one */
+const char *
+object_type_name(int type)
+{
+	if (type < 0 || type >= (int)nitems(object_name) ||
+	    object_name[type] == NULL)
+		return ("unknown");
+	return (object_name[type]);
+}
+
+/* Returns true if str is exactly 40 lowercase hexadecimal digits */
+bool
+sha_hex_valid(const char *str)
+{
+	return (str != NULL && strlen(str) == HASH_SIZE &&
+	    strspn(str, "0123456789abcdef") == HASH_SIZE);
+}
+
+/*
+ * Returns true if name is a valid ref name under refs/, following git's
+ * check-ref-format rules. Ref names from a server become file paths and
+ * config entries, so anything that could leave .git/refs (such as "..")
+ * or break a file format (control characters) is refused.
+ */
+bool
+ref_name_valid(const char *name)
+{
+	const char *c, *comp;
+	size_t len;
+
+	if (name == NULL || strncmp(name, "refs/", 5) != 0)
+		return (false);
+	len = strlen(name);
+	if (len >= 1000 || name[len - 1] == '/' || name[len - 1] == '.')
+		return (false);
+	if (strstr(name, "..") != NULL || strstr(name, "@{") != NULL ||
+	    strstr(name, "//") != NULL)
+		return (false);
+	for (c = name; *c != '\0'; c++) {
+		if ((unsigned char)*c < 0x20 || *c == 0x7f ||
+		    strchr(" ~^:?*[\\", *c) != NULL)
+			return (false);
+	}
+	/* No component may start with '.' or end with ".lock" */
+	for (comp = name; comp != NULL; comp = strchr(comp, '/')) {
+		size_t clen;
+
+		if (*comp == '/')
+			comp++;
+		clen = strcspn(comp, "/");
+		if (clen == 0 || comp[0] == '.')
+			return (false);
+		if (clen >= 5 && strncmp(comp + clen - 5, ".lock", 5) == 0)
+			return (false);
+	}
+	return (true);
 }

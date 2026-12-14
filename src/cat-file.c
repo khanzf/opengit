@@ -31,6 +31,7 @@
 #include <sys/mman.h>
 #include <dirent.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,6 +82,11 @@ cat_loose_object_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 	if (loosearg->step == 0) {
 		loosearg->step++;
 		hdr_offset = loose_get_headers(buf, size, arg);
+		if (loosearg->type == OBJ_UNKNOWN) {
+			fprintf(stderr, "fatal: loose object %s is corrupt\n",
+			    loosearg->sha);
+			exit(128);
+		}
 		switch(loosearg->cmd) {
 		case CAT_FILE_TYPE:
 			loose_get_headers(buf, size, loosearg);
@@ -115,7 +121,7 @@ cat_loose_object_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 static void
 print_tree(char *mode, uint8_t type, char *sha, char *filename, void *args)
 {
-	printf("%06d %s %s\t%s\n", atoi(mode), object_name[type], sha, filename);
+	printf("%06d %s %s\t%s\n", atoi(mode), object_type_name(type), sha, filename);
 }
 
 /* Print out content of pack objects */
@@ -130,7 +136,8 @@ print_content(int packfd, struct objectinfo *objectinfo, char *sha)
 		writer_args.fd = STDOUT_FILENO;
 		writer_args.sent = 0;
 		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		deflate_caller(packfd, NULL, NULL, write_cb, &writer_args);
+		deflate_caller_sized(packfd, NULL, NULL, write_cb, &writer_args,
+		    objectinfo->psize);
 	}
 	else {
 		pack_delta_content(packfd, objectinfo, NULL);
@@ -148,9 +155,12 @@ print_size(int packfd, struct objectinfo *objectinfo)
 		struct decompressed_object decompressed_object;
 		decompressed_object.size = 0;
 		decompressed_object.data = NULL;
+		decompressed_object.deflated_size = 0;
 		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		deflate_caller(packfd, NULL, NULL, buffer_cb, &decompressed_object);
+		deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
+		    &decompressed_object, objectinfo->psize);
 		printf("%lu\n", decompressed_object.size);
+		free(decompressed_object.data);
 	}
 	else {
 		pack_delta_content(packfd, objectinfo, NULL);
@@ -196,11 +206,26 @@ cat_file_get_content(char *sha_str, uint8_t flags)
 	loosearg.step = 0;
 	loosearg.sent = 0;
 	loosearg.sha = sha_str;
+	/* Only set by the loose handler, a packed object leaves it unknown */
+	loosearg.type = OBJ_UNKNOWN;
+	loosearg.decompressed_object.data = NULL;
+	loosearg.decompressed_object.size = 0;
+	loosearg.decompressed_object.deflated_size = 0;
 
 	CONTENT_HANDLER(sha_str, cat_loose_object_cb, cat_file_pack_handler, &loosearg);
-	if (loosearg.type == OBJ_TREE) {
+	/* A loose tree printed with -p was buffered by cat_loose_object_cb */
+	if (flags == CAT_FILE_PRINT && loosearg.type == OBJ_TREE) {
 		iterate_tree(&loosearg.decompressed_object, print_tree, NULL);
 	}
+}
+
+/* Returns true if str is a full 40-character hexadecimal object name */
+static bool
+cat_file_valid_sha(const char *str)
+{
+	if (str == NULL || strlen(str) != HASH_SIZE)
+		return (false);
+	return (strspn(str, "0123456789abcdef") == HASH_SIZE);
 }
 
 int
@@ -208,7 +233,7 @@ cat_file_main(int argc, char *argv[])
 {
 	int ret = 0;
 	int ch;
-	char *sha_str;
+	char *sha_str = NULL;
 	uint8_t flags = 0;
 
 	argc--; argv++;
@@ -216,31 +241,34 @@ cat_file_main(int argc, char *argv[])
 	while((ch = getopt_long(argc, argv, "p:t:s:", long_options, NULL)) != -1)
 		switch(ch) {
 		case 'p':
-			argc--;
-			argv++;
-			sha_str = argv[1];
+			sha_str = optarg;
 			flags = CAT_FILE_PRINT;
 			break;
 		case 't':
-			argc--;
-			argv++;
-			sha_str = argv[1];
+			sha_str = optarg;
 			flags = CAT_FILE_TYPE;
 			break;
 		case 's':
-			argc--;
-			argv++;
-			sha_str = argv[1];
+			sha_str = optarg;
 			flags = CAT_FILE_SIZE;
 			break;
 		default:
 			printf("cat-file: Currently not implemented\n");
-			cat_file_usage(0);
+			cat_file_usage(EXIT_INVALID_COMMAND);
 		}
 
-	if (git_repository_path() == -1) {
-		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git");
-		exit(0);
+	if (flags == 0)
+		cat_file_usage(EXIT_INVALID_COMMAND);
+	/* Refs such as HEAD are not resolved, only full object names */
+	if (!cat_file_valid_sha(sha_str)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n",
+		    sha_str ? sha_str : "");
+		exit(128);
+	}
+
+	if (git_repository_path() != 0) {
+		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git\n");
+		exit(128);
 	}
 
 	switch(flags) {

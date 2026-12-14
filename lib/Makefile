@@ -9,6 +9,6 @@ SRCS=		buffering.c common.c index.c ini.c loose.c pack.c protocol.c \
 CFLAGS+=	-DNDEBUG -Wall -Wunreachable-code -Werror -fPIC
 CC=		gcc
 .endif
-CFLAGS+=	-Wall
+CFLAGS+=	-Wall -fPIC
 
 .include <bsd.lib.mk>

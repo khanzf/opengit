@@ -62,12 +62,22 @@ void
 parse_color_opt(const char *optarg)
 {
 
+	const char *term;
+
 	if (optarg == NULL || strcasecmp(optarg, "always") == 0)
 		color = true;
 	else if (strcasecmp(optarg, "never") == 0)
 		color = false;
-	else if (strcasecmp(optarg, "auto") == 0)
-		color = isatty(STDOUT_FILENO);
+	else if (strcasecmp(optarg, "auto") == 0) {
+		/* As git: only on a terminal, and not on a dumb one */
+		term = getenv("TERM");
+		color = isatty(STDOUT_FILENO) &&
+		    !(term != NULL && strcmp(term, "dumb") == 0);
+	} else {
+		fprintf(stderr, "error: option `color' expects \"always\", "
+		    "\"auto\", or \"never\"\n");
+		exit(EXIT_INVALID_COMMAND);
+	}
 }
 
 void
@@ -87,7 +97,7 @@ usage()
 	printf("   hash-object   Computes object ID and optionally create an object from a file\n");
 	printf("   update-index  Register file contents in the working tree to the index\n");
 	printf("\n");
-	exit(0);
+	exit(1);
 }
 
 int
@@ -108,7 +118,5 @@ main(int argc, char *argv[])
 	if (ch == cmd_count)
 		usage();
 
-	cmds[ch].c_func(argc, argv);
-
-	return (0);
+	return (cmds[ch].c_func(argc, argv));
 }

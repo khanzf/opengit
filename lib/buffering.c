@@ -33,9 +33,12 @@
 ssize_t
 buf_read(int fd, void *buf, size_t count, read_handler read_handler, void *arg)
 {
-	count = read(fd, buf, count);
-	if (read_handler)
-		read_handler(buf, count, arg);
+	ssize_t r;
 
-	return (count);
+	/* On an error, r is -1: never hand that to the handler as a length */
+	r = read(fd, buf, count);
+	if (read_handler && r > 0)
+		read_handler(buf, r, arg);
+
+	return (r);
 }

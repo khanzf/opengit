@@ -129,12 +129,12 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 		destfd = mkstemp(tpath);
 		if (destfd == -1) {
 			fprintf(stderr, "Unable to temporary file %s, exiting.\n", tpath);
-			exit(0);
+			exit(128);
 		}
 		dest = fdopen(destfd, "w");
 		if (dest == NULL) {
 			fprintf(stderr, "Unable to fdopen() file, exiting.\n");
-			exit(0);
+			exit(128);
 		}
 		add_zlib_content(&strm, dest, Z_NO_FLUSH);
 	}
@@ -161,6 +161,12 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 	if (flags & CMD_HASH_OBJECT_WRITE) {
 		assert(r == Z_STREAM_END);
 		(void)deflateEnd(&strm);
+		/* Flush and close the object before it is renamed into place */
+		if (fclose(dest) != 0) {
+			fprintf(stderr, "Unable to write %s, exiting.\n", tpath);
+			unlink(tpath);
+			exit(127);
+		}
 
 		/* Build the object directory prefix */
 		snprintf(objpath, PATH_MAX, "%s/objects/%c%c/", dotgitpath,
@@ -205,21 +211,25 @@ hash_object_main(int argc, char *argv[])
 	argc = argc - q;
 	argv = argv + q;
 
-	git_repository_path();
+	/* Only writing an object needs a repository */
+	if (git_repository_path() != 0 && (flags & CMD_HASH_OBJECT_WRITE)) {
+		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git\n");
+		exit(128);
+	}
 
 	if (flags & CMD_HASH_OBJECT_STDIN) {
 		printf("stdin, currently unimplemented, exiting.\n");
-		exit(0);
+		exit(EXIT_INVALID_COMMAND);
 	}
 
-	if (argv[1]) {
+	if (argc > 1) {
 		int fd;
 		struct stat sb;
 
 		fd = open(argv[1], O_RDONLY);
 		if (fd == -1) {
 			fprintf(stderr, "Unable to open file %s, exiting.\n", argv[1]);
-			exit(0);
+			exit(128);
 		}
 
 		if (fstat(fd, &sb) != 0) {
@@ -227,9 +237,22 @@ hash_object_main(int argc, char *argv[])
 			exit(127);
 		}
 		dobject.size = sb.st_size;
-		dobject.data = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+		if (sb.st_size == 0) {
+			/* mmap(2) of a zero-length file fails */
+			dobject.data = NULL;
+		} else {
+			dobject.data = mmap(NULL, sb.st_size, PROT_READ,
+			    MAP_PRIVATE, fd, 0);
+			if (dobject.data == MAP_FAILED) {
+				fprintf(stderr, "Unable to mmap(2) %s, exiting.\n",
+				    argv[1]);
+				exit(127);
+			}
+		}
 		ret = hash_object_write(flags, dobject, OBJ_BLOB);
-		munmap(dobject.data, sb.st_size);
+		if (dobject.data != NULL)
+			munmap(dobject.data, sb.st_size);
+		close(fd);
 	}
 
 	return (ret);

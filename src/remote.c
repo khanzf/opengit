@@ -26,6 +26,9 @@
  */
 
 #define _WITH_DPRINTF
+#include <sys/stat.h>
+#include <errno.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -59,12 +62,86 @@ remote_usage(int type)
 	return (0);
 }
 
+/* Lines of one [branch] section, held until it is known whether it tracks */
+struct linebuf {
+	char	**lines;
+	int	  count;
+};
+
+static void
+remote_buffer_line(struct linebuf *lb, const char *line)
+{
+	lb->lines = realloc(lb->lines, sizeof(char *) * (lb->count + 1));
+	if (lb->lines == NULL || (lb->lines[lb->count] = strdup(line)) == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	lb->count++;
+}
+
+/* Returns the value of "key = value" in line, or NULL if key does not match */
+static const char *
+remote_line_value(const char *line, const char *key, size_t *vlen)
+{
+	const char *p = line + strspn(line, " \t");
+	size_t klen = strlen(key);
+
+	if (strncmp(p, key, klen) != 0)
+		return (NULL);
+	p += klen;
+	p += strspn(p, " \t");
+	if (*p != '=')
+		return (NULL);
+	p++;
+	p += strspn(p, " \t");
+	*vlen = strcspn(p, " \t\r\n");
+	return (p);
+}
+
+/*
+ * Writes a buffered [branch] section. If it tracks the removed remote, its
+ * remote and merge settings are dropped, as git remote remove does.
+ */
+static void
+remote_flush_branch(FILE *out, struct linebuf *lb, const char *repopath)
+{
+	const char *v;
+	size_t vlen;
+	bool tracks = false;
+	int i;
+
+	for (i = 0; i < lb->count; i++) {
+		v = remote_line_value(lb->lines[i], "remote", &vlen);
+		if (v != NULL && vlen == strlen(repopath) &&
+		    strncmp(v, repopath, vlen) == 0)
+			tracks = true;
+	}
+	for (i = 0; i < lb->count; i++) {
+		if (tracks && (remote_line_value(lb->lines[i], "remote", &vlen) ||
+		    remote_line_value(lb->lines[i], "merge", &vlen)))
+			;
+		else
+			fputs(lb->lines[i], out);
+		free(lb->lines[i]);
+	}
+	free(lb->lines);
+	lb->lines = NULL;
+	lb->count = 0;
+}
+
 int
 remote_remove(int argc, char *argv[], uint8_t flags)
 {
+	enum { KEEP, SKIP_SECTION, IN_BRANCH } state;
+	struct linebuf branch = { NULL, 0 };
 	char tmpconfig[PATH_MAX];
+	char config[PATH_MAX];
+	char header[PATH_MAX];
+	char line[4096];
 	char *repopath;
 	struct section *cur_section = sections;
+	FILE *in, *out;
+	bool werr;
 	int fd;
 	int match = 0;
 
@@ -74,8 +151,8 @@ remote_remove(int argc, char *argv[], uint8_t flags)
 	repopath = argv[1];
 
 	while (cur_section) {
-		if (cur_section->type == REMOTE && \
-		    !strncmp(cur_section->repo_name, repopath, strlen(repopath))) {
+		if (cur_section->type == REMOTE && cur_section->repo_name &&
+		    strcmp(cur_section->repo_name, repopath) == 0) {
 			match = 1;
 			break;
 		}
@@ -87,18 +164,74 @@ remote_remove(int argc, char *argv[], uint8_t flags)
 		return (128);
 	}
 
-	cur_section = sections;
+	snprintf(config, sizeof(config), "%s/config", dotgitpath);
+	in = fopen(config, "r");
+	if (in == NULL) {
+		fprintf(stderr, "Unable to open %s: %s\n", config, strerror(errno));
+		return (128);
+	}
 
 	snprintf(tmpconfig, sizeof(tmpconfig), "%s/.config.XXXXXX", dotgitpath);
 	fd = mkstemp(tmpconfig);
-	if (fd == -1) {
+	if (fd == -1 || (out = fdopen(fd, "w")) == NULL) {
 		fprintf(stderr, "Unable to open temporary file: %s\n", tmpconfig);
-		return (-1);
+		if (fd != -1) {
+			close(fd);
+			unlink(tmpconfig);
+		}
+		fclose(in);
+		return (128);
 	}
 
-	/* Rewrite config file */
-	ini_write_config(fd, cur_section);
-	close(fd);
+	/*
+	 * Rewrite the config as text so that sections this parser does not
+	 * understand ([branch], [user], ...) are kept. Drop the remote's own
+	 * section, and the remote/merge settings of branches that track it.
+	 */
+	snprintf(header, sizeof(header), "[remote \"%s\"]", repopath);
+	state = KEEP;
+	while (fgets(line, sizeof(line), in) != NULL) {
+		char *p = line + strspn(line, " \t");
+		size_t len = strcspn(p, "\r\n");
+
+		if (*p == '[') {
+			/* A new section ends any buffered [branch] section */
+			if (state == IN_BRANCH)
+				remote_flush_branch(out, &branch, repopath);
+			if (len == strlen(header) && !strncmp(p, header, len))
+				state = SKIP_SECTION;
+			else if (!strncmp(p, "[branch ", 8))
+				state = IN_BRANCH;
+			else
+				state = KEEP;
+		}
+
+		if (state == SKIP_SECTION)
+			continue;
+		if (state == IN_BRANCH)
+			remote_buffer_line(&branch, line);
+		else
+			fputs(line, out);
+	}
+	if (state == IN_BRANCH)
+		remote_flush_branch(out, &branch, repopath);
+	fclose(in);
+
+	/* Always close the stream, then check that everything was written */
+	werr = (fflush(out) != 0 || fsync(fileno(out)) != 0);
+	if (fclose(out) != 0)
+		werr = true;
+	if (werr) {
+		fprintf(stderr, "Unable to write %s\n", tmpconfig);
+		unlink(tmpconfig);
+		return (128);
+	}
+	if (chmod(tmpconfig, 0644) != 0 || rename(tmpconfig, config) != 0) {
+		fprintf(stderr, "Unable to replace %s: %s\n", config,
+		    strerror(errno));
+		unlink(tmpconfig);
+		return (128);
+	}
 
 	return (0);
 }
@@ -166,20 +299,24 @@ remote_main(int argc, char *argv[])
 		}
 
 
-	if (git_repository_path() == -1) {
-		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git");
-		exit(0);
+	if (git_repository_path() != 0) {
+		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git\n");
+		exit(128);
 	}
 
 	config_parser();
 
 	switch (cmd) {
+		case CMD_ADD:
+			fprintf(stderr, "ogit remote add: currently not implemented\n");
+			ret = EXIT_INVALID_COMMAND;
+			break;
 		case CMD_REMOVE:
-			remote_remove(argc, argv, flags);
+			ret = remote_remove(argc, argv, flags);
 			break;
 		case CMD_DEFAULT:
 		default:
-			remote_list(argc, argv, flags);
+			ret = remote_list(argc, argv, flags);
 			break;
 	}
 	

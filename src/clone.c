@@ -25,12 +25,16 @@
  * SUCH DAMAGE.
  */
 
+#include <sys/types.h>
 #include <sys/stat.h>
+#include <fts.h>
 #include <assert.h>
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <getopt.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -43,6 +47,9 @@
 #include "lib/zlib-handler.h"
 #include "clone.h"
 #include "init.h"
+
+/* The most ref advertisement a server may send, in bytes */
+#define CLONE_MAX_ADVERTISEMENT	(256 * 1024 * 1024)
 
 static struct clone_handler clone_handlers[] = {
 	{
@@ -66,6 +73,48 @@ static struct clone_handler clone_handlers[] = {
 /* XXX Assume ssh by default? */
 static struct clone_handler *default_handler = NULL;
 
+/* Set while a clone is in progress: removed if the clone fails */
+static char *clone_cleanup_dir = NULL;
+
+/*
+ * Description: Removes a partially created clone, like git does when a clone
+ * fails. Registered with atexit(3), as most errors exit(3) from deep inside
+ * the library. FTS_PHYSICAL: symlinks inside the clone are never followed.
+ */
+static void
+clone_cleanup(void)
+{
+	char *paths[2];
+	FTS *fts;
+	FTSENT *ent;
+
+	if (clone_cleanup_dir == NULL)
+		return;
+	paths[0] = clone_cleanup_dir;
+	paths[1] = NULL;
+	clone_cleanup_dir = NULL;
+
+	fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
+	if (fts == NULL)
+		return;
+	while ((ent = fts_read(fts)) != NULL) {
+		switch (ent->fts_info) {
+		case FTS_DP:
+			(void)rmdir(ent->fts_accpath);
+			break;
+		case FTS_F:
+		case FTS_SL:
+		case FTS_SLNONE:
+		case FTS_DEFAULT:
+			(void)unlink(ent->fts_accpath);
+			break;
+		default:
+			break;
+		}
+	}
+	fts_close(fts);
+}
+
 static struct option long_options[] =
 {
 	{NULL, 0, NULL, 0}
@@ -82,23 +131,26 @@ get_repo_dir(char *path)
 	int x, end;
 
 	x = strlen(path);
-	if (path[x-1] == '/')
+	if (x > 0 && path[x-1] == '/')
 		x--;
 	end = x;
 	/* Check if the URL ends in .git or .git/ */
-	if (!strncmp(path+x-PKTSIZELEN, ".git", 4))
+	if (x >= 4 && !strncmp(path+x-4, ".git", 4))
 		end = x - 4;
 
-	/* Find the first '/' */
-	for(;path[x-1]!='/' && x !=0;x--);
-	if (x == 0) {
-		fprintf(stderr, "There must be a pathname, failure.\n");
-		exit(-1);
+	/* Find the last '/', or the ':' of an scp-style ssh path */
+	for(;x != 0 && path[x-1] != '/' && path[x-1] != ':';x--);
+	if (x == 0 || end <= x) {
+		fprintf(stderr, "fatal: could not guess a directory name from "
+		    "'%s'\n", path);
+		exit(128);
 	}
 
 	reponame = strndup(path+x, end-x);
 	return (reponame);
 }
+
+static bool clone_wanted_ref(const struct ref *ref);
 
 static void
 populate_packed_refs(char *repodir, struct smart_head *smart_head)
@@ -111,9 +163,13 @@ populate_packed_refs(char *repodir, struct smart_head *smart_head)
 	if (refs == NULL) {
 		fprintf(stderr, "Unable to open file for writing. %s.\n",
 		    path);
+		return;
 	}
 
 	for(int x=0;x<smart_head->refcount;x++) {
+		/* Only refs whose objects were requested in the pack */
+		if (!clone_wanted_ref(&smart_head->refs[x]))
+			continue;
 		fwrite(smart_head->refs[x].sha, HASH_SIZE, 1, refs);
 		fprintf(refs, " %s\n", smart_head->refs[x].path);
 	}
@@ -128,9 +184,16 @@ populate_symrefs(char *repodir, struct smart_head *smart_head)
 	struct symref *ref;
 	FILE *symfile;
 
-	/* HEAD -> refs/heads/master */
+	/*
+	 * HEAD -> refs/heads/master. Only HEAD is written, to a fixed path:
+	 * a name from the server never becomes a file name here.
+	 */
 	STAILQ_FOREACH(ref, &smart_head->symrefs, link) {
-		snprintf(path, sizeof(path), "%s/.git/%s", repodir, ref->symbol);
+		if (strcmp(ref->symbol, "HEAD") != 0 ||
+		    strncmp(ref->path, "refs/heads/", 11) != 0 ||
+		    !ref_name_valid(ref->path))
+			continue;
+		snprintf(path, sizeof(path), "%s/.git/HEAD", repodir);
 		symfile = fopen(path, "w");
 		if (symfile == NULL) {
 			fprintf(stderr, "Unable to open file for writing. %s.\n",
@@ -143,13 +206,35 @@ populate_symrefs(char *repodir, struct smart_head *smart_head)
 	}
 }
 
+/*
+ * Description: Returns the branch name the remote HEAD points to, taken from
+ * the symref=HEAD:refs/heads/<name> capability. Falls back to "master" if the
+ * server did not advertise one, or advertised an invalid one: the name
+ * becomes a path under .git/refs/heads and a config section.
+ */
+static const char *
+head_branch_name(struct smart_head *smart_head)
+{
+	struct symref *ref;
+
+	STAILQ_FOREACH(ref, &smart_head->symrefs, link) {
+		if (strcmp(ref->symbol, "HEAD") == 0 &&
+		    strncmp(ref->path, "refs/heads/", 11) == 0 &&
+		    ref_name_valid(ref->path))
+			return (ref->path + 11);
+	}
+
+	return ("master");
+}
+
 static void
-clone_initial_config(char *uri, char *repodir)
+clone_initial_config(char *uri, char *repodir, const char *branchname)
 {
 	struct section core;
 	struct section remote;
 	struct section branch;
 	char path[PATH_MAX];
+	char merge[PATH_MAX];
 	int fd;
 
 	/* Adds core, remote and branch */
@@ -166,9 +251,10 @@ clone_initial_config(char *uri, char *repodir)
 	remote.fetch = "+refs/heads/*:refs/remotes/origin/*";
 
 	branch.type = BRANCH;
-	branch.repo_name = "master";
+	snprintf(merge, sizeof(merge), "refs/heads/%s", branchname);
+	branch.repo_name = (char *)branchname;
 	branch.remote = "origin";
-	branch.merge = "refs/heads/master";
+	branch.merge = merge;
 
 	core.next = &remote;
 	remote.next = &branch;
@@ -176,13 +262,63 @@ clone_initial_config(char *uri, char *repodir)
 
 	strlcpy(path, repodir, PATH_MAX);
 	strlcat(path, "/.git/config", PATH_MAX);
-	fd = open(path, O_WRONLY | O_CREAT, 0660);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0660);
 	if (fd == -1) {
 		fprintf(stderr, "1 Unable to open file %s: %s\n", path, strerror(errno));
 		exit(errno);
 	}
 
 	ini_write_config(fd, &core);
+	close(fd);
+}
+
+/*
+ * Description: Used to loop through each tree object and iteratively
+ * through each sub-tree object.
+ * Handler for iterate_tree
+ */
+/*
+ * Description: Whether a tree entry's name is safe to create on disk. Like
+ * git, refuse names that would leave the directory or touch .git, which a
+ * malicious repository could otherwise use to write outside the clone.
+ */
+static bool
+clone_valid_tree_name(const char *name)
+{
+	if (name[0] == '\0' || strchr(name, '/') != NULL)
+		return (false);
+	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+		return (false);
+	if (strcasecmp(name, ".git") == 0)
+		return (false);
+	return (true);
+}
+
+/*
+ * Description: Creates a directory of the work tree. One that already
+ * exists is used only if it really is a directory: a tree may list a name
+ * twice, first as a symlink to somewhere else and then as a directory, and
+ * writing into the symlink would put files outside the clone.
+ */
+static void
+clone_mkdir(const char *path)
+{
+	struct stat sb;
+	int error;
+
+	if (mkdir(path, 0777) == 0)
+		return;
+	error = errno;
+	if (error == EEXIST && lstat(path, &sb) == 0 && S_ISDIR(sb.st_mode))
+		return;
+	if (error == EEXIST) {
+		fprintf(stderr, "fatal: refusing to check out into %s: "
+		    "it exists and is not a directory\n", path);
+		exit(128);
+	}
+	fprintf(stderr, "fatal: unable to create %s: %s\n", path,
+	    strerror(error));
+	exit(128);
 }
 
 /*
@@ -196,23 +332,75 @@ generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *ar
 	char *prefix = arg;
 	char *buildpath = prefix;
 	char *fn = prefix + strlen(prefix);
-	int imode;
+	long lmode;
+	int n;
 
-	imode = strtol(mode+2, 0, 8);
-	snprintf(fn, PATH_MAX, "/%s", filename);
+	if (!clone_valid_tree_name(filename)) {
+		fprintf(stderr, "fatal: refusing to check out invalid path '%s'\n",
+		    filename);
+		exit(128);
+	}
+	/* fn points into prefix, a PATH_MAX buffer */
+	n = snprintf(fn, PATH_MAX - (fn - prefix), "/%s", filename);
+	if (n < 0 || n >= PATH_MAX - (fn - prefix)) {
+		*fn = '\0';
+		fprintf(stderr, "fatal: path too long: %s/%s\n", prefix, filename);
+		exit(128);
+	}
+
+	lmode = strtol(mode, NULL, 8);
 	if (type == OBJ_TREE) {
-		mkdir(buildpath, 0777);
+		clone_mkdir(buildpath);
 		ITERATE_TREE(sha, generate_tree_item, prefix);
+	}
+	else if (lmode == 0160000) {
+		/* A submodule is checked out as an empty directory, as git does */
+		clone_mkdir(buildpath);
+	}
+	else if (lmode == 0120000) {
+		/* A symlink's blob holds the link target */
+		struct decompressed_object target = { NULL, 0, 0 };
+		unsigned char *nul;
+		char *link;
+
+		CONTENT_HANDLER(sha, buffer_cb, pack_buffer_cb, &target);
+		link = (char *)target.data;
+		/* A loose object still has its "blob <size>\0" header */
+		if (target.data != NULL &&
+		    (nul = memchr(target.data, '\0', target.size)) != NULL) {
+			link = (char *)nul + 1;
+			target.size -= (nul + 1) - target.data;
+		}
+		link = strndup(link ? link : "", target.size);
+		if (link == NULL || symlink(link, buildpath) != 0) {
+			fprintf(stderr, "fatal: unable to create symlink %s: %s\n",
+			    buildpath, strerror(errno));
+			exit(128);
+		}
+		free(link);
+		free(target.data);
 	}
 	else {
 		struct writer_args writer_args;
 		int buildfd;
 
-		buildfd = open(buildpath, O_CREAT|O_WRONLY, imode);
+		/*
+		 * Git only records 644 or 755. O_EXCL: the clone is new, so a
+		 * file that is already there means a duplicate entry, and it
+		 * also refuses to write through a symlink.
+		 */
+		buildfd = open(buildpath, O_CREAT|O_WRONLY|O_EXCL|O_NOFOLLOW,
+		    (lmode & 0111) ? 0755 : 0644);
+		if (buildfd == -1) {
+			fprintf(stderr, "fatal: unable to create %s: %s\n", buildpath,
+			    strerror(errno));
+			exit(128);
+		}
 		writer_args.fd = buildfd;
 		writer_args.sent = 0;
 
 		CONTENT_HANDLER(sha, write_cb, write_pack_cb, &writer_args);
+		close(buildfd);
 	}
 	*fn = '\0';
 }
@@ -225,32 +413,85 @@ clone_generic_build_done(char **content, int content_length)
 	return (13); // Always the same length
 }
 
+/*
+ * Only the capabilities argument is optional: the protocol sends them on the
+ * first want line only.
+ */
 static int
-clone_generic_build_want(char **content, int content_length, char *capabilities, const char *sha)
+clone_generic_build_want(char **content, int content_length,
+    const char *capabilities, const char *sha)
 {
 	char line[3000]; // XXX Bad approach
 	int len;
 
-	/* size + want + space + SHA(40) + space + capabilities + newline */
-	len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1 + strlen(capabilities) + 1;
-
-	sprintf(line, "%04xwant %s %s\n", len, sha, capabilities);
+	if (capabilities != NULL) {
+		/* size + want + space + SHA(40) + space + capabilities + newline */
+		len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1 + strlen(capabilities) + 1;
+		snprintf(line, sizeof(line), "%04xwant %s %s\n", len, sha,
+		    capabilities);
+	} else {
+		/* size + want + space + SHA(40) + newline */
+		len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1;
+		snprintf(line, sizeof(line), "%04xwant %s\n", len, sha);
+	}
 	*content = realloc(*content, content_length + len + 1);
+	if (*content == NULL) {
+		fprintf(stderr, "Unable to allocate memory.\n");
+		exit(ENOMEM);
+	}
 	strlcpy(*content+content_length, line, len+1);
 
 	return (len);
 }
 
+/*
+ * Description: Whether a ref advertised by the server is cloned. Only
+ * branches and tags are fetched, not server-specific refs such as GitHub's
+ * refs/pull/N/head, and not the peeled "^{}" entries of annotated tags.
+ */
+static bool
+clone_wanted_ref(const struct ref *ref)
+{
+	size_t len;
+
+	if (strncmp(ref->path, "refs/heads/", 11) != 0 &&
+	    strncmp(ref->path, "refs/tags/", 10) != 0)
+		return (false);
+	len = strlen(ref->path);
+	if (len >= 3 && strcmp(ref->path + len - 3, "^{}") == 0)
+		return (false);
+	return (true);
+}
+
 static int
-clone_build_post_content(const char *sha, char **content)
+clone_build_post_content(struct smart_head *smart_head, char **content)
 {
 	int content_length;
+	int x, y;
+	bool dup;
 	char *capabilities = "multi_ack_detailed no-done side-band-64k thin-pack ofs-delta deepen-since deepen-not agent=opengit/0.0.1-pre";
 
 	content_length = 0;
 
 	content_length += clone_generic_build_want(content, content_length,
-	    capabilities, sha);
+	    capabilities, smart_head->sha);
+
+	/* Want every branch and tag, so that the refs written are complete */
+	for (x = 0; x < smart_head->refcount; x++) {
+		if (!clone_wanted_ref(&smart_head->refs[x]) ||
+		    strcmp(smart_head->refs[x].sha, smart_head->sha) == 0)
+			continue;
+		dup = false;
+		for (y = 0; y < x && !dup; y++)
+			dup = clone_wanted_ref(&smart_head->refs[y]) &&
+			    strcmp(smart_head->refs[y].sha,
+			    smart_head->refs[x].sha) == 0;
+		if (dup)
+			continue;
+		content_length += clone_generic_build_want(content,
+		    content_length, NULL, smart_head->refs[x].sha);
+	}
+
 	content_length += clone_generic_build_done(content, content_length);
 
 	return (content_length);
@@ -262,7 +503,7 @@ clone_generic_get_pack(struct clone_handler *chandler, int packfd, struct smart_
 	char *content = NULL;
 	FILE *stream;
 
-	clone_build_post_content(smart_head->sha, &content);
+	clone_build_post_content(smart_head, &content);
 	stream = chandler->get_pack_stream(chandler, content);
 
 	proto_process_pack(packfd, stream);
@@ -276,7 +517,6 @@ clone_generic(struct clone_handler *chandler, char *repodir,
 	struct smart_head *smart_head)
 {
 	int packfd;
-	int offset;
 	int idxfd;
 	struct packfileinfo packfileinfo;
 	struct index_entry *index_entry;
@@ -301,12 +541,16 @@ again:
 	response = NULL;
 	stream = chandler->run_service(chandler, "git-upload-pack");
 	if (stream == NULL) {
-		/* Fortunately, we can assume fetch_uri length will always be > 4 */
-		if (strncmp(*chandler->path + strlen(*chandler->path) - 4, ".git", 4)) {
+		/* Retry once with ".git" added, unless the path already ends in it */
+		size_t plen = strlen(*chandler->path);
+
+		if (plen < 4 ||
+		    strcmp(*chandler->path + plen - 4, ".git") != 0) {
 			/* We'll try again with .git (+ null terminator) */
-			newpath  = malloc(strlen(*chandler->path) + 5);
-			strncpy(newpath, *chandler->path, strlen(*chandler->path));
-			strncat(newpath, ".git", strlen(*chandler->path) + 5);
+			if (asprintf(&newpath, "%s.git", *chandler->path) == -1) {
+				fprintf(stderr, "Unable to allocate memory.\n");
+				exit(ENOMEM);
+			}
 			free(*chandler->path);
 			*chandler->path = newpath;
 			goto again;
@@ -318,48 +562,92 @@ again:
 	}
 
 	int pktsize;
-	char out[8000];
+	char out[MAXPKTSIZE + PKTSIZELEN + 1];
+	char *endptr;
+	char *grown;
 	int r;
 	bool inservice = false;
-	int added = 0;
+	size_t added = 0;
 
+	/*
+	 * Read the ref advertisement, packet by packet, until its flush.
+	 * The server decides how much it sends: refuse an absurd amount
+	 * rather than grow without limit.
+	 */
 	do {
-		/* Read the packet size */
+		/* Read the packet size: 4 hexadecimal digits */
 		r = fread(out, 1, PKTSIZELEN, stream);
 		if (r != PKTSIZELEN) {
-			perror("Read a 4 size, probably an error.");
-			exit(0);
+			fprintf(stderr, "fatal: could not read from remote repository\n");
+			exit(128);
 		}
 		out[PKTSIZELEN] = '\0';
-		pktsize = (int)strtol(out, NULL, 16);
+		pktsize = (int)strtol(out, &endptr, 16);
+		if (*endptr != '\0' || out[0] == '-' || out[0] == '+' ||
+		    out[0] == ' ') {
+			fprintf(stderr, "fatal: protocol error: bad line length "
+			    "character: %.4s\n", isprint((unsigned char)out[0]) ?
+			    out : "????");
+			exit(128);
+		}
 
 		if (inservice == false) {
 			/* Break if the packet was 0. */
 			if (pktsize == 0)
 				break;
+			if (pktsize < PKTSIZELEN ||
+			    pktsize > MAXPKTSIZE + PKTSIZELEN) {
+				fprintf(stderr, "Invalid packet length %d, exiting.\n",
+				    pktsize);
+				exit(128);
+			}
 			r += fread(out + PKTSIZELEN, 1, pktsize - PKTSIZELEN,
 			    stream);
 			if (r != pktsize) {
-				printf("Failed to read the size, expected %d, read %d, exiting.\n", pktsize, r);
-				exit(0);
+				fprintf(stderr, "fatal: the remote end hung up unexpectedly (expected %d bytes, read %d)\n", pktsize, r);
+				exit(128);
 			}
 			if (strncmp(out+PKTSIZELEN, "# service=", 10) == 0)
 				inservice = true;
-		} else /* Reset the inservice flag */
+		} else {
+			/* The service line is followed by a flush packet */
+			if (pktsize != 0) {
+				fprintf(stderr, "fatal: protocol error: expected "
+				    "flush after service line\n");
+				exit(128);
+			}
 			inservice = false;
+		}
 
+		if (added + r > CLONE_MAX_ADVERTISEMENT) {
+			fprintf(stderr, "fatal: protocol error: ref advertisement "
+			    "larger than %d MiB\n", CLONE_MAX_ADVERTISEMENT >> 20);
+			exit(128);
+		}
 		/* Append read bytes to the end */
-		response = realloc(response, added + r);
+		grown = realloc(response, added + r);
+		if (grown == NULL) {
+			fprintf(stderr, "Unable to allocate memory.\n");
+			exit(ENOMEM);
+		}
+		response = grown;
 		memcpy(response + added, out, r);
 		added += r;
 	} while (r >= PKTSIZELEN);
 
-	response = realloc(response, added + r);
+	grown = realloc(response, added + PKTSIZELEN);
+	if (grown == NULL) {
+		fprintf(stderr, "Unable to allocate memory.\n");
+		exit(ENOMEM);
+	}
+	response = grown;
 	memcpy(response + added, PKTFLUSH, PKTSIZELEN);
+	added += PKTSIZELEN;
 
 	fclose(stream);
 
-	ret = proto_parse_response(response, smart_head);
+	ret = proto_parse_response(response, added, smart_head);
+	free(response);
 	if (ret)
 		goto out;
 	clone_generic_get_pack(chandler, packfd, smart_head);
@@ -370,22 +658,17 @@ again:
 	SHA1_Init(&packctx);
 	SHA1_Init(&idxctx);
 
-	offset = pack_parse_header(packfd, &packfileinfo, &packctx);
-	index_entry = malloc(sizeof(struct index_entry) * packfileinfo.nobjects);
-	(void)pack_get_object_meta(packfd, offset, &packfileinfo,
-	    index_entry, &packctx, &idxctx);
-	//offset = pack_get_object_meta(packfd, offset, &packfileinfo,
-	//    index_entry, &packctx, &idxctx);
+	/* Index every object, checking the pack against its checksum */
+	index_entry = pack_index_objects(packfd, &packfileinfo, &packctx,
+	    &idxctx);
 	close(packfd);
-
-	SHA1_Final(packfileinfo.sha, &packctx);
 
 	/* Sort the index entry */
 	qsort(index_entry, packfileinfo.nobjects, sizeof(struct index_entry),
 	    sortindexentry);
 
-	strncpy(path, dotgitpath, PATH_MAX);
-	strncat(path, "objects/pack/_tmp.idx", PATH_MAX);
+	strlcpy(path, dotgitpath, PATH_MAX);
+	strlcat(path, "objects/pack/_tmp.idx", PATH_MAX);
 	idxfd = open(path, O_RDWR | O_CREAT, 0660);
 	if (idxfd == -1) {
 		fprintf(stderr, "Unable to open packout.idx for writing.\n");
@@ -419,13 +702,47 @@ out:
 }
 
 void
-write_refs_head_sha(struct smart_head *s_head, char *repodir)
+write_refs_head_sha(struct smart_head *s_head, char *repodir,
+    const char *branchname)
 {
 	char headrefpath[PATH_MAX];
+	char *slash;
+	size_t base;
 	int fd;
 
-	snprintf(headrefpath, PATH_MAX, "%s/.git/refs/heads/master", repodir);
-	fd = open(headrefpath, O_CREAT|O_RDWR, 0666);
+	/* The name becomes a path: it must be a valid branch name */
+	snprintf(headrefpath, PATH_MAX, "refs/heads/%s", branchname);
+	if (!ref_name_valid(headrefpath) || !sha_hex_valid(s_head->sha)) {
+		fprintf(stderr, "fatal: invalid branch name or object name "
+		    "from remote\n");
+		exit(128);
+	}
+
+	base = snprintf(headrefpath, PATH_MAX, "%s/.git/refs/heads/", repodir);
+	if (base >= PATH_MAX ||
+	    strlcat(headrefpath, branchname, PATH_MAX) >= PATH_MAX) {
+		fprintf(stderr, "fatal: branch path too long\n");
+		exit(128);
+	}
+
+	/* Branch names may contain '/', create any intermediate directories */
+	for (slash = strchr(headrefpath + base, '/'); slash != NULL;
+	    slash = strchr(slash + 1, '/')) {
+		*slash = '\0';
+		if (mkdir(headrefpath, 0755) != 0 && errno != EEXIST) {
+			fprintf(stderr, "fatal: unable to create %s: %s\n",
+			    headrefpath, strerror(errno));
+			exit(128);
+		}
+		*slash = '/';
+	}
+
+	fd = open(headrefpath, O_CREAT|O_WRONLY|O_TRUNC|O_NOFOLLOW, 0666);
+	if (fd == -1) {
+		fprintf(stderr, "Unable to open %s: %s\n", headrefpath,
+		    strerror(errno));
+		exit(127);
+	}
 
 	if (write(fd, s_head->sha, HASH_SIZE) != HASH_SIZE) {
 		fprintf(stderr, "Unable to write 40 bytes to %s, exiting.\n", headrefpath);
@@ -473,6 +790,11 @@ clone_main(int argc, char *argv[])
 	argc = argc - q;
 	argv = argv + q;
 
+	if (argc < 2 || argv[1] == NULL) {
+		fprintf(stderr, "usage: git clone <repo>\n");
+		return (129);
+	}
+
 	uri = argv[1];
 	repodir = get_repo_dir(argv[1]);
 
@@ -496,31 +818,35 @@ clone_main(int argc, char *argv[])
 		}
 	}
 
-	/* This will become stale when we setup the default handler... (ssh?) */
-	if (!found && default_handler != NULL) {
-		fprintf(stderr, "URI Scheme not recognized for '%s'\n", uri);
-		exit(128);
-	} else if (!found) {
+	/* Use the default handler, if there is one, for an unmatched URI */
+	if (!found)
 		chandler = default_handler;
-	}
-	/* Make directories */
-	if (mkdir(repodir, 0755)) {
-		fprintf(stderr, "Unable to create repodir: %s\n", repodir);
-		exit(0);
-	}
-	if (mkdir(dotgitpath, 0755)) {
-		fprintf(stderr, "Unable to make dotgitpath: %s\n", dotgitpath);
-		exit(0);
+	/* Check before anything is created on disk */
+	if (chandler == NULL) {
+		fprintf(stderr, "fatal: URI scheme not recognized for '%s'\n", uri);
+		exit(128);
 	}
 
-	if (chandler == NULL) {
-		fprintf(stderr, "Unable to handle remote path: %s\n", uri);
+	/* Make directories */
+	if (mkdir(repodir, 0755)) {
+		fprintf(stderr, "fatal: destination path '%s' already exists or "
+		    "cannot be created: %s\n", repodir, strerror(errno));
+		exit(128);
+	}
+	/* From here on, a failed clone removes what it created */
+	clone_cleanup_dir = repodir;
+	atexit(clone_cleanup);
+	if (mkdir(dotgitpath, 0755)) {
+		fprintf(stderr, "fatal: unable to create %s: %s\n", dotgitpath,
+		    strerror(errno));
 		exit(128);
 	}
 
 	/* Make initial directories */
 	init_dirinit(0);
 
+	/* cap is OR'd into by proto_parse_response, so it must start at 0 */
+	memset(&smart_head, 0, sizeof(smart_head));
 	smart_head.refs = NULL;
 	STAILQ_INIT(&smart_head.symrefs);
 	ret = clone_generic(chandler, repodir, &smart_head);
@@ -533,12 +859,15 @@ clone_main(int argc, char *argv[])
 	if (!STAILQ_EMPTY(&smart_head.symrefs))
 		populate_symrefs(repodir, &smart_head);
 	/* Write the initial config file */
-	clone_initial_config(uri, repodir);
+	clone_initial_config(uri, repodir, head_branch_name(&smart_head));
 
-	/* Write refs master sha */
-	write_refs_head_sha(&smart_head, repodir);
+	/* Write the sha of the remote HEAD's branch */
+	write_refs_head_sha(&smart_head, repodir, head_branch_name(&smart_head));
 
 	/* Retrieve the commit header and parse it out */
+	decompressed_object.data = NULL;
+	decompressed_object.size = 0;
+	decompressed_object.deflated_size = 0;
 	CONTENT_HANDLER(smart_head.sha, buffer_cb, pack_buffer_cb,
 		&decompressed_object);
 	parse_commitcontent(&commitcontent, (char *)decompressed_object.data,
@@ -566,7 +895,8 @@ clone_main(int argc, char *argv[])
 	treeleaf.local_tree_count = 0;
 	treeleaf.total_tree_count = 0;
 	treeleaf.subtree = NULL;
-	sha_str_to_bin(commitcontent.treesha, treeleaf.sha);
+	/* The cache-tree extension stores the sha as-is, in network order */
+	sha_str_to_bin_network(commitcontent.treesha, treeleaf.sha);
 
 	indexpath.current_position = 0;
 
@@ -579,12 +909,17 @@ clone_main(int argc, char *argv[])
 	strlcat(inodepath, "/index", PATH_MAX);
 	packfd = open(inodepath, O_CREAT|O_RDWR, 0666);
 	if (packfd == -1) {
-		printf("Error with /tmp/mypack");
-		exit(0);
+		fprintf(stderr, "fatal: unable to create %s: %s\n", inodepath, strerror(errno));
+		exit(128);
 	}
 	index_write(&indextree, packfd);
 
 out:
+	/* The clone is complete: keep it */
+	if (ret == 0)
+		clone_cleanup_dir = NULL;
+	else
+		clone_cleanup();
 	free(repodir);
 //	free(treeleaf.subtree); /* Allocated by index_generate_treedata */
 

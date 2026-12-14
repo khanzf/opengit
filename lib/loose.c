@@ -50,66 +50,77 @@ loose_content_handler(char *sha, inflated_handler inflated_handler, void *iarg)
 	char objectpath[PATH_MAX];
 	int objectfd;
 
+	/* The name becomes a path: only a real object name may */
+	if (!sha_hex_valid(sha))
+		return (1);
 	snprintf(objectpath, sizeof(objectpath), "%s/objects/%c%c/%s", dotgitpath, sha[0], sha[1], sha+2);
 	objectfd = open(objectpath, O_RDONLY);
 	if (objectfd == -1)
 		return (1);
 
 	deflate_caller(objectfd, NULL, NULL, inflated_handler, iarg);
+	close(objectfd);
 
 	return (0);
 }
 
 /*
  * Description: Recover lose object headers
+ * A loose object starts with "<type> <size>\0". Returns the length of that
+ * header, never more than size; anything malformed is OBJ_UNKNOWN with a
+ * length of 0.
  */
 int
 loose_get_headers(unsigned char *buf, int size, void *arg)
 {
 	struct loosearg *loosearg = arg;
-	unsigned char *endptr;
-	int hdr_offset = 0;
+	static const struct {
+		const char	*name;
+		int		 type;
+	} types[] = {
+		{ "commit", OBJ_COMMIT },
+		{ "tree", OBJ_TREE },
+		{ "blob", OBJ_BLOB },
+		{ "tag", OBJ_TAG },
+	};
+	unsigned char *nul, *sp, *p;
+	unsigned long objsize = 0;
+	size_t namelen;
 
-	// Is there a cleaner way to do this?
-	if (!memcmp(buf, "commit ", 7)) {
-		loosearg->type = OBJ_COMMIT;
-		loosearg->size = strtol((char *)buf + 7, (char **)&endptr, 10);
-		hdr_offset = 8 + (endptr - (buf+7));
-	}
-	else if (!memcmp(buf, "tree ", 5)) {
-		loosearg->type = OBJ_TREE;
-		loosearg->size = strtol((char *)buf + 5, (char **)&endptr, 10);
-		hdr_offset = 6 + (endptr - (buf+5));
-	}
-	else if (!memcmp(buf, "blob ", 5)) {
-		loosearg->type = OBJ_BLOB;
-		loosearg->size = strtol((char *)buf + 5, (char **)&endptr, 10);
-		hdr_offset = 1 + (endptr - buf);
-	}
-	else if (!memcmp(buf, "tag", 3)) {
-		loosearg->type = OBJ_TAG;
-		hdr_offset = 3;
-	}
-	else if (!memcmp(buf, "obj_ofs_delta", 13)) {
-		loosearg->type = OBJ_REF_DELTA;
-		hdr_offset = 15;
-	}
-	else if (!memcmp(buf, "obj_ref_delta", 13)) {
-		loosearg->type = OBJ_REF_DELTA;
-		hdr_offset = 15;
-	} else {
-		loosearg->type = OBJ_UNKNOWN;
+	loosearg->type = OBJ_UNKNOWN;
+	loosearg->size = 0;
+	if (buf == NULL || size <= 0)
+		return (0);
+
+	/* The header is short: look for its end in the first 32 bytes only */
+	nul = memchr(buf, '\0', size < 32 ? size : 32);
+	if (nul == NULL)
+		return (0);
+	sp = memchr(buf, ' ', nul - buf);
+	if (sp == NULL || sp + 1 == nul)
+		return (0);
+	for (p = sp + 1; p < nul; p++) {
+		if (*p < '0' || *p > '9' || objsize > (LONG_MAX - 9) / 10)
+			return (0);
+		objsize = objsize * 10 + (*p - '0');
 	}
 
-	return (hdr_offset);
+	namelen = sp - buf;
+	for (size_t i = 0; i < nitems(types); i++) {
+		if (strlen(types[i].name) == namelen &&
+		    memcmp(buf, types[i].name, namelen) == 0) {
+			loosearg->type = types[i].type;
+			loosearg->size = objsize;
+			return (nul + 1 - buf);
+		}
+	}
+	return (0);
 }
-
-
-
 
 /*
  * Description: Just gets the type of a loose object
- * Handler for loose_content_handler
+ * Handler for loose_content_handler. The type is in the header at the
+ * start: stop after the first chunk, as later ones are only content.
  */
 unsigned char *
 get_type_loose_cb(unsigned char *buf, int size, int __unused deflated_bytes, void *arg)
@@ -119,5 +130,5 @@ get_type_loose_cb(unsigned char *buf, int size, int __unused deflated_bytes, voi
 
 	loose_get_headers(buf, size, &loosearg);
 	*type = loosearg.type;
-	return (buf);
+	return (NULL);
 }

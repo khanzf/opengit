@@ -90,7 +90,11 @@ index_pack_main(int argc, char *argv[])
 	argc = argc - q;
 	argv = argv + q;
 
-	if (strncmp(".pack", argv[1] + strlen(argv[1])-5, 5) != 0) {
+	if (argc < 2 || argv[1] == NULL)
+		index_pack_usage(0);
+
+	if (strlen(argv[1]) < 5 ||
+	    strncmp(".pack", argv[1] + strlen(argv[1])-5, 5) != 0) {
 		fprintf(stderr, "fatal: packfile name '%s' does not end with '.pack'\n", argv[1]);
 		exit(128);
 	}
@@ -99,7 +103,6 @@ index_pack_main(int argc, char *argv[])
 	int idxfd;
 	struct packfileinfo packfileinfo;
 	struct index_entry *index_entry;
-	int offset;
 	int x;
 	SHA1_CTX packctx;
 	SHA1_CTX idxctx;
@@ -112,12 +115,9 @@ index_pack_main(int argc, char *argv[])
 		fprintf(stderr, "fatal: cannot open packfile '%s'\n", argv[1]);
 		exit(128);
 	}
-	offset = pack_parse_header(packfd, &packfileinfo, &packctx);
-	index_entry = malloc(sizeof(struct index_entry) * packfileinfo.nobjects);
-//	offset = pack_get_object_meta(packfd, offset, &packfileinfo, index_entry, &packctx, &idxctx);
-	(void)pack_get_object_meta(packfd, offset, &packfileinfo, index_entry, &packctx, &idxctx);
+	index_entry = pack_index_objects(packfd, &packfileinfo, &packctx,
+	    &idxctx);
 	close(packfd);
-	SHA1_Final(packfileinfo.sha, &packctx);
 
 	/* Sort the index_entry */
 	qsort(index_entry, packfileinfo.nobjects,
