@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <fts.h>
 #include <assert.h>
+#include <dirent.h>
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -75,6 +76,8 @@ static struct clone_handler *default_handler = NULL;
 
 /* Set while a clone is in progress: removed if the clone fails */
 static char *clone_cleanup_dir = NULL;
+/* The directory existed before the clone: empty it, but keep it */
+static bool clone_cleanup_keep_top = false;
 
 /* Description: Removes a failed, partial clone, as git does (atexit(3)) */
 static void
@@ -96,7 +99,8 @@ clone_cleanup(void)
 	while ((ent = fts_read(fts)) != NULL) {
 		switch (ent->fts_info) {
 		case FTS_DP:
-			(void)rmdir(ent->fts_accpath);
+			if (ent->fts_level > 0 || !clone_cleanup_keep_top)
+				(void)rmdir(ent->fts_accpath);
 			break;
 		case FTS_F:
 		case FTS_SL:
@@ -109,6 +113,76 @@ clone_cleanup(void)
 		}
 	}
 	fts_close(fts);
+}
+
+/* Whether dir holds anything but "." and ".." */
+static bool
+clone_dir_is_empty(const char *dir)
+{
+	struct dirent *de;
+	DIR *d;
+	bool empty = true;
+
+	d = opendir(dir);
+	if (d == NULL)
+		return (false);
+	while (empty && (de = readdir(d)) != NULL)
+		if (strcmp(de->d_name, ".") != 0 &&
+		    strcmp(de->d_name, "..") != 0)
+			empty = false;
+	closedir(d);
+	return (empty);
+}
+
+/*
+ * Description: Creates the clone's directory and its missing parents, as git
+ * does. One that exists must be empty. Returns whether it existed.
+ */
+static bool
+clone_prepare_dir(const char *dir)
+{
+	struct stat sb;
+	char *p, *path;
+
+	if (stat(dir, &sb) == 0) {
+		if (!S_ISDIR(sb.st_mode) || !clone_dir_is_empty(dir)) {
+			fprintf(stderr, "fatal: destination path '%s' already "
+			    "exists and is not an empty directory.\n", dir);
+			exit(128);
+		}
+		return (true);
+	}
+
+	path = strdup(dir);
+	if (path == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	for (p = path + 1; *p != '\0'; p++) {
+		if (*p != '/')
+			continue;
+		*p = '\0';
+		if (mkdir(path, 0755) != 0 && errno != EEXIST) {
+			fprintf(stderr, "fatal: could not create leading "
+			    "directories of '%s': %s\n", dir, strerror(errno));
+			exit(128);
+		}
+		*p = '/';
+	}
+	free(path);
+	if (mkdir(dir, 0755) != 0) {
+		fprintf(stderr, "fatal: could not create work tree dir '%s': "
+		    "%s\n", dir, strerror(errno));
+		exit(128);
+	}
+	return (false);
+}
+
+/* git's clone usage, without the options ogit does not support */
+static void
+clone_usage(FILE *fp)
+{
+	fprintf(fp, "usage: git clone [--] <repo> [<dir>]\n");
 }
 
 static struct option long_options[] =
@@ -744,31 +818,53 @@ clone_main(int argc, char *argv[])
 	int packfd;
 	int ch;
 	int e;
-	int q = 0;
 	bool found;
 
 	argc--; argv++;
 
-	while((ch = getopt_long(argc, argv, "", long_options, NULL)) != -1)
-		switch(ch) {
-		case 0:
-			break;
-		case 1:
-			break;
+	opterr = 0;	/* Errors are reported below, worded as git does */
+	while ((ch = getopt_long(argc, argv, "h", long_options, NULL)) != -1)
+		switch (ch) {
+		case 'h':
+			clone_usage(stdout);
+			return (0);
 		default:
-			printf("Currently not implemented\n");
-			return (-1);
+			if (optopt != 0)
+				fprintf(stderr, "error: unknown switch `%c'\n",
+				    optopt);
+			else
+				fprintf(stderr, "error: unknown option `%s'\n",
+				    argv[optind - 1] + 2);
+			clone_usage(stderr);
+			return (129);
 		}
-	argc = argc - q;
-	argv = argv + q;
+	/* Skip the options, and a "--"; argv[0] stays the command name */
+	argc -= optind - 1;
+	argv += optind - 1;
 
-	if (argc < 2 || argv[1] == NULL) {
-		fprintf(stderr, "usage: git clone <repo>\n");
+	if (argc > 3 || argc < 2) {
+		fprintf(stderr, "fatal: %s\n\n", argc > 3 ?
+		    "Too many arguments." :
+		    "You must specify a repository to clone.");
+		clone_usage(stderr);
 		return (129);
 	}
 
 	uri = argv[1];
-	repodir = get_repo_dir(argv[1]);
+	if (argc == 3) {
+		repodir = strdup(argv[2]);
+		if (repodir == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
+		}
+	} else
+		repodir = get_repo_dir(argv[1]);
+	/* Leave room in PATH_MAX for the paths built under it */
+	if (repodir[0] == '\0' || strlen(repodir) > PATH_MAX / 2) {
+		fprintf(stderr, "fatal: invalid destination path '%s'\n",
+		    repodir);
+		exit(128);
+	}
 
 	/* Set dotgitpath */
 	strlcpy(dotgitpath, repodir, PATH_MAX);
@@ -800,11 +896,7 @@ clone_main(int argc, char *argv[])
 	}
 
 	/* Make directories */
-	if (mkdir(repodir, 0755)) {
-		fprintf(stderr, "fatal: destination path '%s' already exists or "
-		    "cannot be created: %s\n", repodir, strerror(errno));
-		exit(128);
-	}
+	clone_cleanup_keep_top = clone_prepare_dir(repodir);
 	/* From here on, a failed clone removes what it created */
 	clone_cleanup_dir = repodir;
 	atexit(clone_cleanup);

@@ -134,7 +134,8 @@ remote_remove(int argc, char *argv[], uint8_t flags)
 	char tmpconfig[PATH_MAX];
 	char config[PATH_MAX];
 	char header[PATH_MAX];
-	char line[4096];
+	char *line = NULL;
+	size_t linecap = 0;
 	char *repopath;
 	struct section *cur_section = sections;
 	FILE *in, *out;
@@ -186,7 +187,7 @@ remote_remove(int argc, char *argv[], uint8_t flags)
 	 */
 	snprintf(header, sizeof(header), "[remote \"%s\"]", repopath);
 	state = KEEP;
-	while (fgets(line, sizeof(line), in) != NULL) {
+	while (getline(&line, &linecap, in) != -1) {
 		char *p = line + strspn(line, " \t");
 		size_t len = strcspn(p, "\r\n");
 
@@ -212,6 +213,7 @@ remote_remove(int argc, char *argv[], uint8_t flags)
 	if (state == IN_BRANCH)
 		remote_flush_branch(out, &branch, repopath);
 	fclose(in);
+	free(line);
 
 	/* Always close the stream, then check that everything was written */
 	werr = (fflush(out) != 0 || fsync(fileno(out)) != 0);

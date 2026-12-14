@@ -50,7 +50,9 @@ int
 config_parser()
 {
 	FILE* fp;
-	char line[1000];
+	/* Any length: a long line must not be split into two */
+	char *line = NULL;
+	size_t linecap = 0;
 	regmatch_t pmatch[10];
 	struct section *current_section = sections;
 	struct section *new_section;
@@ -71,7 +73,7 @@ config_parser()
 		return (-1);
 	}
 
-	while (fgets(line, sizeof(line), fp) != NULL) {
+	while (getline(&line, &linecap, fp) != -1) {
 		line[strcspn(line, "\n")] = '\0'; // chomp()
 
 		if (regexec(&re_core_header, line, 2, pmatch, 0) != REG_NOMATCH ||
@@ -178,6 +180,7 @@ config_parser()
 	}
 
 	fclose(fp);
+	free(line);
 	return (0);
 }
 

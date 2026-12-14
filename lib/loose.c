@@ -26,6 +26,7 @@
  */
 
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -33,11 +34,60 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "zlib-handler.h"
 #include "common.h"
 #include "loose.h"
 #include "pack.h"
+
+/* Checks a loose object's size while it inflates */
+struct loose_limit {
+	const char		*sha;
+	inflated_handler	*handler;
+	void			*arg;
+	unsigned long		 total;
+	unsigned long		 expected;	/* header plus declared size */
+	bool			 have_header;
+	bool			 stopped;	/* the handler asked to stop */
+};
+
+static _Noreturn void
+loose_corrupt(const char *sha)
+{
+	fprintf(stderr, "fatal: loose object %s is corrupt\n", sha);
+	exit(128);
+}
+
+static unsigned char *
+loose_limit_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
+{
+	struct loose_limit *ll = arg;
+	unsigned char *ret;
+
+	if (!ll->have_header) {
+		struct loosearg loosearg;
+		int hdrlen = loose_get_headers(buf, size, &loosearg);
+
+		if (hdrlen == 0)
+			loose_corrupt(ll->sha);
+		if ((unsigned long)loosearg.size > OGIT_MAX_OBJECT_SIZE) {
+			fprintf(stderr, "fatal: loose object %s is larger than "
+			    "1 GiB, which ogit does not support\n", ll->sha);
+			exit(128);
+		}
+		ll->expected = hdrlen + loosearg.size;
+		ll->have_header = true;
+	}
+	if ((unsigned long)size > ll->expected - ll->total)
+		loose_corrupt(ll->sha);
+	ll->total += size;
+
+	ret = ll->handler(buf, size, deflated_bytes, ll->arg);
+	if (ret == NULL)
+		ll->stopped = true;
+	return (ret);
+}
 
 /*
  * Provides a generic way to parse loose content
@@ -47,8 +97,13 @@
 int
 loose_content_handler(char *sha, inflated_handler inflated_handler, void *iarg)
 {
+	struct loose_limit ll = {
+		.sha = sha,
+		.handler = inflated_handler,
+		.arg = iarg
+	};
 	char objectpath[PATH_MAX];
-	int objectfd;
+	int objectfd, ret;
 
 	/* The name becomes a path: only a real object name may */
 	if (!common_sha_hex_valid(sha))
@@ -58,8 +113,12 @@ loose_content_handler(char *sha, inflated_handler inflated_handler, void *iarg)
 	if (objectfd == -1)
 		return (1);
 
-	deflate_caller(objectfd, NULL, NULL, inflated_handler, iarg);
+	ret = deflate_caller(objectfd, NULL, NULL, loose_limit_cb, &ll);
 	close(objectfd);
+	/* Unless the handler stopped early, the whole object must be there */
+	if (!ll.stopped && (ret != Z_OK || !ll.have_header ||
+	    ll.total != ll.expected))
+		loose_corrupt(sha);
 
 	return (0);
 }

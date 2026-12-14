@@ -190,7 +190,8 @@ static void
 log_read_mailmap(void)
 {
 	char path[PATH_MAX];
-	char line[2048];
+	char *line = NULL;
+	size_t linecap = 0;
 	size_t len;
 	FILE *fp;
 
@@ -207,7 +208,7 @@ log_read_mailmap(void)
 	fp = fopen(path, "r");
 	if (fp == NULL)
 		return;
-	while (fgets(line, sizeof(line), fp) != NULL) {
+	while (getline(&line, &linecap, fp) != -1) {
 		char *name1 = NULL, *email1 = NULL, *name2 = NULL, *email2 = NULL;
 		const char *p = line;
 
@@ -224,6 +225,7 @@ log_read_mailmap(void)
 		log_mailmap_add(name1, email1, name2, email2);
 	}
 	fclose(fp);
+	free(line);
 }
 
 /* Maps *name and *email through the mailmap; the results are not to be freed */
@@ -544,7 +546,8 @@ static bool
 log_packed_ref(const char *ref, char *sha)
 {
 	char path[PATH_MAX];
-	char line[PATH_MAX + HASH_SIZE + 2];
+	char *line = NULL;
+	size_t linecap = 0;
 	size_t reflen = strlen(ref);
 	FILE *fp;
 	bool found = false;
@@ -554,7 +557,7 @@ log_packed_ref(const char *ref, char *sha)
 	if (fp == NULL)
 		return (false);
 	/* Lines are "<sha> <ref>"; '#' starts a comment, '^' a peeled tag */
-	while (fgets(line, sizeof(line), fp) != NULL) {
+	while (getline(&line, &linecap, fp) != -1) {
 		line[strcspn(line, "\r\n")] = '\0';
 		if (!log_is_sha(line) || line[HASH_SIZE] != ' ')
 			continue;
@@ -567,6 +570,7 @@ log_packed_ref(const char *ref, char *sha)
 		}
 	}
 	fclose(fp);
+	free(line);
 	return (found);
 }
 
