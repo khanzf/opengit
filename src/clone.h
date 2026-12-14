@@ -29,78 +29,14 @@
 #ifndef __CLONE_H__
 #define __CLONE_H__
 
-/* Seconds without data before a clone gives up */
-#ifndef CLONE_STALL_TIMEOUT
-#define CLONE_STALL_TIMEOUT	300
-#endif
-
 #include <sys/queue.h>
 #include "lib/common.h"
 #include "lib/protocol.h"
-
-struct clone_handler;
-
-/* uri, destdir, smart_head */
-typedef int (*clone_uri_scheme)(struct clone_handler *, char *);
-typedef FILE *(*clone_run_service)(struct clone_handler *, char *);
-typedef FILE *(*clone_get_pack_stream)(struct clone_handler *, char *);
-
-struct clone_handler {
-	clone_uri_scheme	  matcher;
-	clone_run_service	  run_service;
-	clone_get_pack_stream	  get_pack_stream;
-
-	void			 *conn_data;
-
-	char			**path;
-#ifdef NDEBUG
-	char			*name;
-#endif
-};
-
-/* Holds ssh connection data */
-struct conn_ssh {
-	int		  fdout;
-	int		  fdin;
-	int		  fderr;
-
-	char		 *ssh_user;
-	char		 *ssh_host;
-	char		 *ssh_port;	// NULL: ssh picks the port
-	char		 *ssh_path;
-	int		  in;
-	int		  out;
-	int		  err;
-
-	char		**path;
-
-	int		  bsize;
-	char		 *buf;
-	int		  bpos;
-};
-
-/* Holds http connection data */
-struct conn_http {
-	struct url	 *fetchurl;
-};
 
 struct branch {
 	char 		sha[41];
 	char 		*name;
 };
-
-extern struct clone_handler http_handler;
-
-/* HTTP and HTTPS handler functions */
-int	 match_http(struct clone_handler *chandler, char *uri);
-FILE	*http_run_service(struct clone_handler *chandler, char *service);
-FILE	*http_get_pack_stream(struct clone_handler *chandler, char *content);
-
-
-/* ssh handler functions */
-int	 match_ssh(struct clone_handler *chandler, char *uri);
-FILE	*ssh_run_service(struct clone_handler *chandler, char *service);
-FILE	*ssh_get_pack_stream(struct clone_handler *chandler, char *content);
 
 int	 clone_main(int argc, char *argv[]);
 

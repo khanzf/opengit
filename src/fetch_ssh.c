@@ -43,7 +43,7 @@
 #include <stdbool.h>
 #include "lib/pack.h"
 #include "lib/protocol.h"
-#include "clone.h"
+#include "fetch.h"
 
 /* The ssh child, ended at exit so it never outlives ogit */
 static pid_t ssh_pid = -1;
@@ -185,7 +185,7 @@ bad:
 
 /* Match the ssh scheme: an ssh:// URL, or scp-style [user@]host:path */
 int
-match_ssh(struct clone_handler *chandler, char *uri)
+match_ssh(struct fetch_handler *chandler, char *uri)
 {
 #define MAXGROUPS 5
 	struct conn_ssh *conn_ssh;
@@ -250,7 +250,7 @@ match_ssh(struct clone_handler *chandler, char *uri)
 }
 
 void
-setup_connection(struct clone_handler *chandler)
+setup_connection(struct fetch_handler *chandler)
 {
 	struct conn_ssh *conn_ssh = chandler->conn_data;
 	int filedes1[2], filedes2[2];
@@ -365,9 +365,9 @@ ssh_readfn(void *v, char *buf, int len)
 		/* A server that sends nothing for this long is given up on */
 		pfd.fd = conn_ssh->in;
 		pfd.events = POLLIN;
-		if (poll(&pfd, 1, CLONE_STALL_TIMEOUT * 1000) == 0) {
+		if (poll(&pfd, 1, FETCH_STALL_TIMEOUT * 1000) == 0) {
 			fprintf(stderr, "fatal: the remote end sent nothing for %d "
-			    "seconds\n", CLONE_STALL_TIMEOUT);
+			    "seconds\n", FETCH_STALL_TIMEOUT);
 			exit(128);
 		}
 		b = read(conn_ssh->in, conn_ssh->buf, len);
@@ -400,7 +400,7 @@ ssh_writefn(void *v, const char *buf, int len)
 }
 
 FILE *
-ssh_run_service(struct clone_handler *chandler, char *service)
+ssh_run_service(struct fetch_handler *chandler, char *service)
 {
 	FILE *stream;
 
@@ -416,7 +416,7 @@ ssh_run_service(struct clone_handler *chandler, char *service)
 }
 
 FILE *
-ssh_get_pack_stream(struct clone_handler *chandler, char *content)
+ssh_get_pack_stream(struct fetch_handler *chandler, char *content)
 {
 	struct conn_ssh *conn_ssh = chandler->conn_data;
 	size_t len = strlen(content), done = 0;

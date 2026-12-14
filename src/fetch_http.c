@@ -36,7 +36,7 @@
 #include <errno.h>
 #include "lib/pack.h"
 #include "lib/protocol.h"
-#include "clone.h"
+#include "fetch.h"
 
 /* Longest request path ogit sends: nginx's default header buffer, 8k */
 #define HTTP_MAX_PATH	8192
@@ -64,7 +64,7 @@ http_request_path(const char *doc, const char *suffix)
 
 /* Match the http(s)? scheme */
 int
-match_http(struct clone_handler *chandler, char *uri)
+match_http(struct fetch_handler *chandler, char *uri)
 {
 	struct url *fetchurl = fetchParseURL(uri);
 
@@ -90,7 +90,7 @@ match_http(struct clone_handler *chandler, char *uri)
 
 /* Gets the current repository state */
 FILE *
-http_run_service(struct clone_handler *chandler, char *service)
+http_run_service(struct fetch_handler *chandler, char *service)
 {
 	char *savedoc, *suffix, *git_upload_pack;
 	FILE *web;
@@ -107,7 +107,7 @@ http_run_service(struct clone_handler *chandler, char *service)
 	fprintf(stderr, "debug: fetch url: %s\n", git_upload_pack);
 #endif
 	/* libfetch gives up on a read that waits longer than this */
-	fetchTimeout = CLONE_STALL_TIMEOUT;
+	fetchTimeout = FETCH_STALL_TIMEOUT;
 	savedoc = fetchurl->doc;
 	fetchurl->doc = git_upload_pack;
 	web = fetchReqHTTP(fetchurl, "GET", NULL, "*/*", "");
@@ -183,7 +183,7 @@ http_run_service(struct clone_handler *chandler, char *service)
 
 /* Returns a file pointer to the connection */
 FILE *
-http_get_pack_stream(struct clone_handler *chandler, char *content)
+http_get_pack_stream(struct fetch_handler *chandler, char *content)
 {
 	char *savedoc, *git_upload_pack;
 	struct conn_http *conn_http = chandler->conn_data;
@@ -191,7 +191,7 @@ http_get_pack_stream(struct clone_handler *chandler, char *content)
 	FILE *packptr;
 
 	git_upload_pack = http_request_path(fetchurl->doc, "/git-upload-pack");
-	fetchTimeout = CLONE_STALL_TIMEOUT;
+	fetchTimeout = FETCH_STALL_TIMEOUT;
 	savedoc = fetchurl->doc;
 	fetchurl->doc = git_upload_pack;
 

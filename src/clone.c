@@ -47,32 +47,8 @@
 #include "lib/loose.h"
 #include "lib/zlib-handler.h"
 #include "clone.h"
+#include "fetch.h"
 #include "init.h"
-
-/* The most ref advertisement a server may send, in bytes */
-#define CLONE_MAX_ADVERTISEMENT	(256 * 1024 * 1024)
-
-static struct clone_handler clone_handlers[] = {
-	{
-		.matcher = match_http,
-		.run_service = http_run_service,
-		.get_pack_stream = http_get_pack_stream,
-#ifdef NDEBUG
-		.name = "http",
-#endif
-	},
-	{
-		.matcher = match_ssh,
-		.run_service = ssh_run_service,
-		.get_pack_stream = ssh_get_pack_stream,
-#ifdef NDEBUG
-		.name = "ssh",
-#endif
-	},
-};
-
-/* XXX Assume ssh by default? */
-static struct clone_handler *default_handler = NULL;
 
 /* Set while a clone is in progress: removed if the clone fails */
 static char *clone_cleanup_dir = NULL;
@@ -461,64 +437,6 @@ generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *ar
 	*fn = '\0';
 }
 
-/* Make room for need bytes, doubling the buffer so growing it stays linear */
-static void
-clone_grow(char **buf, size_t *cap, size_t need)
-{
-	size_t newcap;
-	char *grown;
-
-	if (need <= *cap)
-		return;
-	newcap = *cap > 0 ? *cap : 4096;
-	while (newcap < need) {
-		if (newcap > SIZE_MAX / 2) {
-			fprintf(stderr, "Unable to allocate memory.\n");
-			exit(ENOMEM);
-		}
-		newcap *= 2;
-	}
-	grown = realloc(*buf, newcap);
-	if (grown == NULL) {
-		fprintf(stderr, "Unable to allocate memory.\n");
-		exit(ENOMEM);
-	}
-	*buf = grown;
-	*cap = newcap;
-}
-
-static int
-clone_generic_build_done(char **content, size_t *cap, int content_length)
-{
-	clone_grow(content, cap, content_length + 14);
-	strlcpy(*content+content_length, "00000009done\n\0", 14);
-	return (13); // Always the same length
-}
-
-/* Only the capabilities argument is optional: they go on the first want */
-static int
-clone_generic_build_want(char **content, size_t *cap, int content_length,
-    const char *capabilities, const char *sha)
-{
-	char line[3000]; // XXX Bad approach
-	int len;
-
-	if (capabilities != NULL) {
-		/* size + want + space + SHA(40) + space + capabilities + newline */
-		len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1 + strlen(capabilities) + 1;
-		snprintf(line, sizeof(line), "%04xwant %s %s\n", len, sha,
-		    capabilities);
-	} else {
-		/* size + want + space + SHA(40) + newline */
-		len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1;
-		snprintf(line, sizeof(line), "%04xwant %s\n", len, sha);
-	}
-	clone_grow(content, cap, content_length + len + 1);
-	strlcpy(*content+content_length, line, len+1);
-
-	return (len);
-}
-
 /* Description: Whether a ref is cloned: branches and tags, not peeled */
 static bool
 clone_wanted_ref(const struct ref *ref)
@@ -534,227 +452,24 @@ clone_wanted_ref(const struct ref *ref)
 	return (true);
 }
 
-static int
-clone_sha_cmp(const void *a, const void *b)
+/* Want the remote HEAD and every branch and tag, so the refs are complete */
+static void
+clone_get_pack(struct fetch_handler *chandler, struct smart_head *smart_head)
 {
-	return (strcmp(*(const char * const *)a, *(const char * const *)b));
-}
-
-static int
-clone_build_post_content(struct smart_head *smart_head, char **content)
-{
-	int content_length;
-	int x, nwant = 0;
 	const char **want;
-	size_t cap = 0;
-	char *capabilities = "multi_ack_detailed no-done side-band-64k ofs-delta deepen-since deepen-not agent=opengit/0.0.1-pre";
+	int nwant = 0;
 
-	content_length = 0;
-
-	content_length += clone_generic_build_want(content, &cap,
-	    content_length, capabilities, smart_head->sha);
-
-	/* Want every branch and tag, so that the refs written are complete */
-	want = reallocarray(NULL, smart_head->refcount > 0 ?
-	    smart_head->refcount : 1, sizeof(*want));
+	want = reallocarray(NULL, smart_head->refcount + 1, sizeof(*want));
 	if (want == NULL) {
 		fprintf(stderr, "Unable to allocate memory.\n");
 		exit(ENOMEM);
 	}
-	for (x = 0; x < smart_head->refcount; x++)
-		if (clone_wanted_ref(&smart_head->refs[x]) &&
-		    strcmp(smart_head->refs[x].sha, smart_head->sha) != 0)
+	want[nwant++] = smart_head->sha;
+	for (int x = 0; x < smart_head->refcount; x++)
+		if (clone_wanted_ref(&smart_head->refs[x]))
 			want[nwant++] = smart_head->refs[x].sha;
-
-	/* Sort them so each SHA is sent once, as a duplicate is next to it */
-	qsort(want, nwant, sizeof(*want), clone_sha_cmp);
-	for (x = 0; x < nwant; x++) {
-		if (x > 0 && strcmp(want[x], want[x - 1]) == 0)
-			continue;
-		content_length += clone_generic_build_want(content, &cap,
-		    content_length, NULL, want[x]);
-	}
+	fetch_receive_pack(chandler, want, nwant);
 	free(want);
-
-	content_length += clone_generic_build_done(content, &cap,
-	    content_length);
-
-	return (content_length);
-}
-
-static void
-clone_generic_get_pack(struct clone_handler *chandler, int packfd, struct smart_head *smart_head)
-{
-	char *content = NULL;
-	FILE *stream;
-
-	clone_build_post_content(smart_head, &content);
-	stream = chandler->get_pack_stream(chandler, content);
-
-	proto_process_pack(packfd, stream);
-
-	fclose(stream);
-	free(content);
-}
-
-int
-clone_generic(struct clone_handler *chandler, char *repodir,
-	struct smart_head *smart_head)
-{
-	int packfd;
-	struct packfileinfo packfileinfo;
-	struct index_entry *index_entry;
-	char path[PATH_MAX], packtmp[PATH_MAX];
-	char packpath[PATH_MAX], idxpath[PATH_MAX], revpath[PATH_MAX];
-	int len, ret;
-	FILE *stream;
-	char *response;
-	char *newpath;
-	SHA1_CTX packctx;
-	SHA1_CTX idxctx;
-
-	/* Downloaded under a temporary name, as git does, then named */
-	snprintf(path, PATH_MAX, "%sobjects/pack/", dotgitpath);
-	packfd = pack_mkstemp(path, "tmp_pack_XXXXXX", packtmp,
-	    sizeof(packtmp), true);
-again:
-	response = NULL;
-	stream = chandler->run_service(chandler, "git-upload-pack");
-	if (stream == NULL) {
-		/* Retry once with ".git" added, unless the path already ends in it */
-		size_t plen = strlen(*chandler->path);
-
-		if (plen < 4 ||
-		    strcmp(*chandler->path + plen - 4, ".git") != 0) {
-			/* We'll try again with .git (+ null terminator) */
-			if (asprintf(&newpath, "%s.git", *chandler->path) == -1) {
-				fprintf(stderr, "Unable to allocate memory.\n");
-				exit(ENOMEM);
-			}
-			free(*chandler->path);
-			*chandler->path = newpath;
-			goto again;
-		}
-
-		fprintf(stderr, "Unable to clone repository.\n");
-		ret = 128;
-		goto out;
-	}
-
-	int pktsize;
-	char out[MAXPKTSIZE + PKTSIZELEN + 1];
-	char *endptr;
-	int r;
-	bool inservice = false;
-	size_t added = 0, cap = 0;
-
-	/* Read the ref advertisement up to its flush, with a size cap */
-	do {
-		/* Read the packet size: 4 hexadecimal digits */
-		r = fread(out, 1, PKTSIZELEN, stream);
-		if (r != PKTSIZELEN) {
-			fprintf(stderr, "fatal: could not read from remote repository\n");
-			exit(128);
-		}
-		out[PKTSIZELEN] = '\0';
-		pktsize = (int)strtol(out, &endptr, 16);
-		if (*endptr != '\0' || out[0] == '-' || out[0] == '+' ||
-		    out[0] == ' ') {
-			fprintf(stderr, "fatal: protocol error: bad line length "
-			    "character: %.4s\n", isprint((unsigned char)out[0]) ?
-			    out : "????");
-			exit(128);
-		}
-
-		if (inservice == false) {
-			/* Break if the packet was 0. */
-			if (pktsize == 0)
-				break;
-			if (pktsize < PKTSIZELEN ||
-			    pktsize > MAXPKTSIZE + PKTSIZELEN) {
-				fprintf(stderr, "Invalid packet length %d, exiting.\n",
-				    pktsize);
-				exit(128);
-			}
-			r += fread(out + PKTSIZELEN, 1, pktsize - PKTSIZELEN,
-			    stream);
-			if (r != pktsize) {
-				fprintf(stderr, "fatal: the remote end hung up unexpectedly (expected %d bytes, read %d)\n", pktsize, r);
-				exit(128);
-			}
-			if (strncmp(out+PKTSIZELEN, "# service=", 10) == 0)
-				inservice = true;
-		} else {
-			/* The service line is followed by a flush packet */
-			if (pktsize != 0) {
-				fprintf(stderr, "fatal: protocol error: expected "
-				    "flush after service line\n");
-				exit(128);
-			}
-			inservice = false;
-		}
-
-		if (added + r > CLONE_MAX_ADVERTISEMENT) {
-			fprintf(stderr, "fatal: protocol error: ref advertisement "
-			    "larger than %d MiB\n", CLONE_MAX_ADVERTISEMENT >> 20);
-			exit(128);
-		}
-		/* Append read bytes to the end */
-		clone_grow(&response, &cap, added + r);
-		memcpy(response + added, out, r);
-		added += r;
-	} while (r >= PKTSIZELEN);
-
-	clone_grow(&response, &cap, added + PKTSIZELEN);
-	memcpy(response + added, PKTFLUSH, PKTSIZELEN);
-	added += PKTSIZELEN;
-
-	fclose(stream);
-
-	ret = proto_parse_response(response, added, smart_head);
-	free(response);
-	if (ret)
-		goto out;
-	clone_generic_get_pack(chandler, packfd, smart_head);
-
-	/* Jump to the beginning of the file */
-	lseek(packfd, 0, SEEK_SET);
-
-	SHA1_Init(&packctx);
-	SHA1_Init(&idxctx);
-
-	/* Index every object, checking the pack against its checksum */
-	index_entry = pack_index_objects(packfd, &packfileinfo, &packctx,
-	    &idxctx);
-	if (fsync(packfd) == -1 || close(packfd) == -1) {
-		fprintf(stderr, "fatal: unable to write %s: %s\n", packtmp,
-		    strerror(errno));
-		exit(128);
-	}
-
-	/* Sort the index entry */
-	qsort(index_entry, packfileinfo.nobjects, sizeof(struct index_entry),
-	    sortindexentry);
-
-	/* pack-<checksum>.pack, .rev and .idx, named and ordered as git does */
-	len = snprintf(path, PATH_MAX, "%sobjects/pack/pack-", dotgitpath);
-	for (int x = 0; x < 20 && len < PATH_MAX; x++)
-		len += snprintf(path + len, PATH_MAX - len, "%02x",
-		    packfileinfo.sha[x]);
-	if (len + 5 >= PATH_MAX) {
-		fprintf(stderr, "fatal: path too long: %s\n", path);
-		exit(128);
-	}
-	snprintf(packpath, PATH_MAX, "%s.pack", path);
-	snprintf(idxpath, PATH_MAX, "%s.idx", path);
-	snprintf(revpath, PATH_MAX, "%s.rev", path);
-	pack_rename(packtmp, packpath);
-	pack_write_index_files(&packfileinfo, index_entry, &idxctx, idxpath,
-	    revpath, true);
-	free(index_entry);
-	ret = 0;
-out:
-	return (ret);
 }
 
 void
@@ -819,17 +534,16 @@ clone_main(int argc, char *argv[])
 	char *repodir;
 	char *uri;
 	char inodepath[PATH_MAX];
-	struct clone_handler *chandler;
+	struct fetch_handler *chandler;
 	struct indextree indextree;
 	struct indexpath indexpath;
 	struct treeleaf treeleaf;
 	struct decompressed_object decompressed_object;
 	struct commitcontent commitcontent;
-	int nch, ret = 0;
+	int ret = 0;
 	int packfd;
 	int ch;
 	int e;
-	bool found;
 
 	argc--; argv++;
 
@@ -881,25 +595,7 @@ clone_main(int argc, char *argv[])
 	strlcpy(dotgitpath, repodir, PATH_MAX);
 	strlcat(dotgitpath, "/.git/", PATH_MAX);
 
-	found = false;
-	chandler = NULL;
-	for (nch = 0; nch < nitems(clone_handlers); ++nch) {
-		chandler = &clone_handlers[nch];
-		assert(chandler->matcher != NULL);
-
-		if (chandler->matcher(chandler, uri)) {
-#ifdef NDEBUG
-			fprintf(stderr, "Debug: Handler identified: %s\n",
-				chandler->name);
-#endif
-			found = true;
-			break;
-		}
-	}
-
-	/* Use the default handler, if there is one, for an unmatched URI */
-	if (!found)
-		chandler = default_handler;
+	chandler = fetch_find_handler(uri);
 	/* Check before anything is created on disk */
 	if (chandler == NULL) {
 		fprintf(stderr, "fatal: URI scheme not recognized for '%s'\n", uri);
@@ -924,9 +620,14 @@ clone_main(int argc, char *argv[])
 	memset(&smart_head, 0, sizeof(smart_head));
 	smart_head.refs = NULL;
 	STAILQ_INIT(&smart_head.symrefs);
-	ret = clone_generic(chandler, repodir, &smart_head);
+	ret = fetch_read_refs(chandler, &smart_head);
+	if (ret == -1) {
+		fprintf(stderr, "Unable to clone repository.\n");
+		ret = 128;
+	}
 	if (ret != 0)
 		goto out;
+	clone_get_pack(chandler, &smart_head);
 
 	/* Populate .git/pack-refs */
 	populate_packed_refs(repodir, &smart_head);
