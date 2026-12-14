@@ -87,6 +87,10 @@ struct objectinfo {
 	unsigned long	basesize;	// Declared size of the chain's base
 	int		ndeltas;	// Number of deltas
 
+	/* Set when a REF_DELTA base is not known yet: see pack_object_header */
+	int		missing_base;
+	unsigned char	missing_sha[20];	// That base's SHA
+
 	unsigned char	*data;		// Pointer to inflated data
 
 };
@@ -106,6 +110,15 @@ struct index_generate_arg {
 };
 
 typedef void 	 packhandler(int, struct objectinfo *, void *);
+/* Gives the offset of a REF_DELTA base in the same pack, or -1 */
+typedef off_t	 pack_ref_lookup(const unsigned char *sha, void *arg);
+
+/* OFS_DELTA and REF_DELTA objects are built from a base and a delta */
+static inline int
+pack_is_delta(unsigned int ptype)
+{
+	return (ptype == OBJ_OFS_DELTA || ptype == OBJ_REF_DELTA);
+}
 
 ssize_t		 sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx);
 off_t		 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap,
@@ -115,7 +128,8 @@ struct index_entry *pack_index_objects(int packfd, struct packfileinfo *packfile
 		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
 int		 pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packctx);
 void		 pack_object_header(int packfd, unsigned long offset,
-		     struct objectinfo *objectinfo, SHA1_CTX *packctx);
+		     struct objectinfo *objectinfo, SHA1_CTX *packctx,
+		     pack_ref_lookup *lookup, void *larg);
 off_t		 pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo, struct index_entry *index_entry,
 		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
 unsigned char	*pack_get_index_bytes_cb(unsigned char *buf, int size, int deflated_bytes, void *arg);

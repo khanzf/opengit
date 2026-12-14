@@ -136,7 +136,7 @@ print_content(int packfd, struct objectinfo *objectinfo, char *sha)
 	if (objectinfo->ftype == OBJ_TREE) {
 		ITERATE_TREE(sha, print_tree, NULL);
 	}
-	else if (objectinfo->ptype != OBJ_OFS_DELTA) {
+	else if (!pack_is_delta(objectinfo->ptype)) {
 		struct writer_args writer_args;
 		writer_args.fd = STDOUT_FILENO;
 		writer_args.sent = 0;
@@ -156,7 +156,7 @@ print_content(int packfd, struct objectinfo *objectinfo, char *sha)
 void
 print_size(int packfd, struct objectinfo *objectinfo)
 {
-	if (objectinfo->ptype != OBJ_OFS_DELTA) {
+	if (!pack_is_delta(objectinfo->ptype)) {
 		struct decompressed_object decompressed_object;
 		decompressed_object.size = 0;
 		decompressed_object.data = NULL;

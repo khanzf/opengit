@@ -518,7 +518,7 @@ clone_build_post_content(struct smart_head *smart_head, char **content)
 	int content_length;
 	int x, y;
 	bool dup;
-	char *capabilities = "multi_ack_detailed no-done side-band-64k thin-pack ofs-delta deepen-since deepen-not agent=opengit/0.0.1-pre";
+	char *capabilities = "multi_ack_detailed no-done side-band-64k ofs-delta deepen-since deepen-not agent=opengit/0.0.1-pre";
 
 	content_length = 0;
 

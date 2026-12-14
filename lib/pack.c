@@ -30,6 +30,7 @@
 #include <sys/endian.h>
 #include <sys/queue.h>
 #include <sys/stat.h>
+#include <sys/tree.h>
 #include <sys/mman.h>
 #include <dirent.h>
 #include <string.h>
@@ -62,7 +63,7 @@ void
 write_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
 {
 	struct writer_args *writer_args = pargs;
-	if (objectinfo->ptype != OBJ_OFS_DELTA) {
+	if (!pack_is_delta(objectinfo->ptype)) {
 		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
 		zlib_deflate_caller_sized(packfd, NULL, NULL, write_cb,
 		    writer_args, objectinfo->psize);
@@ -119,6 +120,8 @@ readvint(unsigned char **datap, unsigned char *top)
 	*datap = data;
 	return (size);
 }
+
+static _Noreturn void pack_corrupt(const char *what);
 
 static void
 pack_applypatch_corrupt(const char *what)
@@ -213,15 +216,234 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
 }
 
 /*
- * Identifies the header information of each object in the pack file.
- * If will identify the following:
- * - The object type in objectinfo.ptype
- * - If its an OBJ_OFS_DELTA:
- *   - The real objectype in objectinfo.ftype
- *   - The delta offsets to reconstruct the object
- * - The start of the objects offset (not the header)
+ * index-pack's objects whose SHA is known, by SHA, for REF_DELTA bases.
+ * A tree, not a hash table: a pack's SHAs can be made to collide in one.
  */
+struct pack_known {
+	RB_ENTRY(pack_known)	 entry;
+	const unsigned char	*sha;		/* Its index_entry's digest */
+	off_t			 offset;
+};
 
+static int
+pack_known_cmp(const struct pack_known *a, const struct pack_known *b)
+{
+	return (memcmp(a->sha, b->sha, 20));
+}
+
+RB_HEAD(pack_known_tree, pack_known);
+RB_GENERATE_STATIC(pack_known_tree, pack_known, entry, pack_known_cmp)
+
+/* A delta whose REF_DELTA base was not known when it was read */
+struct pack_deferred {
+	int		 x;		/* Its index_entry */
+	unsigned char	 want[20];	/* The base SHA it waits for */
+	bool		 done;
+};
+
+struct pack_resolver {
+	struct index_entry	*entries;
+	int			 nobjects;
+	int			 cur;	/* Entries before it are known */
+	/* One per object, made at the first REF_DELTA lookup */
+	struct pack_known	*nodes;
+	struct pack_known_tree	 tree;
+	struct pack_deferred	*deferred;
+	int			 ndeferred;
+	int			 capdeferred;
+};
+
+/* Records object x's SHA and offset, so REF_DELTAs can find it as a base */
+static void
+pack_known_add(struct pack_resolver *r, int x)
+{
+	if (r->nodes == NULL)
+		return;
+	r->nodes[x].sha = r->entries[x].digest;
+	r->nodes[x].offset = r->entries[x].offset;
+	/* A duplicate object keeps the first copy, which is as good */
+	(void)RB_INSERT(pack_known_tree, &r->tree, &r->nodes[x]);
+}
+
+/* pack_ref_lookup for index-pack: the objects whose SHA is known so far */
+static off_t
+pack_known_lookup(const unsigned char *sha, void *arg)
+{
+	struct pack_resolver *r = arg;
+	struct pack_known key, *k;
+
+	/* Packs without REF_DELTAs, the usual case, never build the tree */
+	if (r->nodes == NULL) {
+		r->nodes = calloc(r->nobjects > 0 ? r->nobjects : 1,
+		    sizeof(*r->nodes));
+		if (r->nodes == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
+		}
+		RB_INIT(&r->tree);
+		for (int i = 0; i < r->cur; i++)
+			pack_known_add(r, i);
+	}
+	key.sha = sha;
+	k = RB_FIND(pack_known_tree, &r->tree, &key);
+	return (k != NULL ? k->offset : -1);
+}
+
+static void
+pack_defer(struct pack_resolver *r, int x, const unsigned char *want)
+{
+	struct pack_deferred *grown;
+
+	if (r->ndeferred == r->capdeferred) {
+		r->capdeferred = r->capdeferred ? r->capdeferred * 2 : 64;
+		grown = reallocarray(r->deferred, r->capdeferred,
+		    sizeof(*r->deferred));
+		if (grown == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
+		}
+		r->deferred = grown;
+	}
+	r->deferred[r->ndeferred].x = x;
+	memcpy(r->deferred[r->ndeferred].want, want, 20);
+	r->deferred[r->ndeferred].done = false;
+	r->ndeferred++;
+}
+
+static int
+pack_deferred_cmp(const void *a, const void *b)
+{
+	return (memcmp(((const struct pack_deferred *)a)->want,
+	    ((const struct pack_deferred *)b)->want, 20));
+}
+
+/* The first deferred delta that waits for sha, or -1 (sorted by want) */
+static int
+pack_deferred_find(const struct pack_resolver *r, const unsigned char *sha)
+{
+	int lo = 0, hi = r->ndeferred, mid;
+
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2;
+		if (memcmp(r->deferred[mid].want, sha, 20) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo < r->ndeferred && memcmp(r->deferred[lo].want, sha, 20) == 0)
+		return (lo);
+	return (-1);
+}
+
+/* The SHA of a built delta: its "type size\0" header, then its data */
+static void
+pack_delta_digest(struct objectinfo *objectinfo, unsigned char *digest)
+{
+	SHA1_CTX ctx;
+	char hdr[32];
+	int hdrlen;
+
+	hdrlen = snprintf(hdr, sizeof(hdr), "%s %lu",
+	    common_object_type_name(objectinfo->ftype), objectinfo->isize) + 1;
+	SHA1_Init(&ctx);
+	SHA1_Update(&ctx, hdr, hdrlen);
+	SHA1_Update(&ctx, objectinfo->data, objectinfo->isize);
+	SHA1_Final(digest, &ctx);
+	/* Both are allocated in pack_delta_content */
+	free(objectinfo->data);
+	free(objectinfo->deltas);
+}
+
+static unsigned char *
+pack_count_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
+{
+	*(unsigned long *)arg += deflated_bytes;
+	return (buf);
+}
+
+/* Reads past a delta's data, for the pack's SHA and its crc; returns its end */
+static off_t
+pack_skip_delta(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
+{
+	struct two_darg two_darg;
+	unsigned long consumed = 0;
+	off_t start;
+
+	start = objectinfo->offset + objectinfo->used + objectinfo->ofshdrsize;
+	if (lseek(packfd, start, SEEK_SET) == -1)
+		pack_corrupt("bad object offset");
+	two_darg.crc = &objectinfo->crc;
+	two_darg.sha = packctx;
+	zlib_deflate_caller_sized(packfd, zlib_update_crc_sha, &two_darg,
+	    pack_count_cb, &consumed, objectinfo->psize);
+	return (start + consumed);
+}
+
+/*
+ * Builds the deltas whose base came later in the pack. Each object that
+ * becomes known releases the deltas that wait for it, as in git.
+ */
+static void
+pack_resolve_deferred(int packfd, struct pack_resolver *r)
+{
+	struct objectinfo objectinfo;
+	struct pack_deferred *d = r->deferred;
+	unsigned char *digest;
+	int *queue, head = 0, tail = 0, i, g, next, x, unresolved = 0;
+
+	qsort(d, r->ndeferred, sizeof(*d), pack_deferred_cmp);
+	/* Each group is queued once for a known base, once per new object */
+	queue = reallocarray(NULL, r->ndeferred, 2 * sizeof(*queue));
+	if (queue == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+
+	for (i = 0; i < r->ndeferred; i++)
+		if ((i == 0 || memcmp(d[i].want, d[i - 1].want, 20) != 0) &&
+		    pack_known_lookup(d[i].want, r) != -1)
+			queue[tail++] = i;
+
+	while (head < tail) {
+		g = queue[head++];
+		for (i = g; i < r->ndeferred &&
+		    memcmp(d[i].want, d[g].want, 20) == 0; i++) {
+			if (d[i].done)
+				continue;
+			d[i].done = true;
+			x = d[i].x;
+			bzero(&objectinfo, sizeof(objectinfo));
+			pack_object_header(packfd, r->entries[x].offset,
+			    &objectinfo, NULL, pack_known_lookup, r);
+			/* Its base is known, so is everything behind that */
+			if (objectinfo.missing_base)
+				pack_corrupt("delta base not resolved");
+			pack_delta_content(packfd, &objectinfo, NULL);
+			digest = r->entries[x].digest;
+			pack_delta_digest(&objectinfo, digest);
+			pack_known_add(r, x);
+			if ((next = pack_deferred_find(r, digest)) != -1)
+				queue[tail++] = next;
+		}
+	}
+	free(queue);
+
+	/* A base that is not in the pack: a thin pack, or a corrupt one */
+	for (i = 0; i < r->ndeferred; i++)
+		if (!d[i].done)
+			unresolved++;
+	if (unresolved > 0) {
+		fprintf(stderr, "fatal: pack has %d unresolved delta%s\n",
+		    unresolved, unresolved == 1 ? "" : "s");
+		exit(128);
+	}
+}
+
+/*
+ * Reads every object for its index entry: offset, crc32 and SHA. A delta
+ * whose REF_DELTA base comes later in the pack is read here for the
+ * pack's SHA and its crc32, then built by pack_resolve_deferred.
+ */
 off_t
 pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo,
     struct index_entry *index_entry,
@@ -230,51 +452,32 @@ pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo
 	int x;
 	struct objectinfo objectinfo;
 	struct index_generate_arg index_generate_arg;
+	struct pack_resolver r;
 	char hdr[32];
 	int hdrlen;
-//	Bytef tmpref[2];
 	struct two_darg two_darg;
 
+	bzero(&r, sizeof(r));
+	r.entries = index_entry;
+	r.nobjects = packfileinfo->nobjects;
+
 	for (x = 0; x < packfileinfo->nobjects; x++) {
+		r.cur = x;
 		objectinfo.crc = 0x00;
-		lseek(packfd, offset, SEEK_SET);
-		pack_object_header(packfd, offset, &objectinfo, packctx);
+		pack_object_header(packfd, offset, &objectinfo, packctx,
+		    pack_known_lookup, &r);
+		index_entry[x].offset = objectinfo.offset;
 
-		switch (objectinfo.ptype) {
-		case OBJ_REF_DELTA:
-			fprintf(stderr, "OBJ_REF_DELTA: currently not implemented. Exiting.\n");
-			exit(128);
-//			offset += objectinfo.used;
-//			lseek(packfd, offset, SEEK_SET);
-//			buf_read(packfd, tmpref, 2, read_sha_update, packctx);
-//			objectinfo.crc = crc32(objectinfo.crc, tmpref, 2);
-//			buf_read(packfd, index_entry[x].digest, 20,
-//			    read_sha_update, packctx);
-//			offset += 22; /* 20 bytes + 2 for the header */
-//			break;
-		case OBJ_OFS_DELTA:
-			SHA1_Init(&index_generate_arg.shactx);
+		if (objectinfo.missing_base) {
+			offset = pack_skip_delta(packfd, &objectinfo, packctx);
+			pack_defer(&r, x, objectinfo.missing_sha);
+		} else if (pack_is_delta(objectinfo.ptype)) {
 			pack_delta_content(packfd, &objectinfo, packctx);
-			hdrlen = snprintf(hdr, sizeof(hdr), "%s %lu",
-			    common_object_type_name(objectinfo.ftype),
-			    objectinfo.isize) + 1;
-			SHA1_Update(&index_generate_arg.shactx, hdr, hdrlen);
-			SHA1_Update(&index_generate_arg.shactx,
-			    objectinfo.data, objectinfo.isize);
-			SHA1_Final(index_entry[x].digest,
-			    &index_generate_arg.shactx);
-			/* The next two are allocated in pack_delta_content */
-			free(objectinfo.data);
-			free(objectinfo.deltas);
-
 			offset = objectinfo.offset + objectinfo.used +
 			    objectinfo.ofshdrsize + objectinfo.deflated_size;
-			break;
-		case OBJ_COMMIT:
-		case OBJ_TREE:
-		case OBJ_BLOB:
-		case OBJ_TAG:
-		default:
+			pack_delta_digest(&objectinfo, index_entry[x].digest);
+			pack_known_add(&r, x);
+		} else {
 			offset += objectinfo.used;
 			lseek(packfd, offset, SEEK_SET);
 			index_generate_arg.bytes = 0;
@@ -293,13 +496,16 @@ pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo
 			SHA1_Final(index_entry[x].digest,
 			    &index_generate_arg.shactx);
 			offset += index_generate_arg.bytes;
-			break;
+			pack_known_add(&r, x);
 		}
 
 		index_entry[x].crc = objectinfo.crc;
-		index_entry[x].offset = objectinfo.offset;
 	}
 
+	if (r.ndeferred > 0)
+		pack_resolve_deferred(packfd, &r);
+	free(r.nodes);
+	free(r.deferred);
 	return (offset);
 }
 
@@ -567,8 +773,8 @@ pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
 }
 
 /*
- * This function reassembles an OBJ_OFS_DELTA object. It requires that the
- * objectinfo variable has already passed through pack_object_header.
+ * This function reassembles a delta object (OFS_DELTA or REF_DELTA). It
+ * requires that objectinfo has already passed through pack_object_header.
  * It starts from the object nearest the end of the chain that is in the
  * delta base cache, or else by inflating the base object. Then, it loops
  * through each remaining delta by offset, inflates the contents and applies
@@ -667,7 +873,7 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 
 	/*
 	 * This instance of deflated_size is the 0th in the list which
-	 * means it is the deflated_size of the current OBJ_OFS_DELTA,
+	 * means it is the deflated_size of the current delta,
 	 * not of the parent deltas.
 	 */
 	objectinfo->deflated_size = delta_object.deflated_size;
@@ -822,6 +1028,31 @@ pack_cache_scan(void)
 	closedir(d);
 }
 
+/* An offset must fall between the 12-byte header and the 20-byte trailer */
+static void
+pack_cache_check_offset(const struct pack_cache *pc, off_t offset)
+{
+	if (offset < 12 || offset > pc->packsize - 20 - 2) {
+		fprintf(stderr, "fatal: index points outside its pack: %s\n",
+		    pc->idxpath);
+		exit(128);
+	}
+}
+
+/* pack_ref_lookup for a pack on disk: its own .idx, as git requires */
+static off_t
+pack_cache_ref_lookup(const unsigned char *sha, void *arg)
+{
+	struct pack_cache *pc = arg;
+	off_t offset;
+
+	offset = pack_find_sha_offset((unsigned char *)sha, pc->idxmap,
+	    pc->idxsize);
+	if (offset != -1)
+		pack_cache_check_offset(pc, offset);
+	return (offset);
+}
+
 /* Finds sha in the cached packs; returns its offset or -1 */
 static off_t
 pack_cache_find(const uint8_t *sha_bin, struct pack_cache **found)
@@ -832,12 +1063,7 @@ pack_cache_find(const uint8_t *sha_bin, struct pack_cache **found)
 		offset = pack_find_sha_offset((unsigned char *)sha_bin,
 		    pack_cache[i].idxmap, pack_cache[i].idxsize);
 		if (offset != -1) {
-			/* Between the 12-byte header and the 20-byte trailer */
-			if (offset < 12 || offset > pack_cache[i].packsize - 20 - 2) {
-				fprintf(stderr, "fatal: index points outside its "
-				    "pack: %s\n", pack_cache[i].idxpath);
-				exit(128);
-			}
+			pack_cache_check_offset(&pack_cache[i], offset);
 			*found = &pack_cache[i];
 			return (offset);
 		}
@@ -967,7 +1193,7 @@ pack_index_objects(int packfd, struct packfileinfo *packfileinfo,
  * objectinfo will contain the type as objectinfo->ftype. Additionally, we will
  * have the objectinfo->isize.
  *
- * If the object is deltified, it walks the chain of OBJ_OFS_DELTA objects to
+ * If the object is deltified, it walks the chain of delta objects to
  * locate the following values:
  * A. The base object type, stored in objectinto->ftype
  * B. The base offset, stored in objectinfo->ofsbase, its size in basesize
@@ -1038,11 +1264,8 @@ pack_read_type_size(int packfd, unsigned *type, unsigned long *size,
 	case OBJ_BLOB:
 	case OBJ_TAG:
 	case OBJ_OFS_DELTA:
-		break;
 	case OBJ_REF_DELTA:
-		fprintf(stderr, "fatal: ogit: OBJ_REF_DELTA objects are not "
-		    "supported yet\n");
-		exit(128);
+		break;
 	default:
 		pack_corrupt("invalid object type");
 	}
@@ -1073,6 +1296,34 @@ pack_read_ofs_base(int packfd, unsigned long offset, unsigned long *hdrsize,
 	return (offset - delta);
 }
 
+/* Reads a REF_DELTA's base: the 20-byte SHA after its header */
+static void
+pack_read_ref_base(int packfd, unsigned char *sha, SHA1_CTX *packctx,
+    uLong *crc)
+{
+	if (buf_read(packfd, sha, 20, read_sha_update, packctx) != 20)
+		pack_corrupt("truncated object header");
+	if (crc != NULL)
+		*crc = crc32(*crc, sha, 20);
+}
+
+/* Turns a REF_DELTA's base SHA into an offset, or notes it as missing */
+static bool
+pack_ref_base(const unsigned char *sha, pack_ref_lookup *lookup, void *larg,
+    unsigned long *base, struct objectinfo *objectinfo)
+{
+	off_t offset;
+
+	offset = (lookup != NULL) ? lookup(sha, larg) : -1;
+	if (offset == -1) {
+		objectinfo->missing_base = 1;
+		memcpy(objectinfo->missing_sha, sha, 20);
+		return (false);
+	}
+	*base = offset;
+	return (true);
+}
+
 /*
  * Headers already read, by pack and offset, so that walking every
  * delta chain in index-pack is not quadratic.
@@ -1087,6 +1338,7 @@ struct hmemo {
 	unsigned long		 size;		/* Declared size */
 	unsigned long		 data;		/* Where its data starts */
 	unsigned long		 base;		/* OBJ_OFS_DELTA: base's offset */
+	unsigned char		 refsha[20];	/* OBJ_REF_DELTA: base's SHA */
 	struct hmemo		*next;
 };
 
@@ -1153,6 +1405,11 @@ pack_hmemo_read(int packfd, const struct dcache_pack *pack, bool have_pack,
 	m->base = 0;
 	if (m->type == OBJ_OFS_DELTA)
 		m->base = pack_read_ofs_base(packfd, offset, &ofshdr, NULL, NULL);
+	else if (m->type == OBJ_REF_DELTA) {
+		/* Kept as a SHA: index-pack learns more SHAs as it goes */
+		pack_read_ref_base(packfd, m->refsha, NULL, NULL);
+		ofshdr = 20;
+	}
 	m->data = offset + used + ofshdr;
 	m->offset = offset;
 
@@ -1167,10 +1424,15 @@ pack_hmemo_read(int packfd, const struct dcache_pack *pack, bool have_pack,
 	return (m);
 }
 
-/* Walks an OFS_DELTA chain in a loop: a long one cannot exhaust the stack */
+/*
+ * Walks a delta chain in a loop: a long one cannot exhaust the stack.
+ * A REF_DELTA base that lookup does not know stops the walk, with
+ * objectinfo->missing_base set.
+ */
 static void
 pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
-    unsigned long first_size, struct objectinfo *objectinfo)
+    unsigned long first_size, pack_ref_lookup *lookup, void *larg,
+    struct objectinfo *objectinfo)
 {
 	unsigned long *offsets = NULL, *sizes = NULL, *grown;
 	struct dcache_pack pack;
@@ -1198,7 +1460,7 @@ pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
 		}
 
 		m = pack_hmemo_read(packfd, &pack, have_pack, base);
-		if (m->type != OBJ_OFS_DELTA) {
+		if (!pack_is_delta(m->type)) {
 			objectinfo->ftype = m->type;
 			objectinfo->ofsbase = m->data;
 			objectinfo->basesize = m->size;
@@ -1209,7 +1471,14 @@ pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
 		offsets[n] = m->data;
 		sizes[n] = m->size;
 		n++;
-		base = m->base;
+		if (m->type == OBJ_OFS_DELTA)
+			base = m->base;
+		else if (!pack_ref_base(m->refsha, lookup, larg, &base,
+		    objectinfo)) {
+			free(offsets);
+			free(sizes);
+			return;
+		}
 	}
 
 	/* One allocation, so that callers' free(objectinfo->deltas) frees both */
@@ -1228,10 +1497,18 @@ nomem:
 	exit(ENOMEM);
 }
 
+/*
+ * A REF_DELTA's base is found with lookup, in the same pack. If lookup
+ * does not know it, objectinfo->missing_base is set and the chain is not
+ * walked; index-pack resolves such an object once it knows the base.
+ */
 void
 pack_object_header(int packfd, unsigned long offset,
-    struct objectinfo *objectinfo, SHA1_CTX *packctx)
+    struct objectinfo *objectinfo, SHA1_CTX *packctx,
+    pack_ref_lookup *lookup, void *larg)
 {
+	unsigned char refsha[20];
+	unsigned long base = 0, hdrsize = 0;
 	unsigned type;
 
 	if (lseek(packfd, offset, SEEK_SET) == -1)
@@ -1240,24 +1517,30 @@ pack_object_header(int packfd, unsigned long offset,
 	objectinfo->offset = offset;
 	objectinfo->deltas = NULL;
 	objectinfo->deltasizes = NULL;
+	objectinfo->ndeltas = 0;
+	objectinfo->missing_base = 0;
 	objectinfo->used = pack_read_type_size(packfd, &type, &objectinfo->psize,
 	    packctx, &objectinfo->crc);
 	objectinfo->ptype = type;
 
-	if (objectinfo->ptype != OBJ_OFS_DELTA) {
-		objectinfo->ftype = objectinfo->ptype;
-		objectinfo->ndeltas = 0;
+	if (!pack_is_delta(type)) {
+		objectinfo->ftype = type;
+		return;
 	}
-	else {
-		unsigned long base, ofshdrsize;
 
-		base = pack_read_ofs_base(packfd, offset, &ofshdrsize, packctx,
+	if (type == OBJ_OFS_DELTA)
+		base = pack_read_ofs_base(packfd, offset, &hdrsize, packctx,
 		    &objectinfo->crc);
-		objectinfo->ofshdrsize = ofshdrsize;
-		pack_walk_delta_chain(packfd, base,
-		    offset + objectinfo->used + ofshdrsize, objectinfo->psize,
-		    objectinfo);
+	else {
+		pack_read_ref_base(packfd, refsha, packctx, &objectinfo->crc);
+		hdrsize = 20;
 	}
+	objectinfo->ofshdrsize = hdrsize;
+	if (type == OBJ_REF_DELTA &&
+	    !pack_ref_base(refsha, lookup, larg, &base, objectinfo))
+		return;
+	pack_walk_delta_chain(packfd, base, offset + objectinfo->used + hdrsize,
+	    objectinfo->psize, lookup, larg, objectinfo);
 }
 
 /* Returns sha's pack offset from a v2 index, or -1; reads are checked */
@@ -1372,7 +1655,17 @@ pack_content_handler(char *sha, packhandler packhandler, void *parg)
 	packfd = pc->packfd;
 
 	/* Also resolves the delta chain, see pack_object_header */
-	pack_object_header(packfd, offset, &objectinfo, NULL);
+	pack_object_header(packfd, offset, &objectinfo, NULL,
+	    pack_cache_ref_lookup, pc);
+	if (objectinfo.missing_base) {
+		char base[41];
+
+		sha_bin_to_str(objectinfo.missing_sha, base);
+		base[40] = '\0';
+		fprintf(stderr, "fatal: corrupt pack: delta base %s is not in "
+		    "the pack: %s\n", base, pc->idxpath);
+		exit(128);
+	}
 
 	packhandler(packfd, &objectinfo, parg);
 }
@@ -1387,7 +1680,7 @@ pack_buffer_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
 {
 	struct decompressed_object *decompressed_object = pargs;
 
-	if (objectinfo->ptype != OBJ_OFS_DELTA) {
+	if (!pack_is_delta(objectinfo->ptype)) {
 		decompressed_object->size = 0;
 		decompressed_object->data = NULL;
 		decompressed_object->deflated_size = 0;
