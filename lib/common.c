@@ -97,7 +97,7 @@ iterate_tree(struct decompressed_object *decompressed_object, tree_handler tree_
 
 		/* Get the file name */
 		nul = memchr(data + offset, '\0', size - offset);
-		if (nul == NULL || size - (nul - data + 1) < 20) {
+		if (nul == NULL || size - (nul - data + 1) < HASH_BIN_SIZE) {
 			fprintf(stderr, "Malformed tree object\n");
 			break;
 		}
@@ -120,7 +120,7 @@ iterate_tree(struct decompressed_object *decompressed_object, tree_handler tree_
 			tree_handler(mode, type, shastr, filename, args);
 
 		/* Skip over the binary sha */
-		offset = offset + 20;
+		offset = offset + HASH_BIN_SIZE;
 	}
 
 	free(decompressed_object->data);
@@ -186,7 +186,7 @@ void
 sha_bin_to_str(uint8_t *bin, char *str)
 {
 	int x;
-	for(x=0;x<HASH_SIZE/2;x++) {
+	for(x=0;x<HASH_BIN_SIZE;x++) {
 		str[(x*2)] = bin[x] >> 4;
 		str[(x*2)+1] = bin[x] & 0x0f;
 	}

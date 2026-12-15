@@ -62,7 +62,8 @@
 #define OBJ_REF_DELTA		7
 #define OBJ_UNKNOWN		8 // OpenGit addition
 
-#define HASH_SIZE	40
+#define HASH_SIZE	40	/* Hex digits in a SHA-1 */
+#define HASH_BIN_SIZE	20	/* Bytes in a binary SHA-1 */
 
 /*
  * Used to recover a full object in a single buffer

@@ -56,7 +56,7 @@ struct checksum {
 };
 
 struct entry {
-	unsigned char	sha[20];
+	unsigned char	sha[HASH_BIN_SIZE];
 };
 
 struct fan {
@@ -67,8 +67,8 @@ struct fan {
 struct packfileinfo {
 	int		version;
 	int		nobjects;
-	unsigned char	sha[20];
-	unsigned char	ctx[20];
+	unsigned char	sha[HASH_BIN_SIZE];
+	unsigned char	ctx[HASH_BIN_SIZE];
 };
 
 struct pack_map;
@@ -95,7 +95,7 @@ struct objectinfo {
 
 	/* Set when a REF_DELTA base is not known yet: see pack_object_header */
 	int		missing_base;
-	unsigned char	missing_sha[20];	// That base's SHA
+	unsigned char	missing_sha[HASH_BIN_SIZE];	// That base's SHA
 
 	unsigned char	*data;		// Pointer to inflated data
 
@@ -106,7 +106,7 @@ struct index_entry {
 	off_t		offset;
 	int		type;
 	uLong		crc;
-	unsigned char	digest[20];
+	unsigned char	digest[HASH_BIN_SIZE];
 };
 
 /* Used in the callback to get index information */

@@ -293,21 +293,21 @@ ref_add_match(const unsigned char *sha, void *arg)
 
 	if (m->n == m->cap) {
 		m->cap = m->cap > 0 ? m->cap * 2 : 16;
-		grown = reallocarray(m->shas, m->cap, 20);
+		grown = reallocarray(m->shas, m->cap, HASH_BIN_SIZE);
 		if (grown == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
 		m->shas = grown;
 	}
-	memcpy(m->shas + m->n * 20, sha, 20);
+	memcpy(m->shas + m->n * HASH_BIN_SIZE, sha, HASH_BIN_SIZE);
 	m->n++;
 }
 
 static int
 ref_sha_cmp(const void *a, const void *b)
 {
-	return (memcmp(a, b, 20));
+	return (memcmp(a, b, HASH_BIN_SIZE));
 }
 
 /* Find every object whose name starts with hex, each once and sorted */
@@ -321,11 +321,11 @@ ref_find_prefix(const char *hex, size_t len, struct ref_matches *m)
 	pack_find_prefix(hex, len, ref_add_match, m);
 
 	/* An object may be both loose and packed, or in two packs */
-	qsort(m->shas, m->n, 20, ref_sha_cmp);
+	qsort(m->shas, m->n, HASH_BIN_SIZE, ref_sha_cmp);
 	for (size_t i = 0; i < m->n; i++)
-		if (n == 0 || memcmp(m->shas + (n - 1) * 20,
-		    m->shas + i * 20, 20) != 0)
-			memmove(m->shas + n++ * 20, m->shas + i * 20, 20);
+		if (n == 0 || memcmp(m->shas + (n - 1) * HASH_BIN_SIZE,
+		    m->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE) != 0)
+			memmove(m->shas + n++ * HASH_BIN_SIZE, m->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE);
 	m->n = n;
 }
 
@@ -521,7 +521,7 @@ ref_describe_tag(char *hex)
 }
 
 struct ref_candidate {
-	unsigned char	 sha[20];
+	unsigned char	 sha[HASH_BIN_SIZE];
 	int		 type;
 };
 
@@ -533,7 +533,7 @@ ref_candidate_cmp(const void *a, const void *b)
 
 	if (x->type != y->type)
 		return (x->type % 4 < y->type % 4 ? -1 : 1);
-	return (memcmp(x->sha, y->sha, 20));
+	return (memcmp(x->sha, y->sha, HASH_BIN_SIZE));
 }
 
 /* Print git's error for an ambiguous short object ID, with its candidates */
@@ -550,7 +550,7 @@ ref_print_ambiguous(const char *hex, struct ref_matches *m)
 		exit(ENOMEM);
 	}
 	for (size_t i = 0; i < m->n; i++) {
-		memcpy(c[i].sha, m->shas + i * 20, 20);
+		memcpy(c[i].sha, m->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE);
 		sha_bin_to_str(c[i].sha, sha);
 		sha[HASH_SIZE] = '\0';
 		c[i].type = ref_object_type(sha);
@@ -857,7 +857,7 @@ int
 ref_abbrev(const char *sha)
 {
 	static int min = 0;
-	uint8_t bin[20];
+	uint8_t bin[HASH_BIN_SIZE];
 
 	if (min == 0)
 		min = ref_default_abbrev();

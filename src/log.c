@@ -264,7 +264,7 @@ static int abbrev_min = 7;
 static int
 log_sha_cmp(const void *a, const void *b)
 {
-	return (memcmp(a, b, 20));
+	return (memcmp(a, b, HASH_BIN_SIZE));
 }
 
 static void
@@ -299,19 +299,19 @@ log_load_object_names(void)
 			continue;
 		}
 		n = ntohl(fan[255]);
-		packed_shas = realloc(packed_shas, (npacked_shas + n) * 20);
+		packed_shas = realloc(packed_shas, (npacked_shas + n) * HASH_BIN_SIZE);
 		if (packed_shas == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		if (fread(packed_shas + npacked_shas * 20, 20, n, fp) == n) {
+		if (fread(packed_shas + npacked_shas * HASH_BIN_SIZE, HASH_BIN_SIZE, n, fp) == n) {
 			npacked_shas += n;
 			count += n;
 		}
 		fclose(fp);
 	}
 	closedir(d);
-	qsort(packed_shas, npacked_shas, 20, log_sha_cmp);
+	qsort(packed_shas, npacked_shas, HASH_BIN_SIZE, log_sha_cmp);
 
 	/* git: about 2^len objects expect a collision at 2^(len/2) */
 	for (msb = -1; count; count >>= 1)
@@ -326,9 +326,9 @@ log_common_hex(const unsigned char *a, const unsigned char *b)
 {
 	int i;
 
-	for (i = 0; i < 20 && a[i] == b[i]; i++)
+	for (i = 0; i < HASH_BIN_SIZE && a[i] == b[i]; i++)
 		;
-	if (i == 20)
+	if (i == HASH_BIN_SIZE)
 		return (40);
 	return (i * 2 + ((a[i] >> 4) == (b[i] >> 4) ? 1 : 0));
 }
@@ -337,7 +337,7 @@ static int
 log_abbrev_len(const char *sha)
 {
 	char dir[PATH_MAX];
-	unsigned char bin[20];
+	unsigned char bin[HASH_BIN_SIZE];
 	struct dirent *de;
 	size_t lo = 0, hi = npacked_shas;
 	int common = 0, c;
@@ -349,20 +349,20 @@ log_abbrev_len(const char *sha)
 	while (lo < hi) {
 		size_t mid = (lo + hi) / 2;
 
-		if (memcmp(packed_shas + mid * 20, bin, 20) < 0)
+		if (memcmp(packed_shas + mid * HASH_BIN_SIZE, bin, HASH_BIN_SIZE) < 0)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
 	for (size_t i = lo; i > 0; i--) {
-		if (memcmp(packed_shas + (i - 1) * 20, bin, 20) != 0) {
-			common = log_common_hex(packed_shas + (i - 1) * 20, bin);
+		if (memcmp(packed_shas + (i - 1) * HASH_BIN_SIZE, bin, HASH_BIN_SIZE) != 0) {
+			common = log_common_hex(packed_shas + (i - 1) * HASH_BIN_SIZE, bin);
 			break;
 		}
 	}
 	for (size_t i = lo; i < npacked_shas; i++) {
-		if (memcmp(packed_shas + i * 20, bin, 20) != 0) {
-			c = log_common_hex(packed_shas + i * 20, bin);
+		if (memcmp(packed_shas + i * HASH_BIN_SIZE, bin, HASH_BIN_SIZE) != 0) {
+			c = log_common_hex(packed_shas + i * HASH_BIN_SIZE, bin);
 			if (c > common)
 				common = c;
 			break;

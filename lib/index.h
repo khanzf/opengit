@@ -52,7 +52,7 @@ struct dircentry {
 	uint32_t		uid;
 	uint32_t		gid;
 	uint32_t		size;
-	uint8_t			sha[HASH_SIZE/2];
+	uint8_t			sha[HASH_BIN_SIZE];
 	uint16_t		flags;
 #define DIRCENTRYSIZE		70
 	char			name[1];
@@ -71,7 +71,7 @@ struct dircextentry {
 	uint32_t		uid;
 	uint32_t		gid;
 	uint32_t		size;
-	uint8_t			sha[20];
+	uint8_t			sha[HASH_BIN_SIZE];
 	uint16_t		flags;
 	uint16_t		flags2;
 #define DIRCEXTENTRYSIZE	72
@@ -90,7 +90,7 @@ struct dircleaf {
 	uint32_t		 uid;
 	uint32_t		 gid;
 	uint32_t		 size;
-	uint8_t			 sha[HASH_SIZE/2];
+	uint8_t			 sha[HASH_BIN_SIZE];
 	uint16_t		 flags;
 	uint16_t		 flags2; /* Only for the extended type */
 	char			 name[PATH_MAX];
@@ -98,14 +98,14 @@ struct dircleaf {
 
 struct subtree {
 	char			path[PATH_MAX];
-	uint8_t			sha[HASH_SIZE/2];
+	uint8_t			sha[HASH_BIN_SIZE];
 	int			entries;
 	int			sub_count;
 };
 
 struct treeleaf {
 	int			ext_size;
-	uint8_t			sha[HASH_SIZE/2];
+	uint8_t			sha[HASH_BIN_SIZE];
 	int			entry_count;		/* -1: invalidated */
 	int			local_tree_count;
 	int			total_tree_count;

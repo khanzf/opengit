@@ -155,10 +155,10 @@ tree_entry(unsigned char *indexmap, off_t *offset, off_t end, int ext_size)
 	treeleaf->local_tree_count = trees;
 
 	if (entry_count >= 0) {
-		TREE_NEED(HASH_SIZE/2);
-		memcpy(treeleaf->sha, indexmap + *offset, HASH_SIZE/2);
+		TREE_NEED(HASH_BIN_SIZE);
+		memcpy(treeleaf->sha, indexmap + *offset, HASH_BIN_SIZE);
 		/* Skip past the SHA value */
-		*offset = *offset + HASH_SIZE/2;
+		*offset = *offset + HASH_BIN_SIZE;
 	} else
 		memset(treeleaf->sha, 0, sizeof(treeleaf->sha));
 
@@ -206,11 +206,11 @@ tree_entry(unsigned char *indexmap, off_t *offset, off_t end, int ext_size)
 		}
 
 		if (treeleaf->subtree[s].entries >= 0) {
-			TREE_NEED(HASH_SIZE/2);
-			memcpy(treeleaf->subtree[s].sha, indexmap + *offset, HASH_SIZE/2);
-			*offset = *offset + HASH_SIZE/2;
+			TREE_NEED(HASH_BIN_SIZE);
+			memcpy(treeleaf->subtree[s].sha, indexmap + *offset, HASH_BIN_SIZE);
+			*offset = *offset + HASH_BIN_SIZE;
 		} else
-			memset(treeleaf->subtree[s].sha, 0, HASH_SIZE/2);
+			memset(treeleaf->subtree[s].sha, 0, HASH_BIN_SIZE);
 	}
 #undef TREE_NEED
 
@@ -275,7 +275,7 @@ read_dirc(unsigned char *indexmap, off_t *offset, off_t end, int entries)
 		dircleaf[i].uid = ntohl(dircentry->uid);
 		dircleaf[i].gid = ntohl(dircentry->gid);
 		dircleaf[i].size = ntohl(dircentry->size);
-		memcpy(dircleaf[i].sha, dircentry->sha, 20);
+		memcpy(dircleaf[i].sha, dircentry->sha, HASH_BIN_SIZE);
 		dircleaf[i].flags = ntohs(dircentry->flags);
 	}
 
@@ -303,11 +303,11 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 	uint32_t extsize;
 
 	/* Header, and the trailing checksum of the index */
-	if (indexsize < (off_t)sizeof(struct indexhdr) + HASH_SIZE/2) {
+	if (indexsize < (off_t)sizeof(struct indexhdr) + HASH_BIN_SIZE) {
 		fprintf(stderr, "fatal: index file smaller than expected\n");
 		exit(128);
 	}
-	end = indexsize - HASH_SIZE/2;
+	end = indexsize - HASH_BIN_SIZE;
 
 	indexhdr = (struct indexhdr *)((char *)indexmap + offset);
 	if (memcmp(indexhdr->sig, "DIRC", 4)) {
@@ -479,9 +479,9 @@ index_tree_entry_out(SHA1_CTX *ctx, int fd, const char *path, int entries,
 		write_sha(ctx, fd, "", 1);
 		write_sha(ctx, fd, counts, n);
 		if (entries >= 0)
-			write_sha(ctx, fd, sha, HASH_SIZE/2);
+			write_sha(ctx, fd, sha, HASH_BIN_SIZE);
 	}
-	return (strlen(path) + 1 + n + (entries >= 0 ? HASH_SIZE/2 : 0));
+	return (strlen(path) + 1 + n + (entries >= 0 ? HASH_BIN_SIZE : 0));
 }
 
 /*
@@ -521,7 +521,7 @@ index_write(struct indextree *indextree, int indexfd)
 {
 	struct dircleaf *dircleaf = indextree->dircleaf;
 	SHA1_CTX indexctx;
-	uint8_t sha[20];
+	uint8_t sha[HASH_BIN_SIZE];
 	uint32_t convert;
 	char null = 0x00;
 	int padding;
@@ -571,7 +571,7 @@ index_write(struct indextree *indextree, int indexfd)
 		write_sha(&indexctx, indexfd, &fourbyte, 4);
 
 		/* Stored as git stores it: the hash's bytes, in order */
-		write_sha(&indexctx, indexfd, dircleaf[i].sha, HASH_SIZE/2);
+		write_sha(&indexctx, indexfd, dircleaf[i].sha, HASH_BIN_SIZE);
 		/* The low 12 bits of the flags hold the name length, capped at 0xfff */
 		twobyte = MIN(strlen(dircleaf[i].name), 0xfff);
 		twobyte = htons(twobyte);
@@ -595,7 +595,7 @@ index_write(struct indextree *indextree, int indexfd)
 
 	/* Write the trailing SHA */
 	SHA1_Final((unsigned char *)sha, &indexctx);
-	index_write_all(indexfd, sha, HASH_SIZE/2);
+	index_write_all(indexfd, sha, HASH_BIN_SIZE);
 }
 
 static _Noreturn void

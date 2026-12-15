@@ -168,7 +168,7 @@ static bool
 worktree_file_matches(int dirfd, const char *base, const struct stat *st,
     const uint8_t *sha, const char *path)
 {
-	unsigned char buf[65536], digest[20];
+	unsigned char buf[65536], digest[HASH_BIN_SIZE];
 	struct stat now;
 	SHA1_CTX ctx;
 	uintmax_t total = 0;
@@ -196,7 +196,7 @@ worktree_file_matches(int dirfd, const char *base, const struct stat *st,
 	SHA1_Final(digest, &ctx);
 	/* A file that changed size while read is not what was hashed */
 	return (total == (uintmax_t)now.st_size &&
-	    memcmp(digest, sha, 20) == 0);
+	    memcmp(digest, sha, HASH_BIN_SIZE) == 0);
 }
 
 /* Whether the symlink base in fd points where the blob sha says */
@@ -205,7 +205,7 @@ worktree_link_matches(int dirfd, const char *base, const uint8_t *sha,
     const char *path)
 {
 	char target[PATH_MAX + 1];
-	unsigned char digest[20];
+	unsigned char digest[HASH_BIN_SIZE];
 	SHA1_CTX ctx;
 	ssize_t len;
 
@@ -217,7 +217,7 @@ worktree_link_matches(int dirfd, const char *base, const uint8_t *sha,
 	worktree_hash_start(&ctx, (uintmax_t)len);
 	SHA1_Update(&ctx, target, len);
 	SHA1_Final(digest, &ctx);
-	return (memcmp(digest, sha, 20) == 0);
+	return (memcmp(digest, sha, HASH_BIN_SIZE) == 0);
 }
 
 /*

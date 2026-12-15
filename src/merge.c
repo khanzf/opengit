@@ -77,8 +77,8 @@ struct merge_change {
 	bool			 has_new;
 	unsigned		 oldmode;
 	unsigned		 newmode;
-	uint8_t			 oldsha[20];
-	uint8_t			 newsha[20];
+	uint8_t			 oldsha[HASH_BIN_SIZE];
+	uint8_t			 newsha[HASH_BIN_SIZE];
 	enum merge_action	 action;
 };
 
@@ -262,12 +262,12 @@ merge_collect(const char *path, const struct tree_entry *old,
 	if (old != NULL) {
 		c->has_old = true;
 		c->oldmode = old->mode;
-		memcpy(c->oldsha, old->sha, 20);
+		memcpy(c->oldsha, old->sha, HASH_BIN_SIZE);
 	}
 	if (new != NULL) {
 		c->has_new = true;
 		c->newmode = new->mode;
-		memcpy(c->newsha, new->sha, 20);
+		memcpy(c->newsha, new->sha, HASH_BIN_SIZE);
 	}
 }
 
@@ -277,7 +277,7 @@ merge_index_is(const struct dircleaf *d, bool has, unsigned mode,
     const uint8_t *sha)
 {
 	return (has && merge_index_mode(d) == mode &&
-	    memcmp(d->sha, sha, 20) == 0);
+	    memcmp(d->sha, sha, HASH_BIN_SIZE) == 0);
 }
 
 /*
@@ -332,7 +332,7 @@ static bool
 merge_check_worktree(struct merge_check *chk, const char *head,
     const char *sha)
 {
-	uint8_t old[20], new[20];
+	uint8_t old[HASH_BIN_SIZE], new[HASH_BIN_SIZE];
 	bool ok;
 
 	chk->filemode = true;

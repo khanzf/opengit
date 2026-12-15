@@ -131,7 +131,7 @@ loose_find_prefix(const char *hex, size_t len,
     void (*cb)(const unsigned char *, void *), void *arg)
 {
 	char dir[PATH_MAX], name[HASH_SIZE + 1];
-	unsigned char bin[20];
+	unsigned char bin[HASH_BIN_SIZE];
 	struct dirent *de;
 	DIR *d;
 

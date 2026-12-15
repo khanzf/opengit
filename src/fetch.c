@@ -238,7 +238,7 @@ fetch_check_objects(const unsigned char *objects, int n)
 	int type;
 
 	for (int x = 0; ok && x < n; x++) {
-		sha_bin_to_str((uint8_t *)objects + x * 20, sha);
+		sha_bin_to_str((uint8_t *)objects + x * HASH_BIN_SIZE, sha);
 		sha[HASH_SIZE] = '\0';
 		type = ref_object_type(sha);
 		switch (type) {

@@ -374,7 +374,7 @@ transport_receive_pack(struct transport_handler *chandler, const char **want,
 
 	/* pack-<checksum>.pack, .rev and .idx, named and ordered as git does */
 	len = snprintf(path, PATH_MAX, "%s/objects/pack/pack-", dotgitpath);
-	for (int x = 0; x < 20 && len < PATH_MAX; x++)
+	for (int x = 0; x < HASH_BIN_SIZE && len < PATH_MAX; x++)
 		len += snprintf(path + len, PATH_MAX - len, "%02x",
 		    packfileinfo.sha[x]);
 	if (len + 5 >= PATH_MAX) {
@@ -388,13 +388,13 @@ transport_receive_pack(struct transport_handler *chandler, const char **want,
 	pack_write_index_files(&packfileinfo, index_entry, &idxctx, idxpath,
 	    revpath, true);
 	if (objects != NULL) {
-		*objects = reallocarray(NULL, packfileinfo.nobjects + 1, 20);
+		*objects = reallocarray(NULL, packfileinfo.nobjects + 1, HASH_BIN_SIZE);
 		if (*objects == NULL) {
 			fprintf(stderr, "Unable to allocate memory.\n");
 			exit(ENOMEM);
 		}
 		for (int x = 0; x < packfileinfo.nobjects; x++)
-			memcpy(*objects + x * 20, index_entry[x].digest, 20);
+			memcpy(*objects + x * HASH_BIN_SIZE, index_entry[x].digest, HASH_BIN_SIZE);
 	}
 	free(index_entry);
 	return (packfileinfo.nobjects);

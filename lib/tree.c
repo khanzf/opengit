@@ -149,11 +149,11 @@ tree_read(const uint8_t *sha, struct tree *t)
 			tree_corrupt(sha);
 		e->name = sp + 1;
 		nul = memchr(e->name, '\0', end - e->name);
-		if (nul == NULL || end - (nul + 1) < 20 ||
+		if (nul == NULL || end - (nul + 1) < HASH_BIN_SIZE ||
 		    !tree_name_valid(e->name))
 			tree_corrupt(sha);
-		memcpy(e->sha, nul + 1, 20);
-		p = nul + 1 + 20;
+		memcpy(e->sha, nul + 1, HASH_BIN_SIZE);
+		p = nul + 1 + HASH_BIN_SIZE;
 		/* Sorted, each name once, or the walk would go wrong */
 		if (t->n > 0 && tree_entry_cmp(&t->entries[t->n - 1], e) >= 0)
 			tree_corrupt(sha);
@@ -233,7 +233,7 @@ tree_diff_at(const uint8_t *old, const uint8_t *new, char *path, size_t len,
 	size_t i = 0, j = 0;
 	int c;
 
-	if (old != NULL && new != NULL && memcmp(old, new, 20) == 0)
+	if (old != NULL && new != NULL && memcmp(old, new, HASH_BIN_SIZE) == 0)
 		return;
 	if (old != NULL)
 		tree_read(old, &a);
@@ -251,7 +251,7 @@ tree_diff_at(const uint8_t *old, const uint8_t *new, char *path, size_t len,
 			j++;
 		} else {
 			/* The same name and kind */
-			if (x->mode != y->mode || memcmp(x->sha, y->sha, 20) != 0)
+			if (x->mode != y->mode || memcmp(x->sha, y->sha, HASH_BIN_SIZE) != 0)
 				tree_diff_entry(x, y, path, len, cb, arg);
 			i++;
 			j++;

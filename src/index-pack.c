@@ -157,7 +157,7 @@ index_pack_main(int argc, char *argv[])
 	free(revpath);
 
 	/* The pack's checksum, which git names packs by */
-	for (int x = 0; x < 20; x++)
+	for (int x = 0; x < HASH_BIN_SIZE; x++)
 		printf("%02x", packfileinfo.sha[x]);
 	printf("\n");
 	return (0);

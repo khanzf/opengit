@@ -366,7 +366,7 @@ sortindexentry(const void *a, const void *b)
 {
 	struct index_entry *x = (struct index_entry *)a;
 	struct index_entry *y = (struct index_entry *)b;
-	return (memcmp(x->digest, y->digest, 20));
+	return (memcmp(x->digest, y->digest, HASH_BIN_SIZE));
 }
 
 static unsigned long
@@ -485,14 +485,14 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
  */
 struct pack_known {
 	RB_ENTRY(pack_known)	 entry;
-	unsigned char		 sha[20];	/* Its index_entry's digest */
+	unsigned char		 sha[HASH_BIN_SIZE];	/* Its index_entry's digest */
 	off_t			 offset;
 };
 
 static int
 pack_known_cmp(const struct pack_known *a, const struct pack_known *b)
 {
-	return (memcmp(a->sha, b->sha, 20));
+	return (memcmp(a->sha, b->sha, HASH_BIN_SIZE));
 }
 
 RB_HEAD(pack_known_tree, pack_known);
@@ -501,7 +501,7 @@ RB_GENERATE_STATIC(pack_known_tree, pack_known, entry, pack_known_cmp)
 /* A delta whose REF_DELTA base was not known when it was read */
 struct pack_deferred {
 	int		 x;		/* Its index_entry */
-	unsigned char	 want[20];	/* The base SHA it waits for */
+	unsigned char	 want[HASH_BIN_SIZE];	/* The base SHA it waits for */
 	bool		 done;
 };
 
@@ -546,7 +546,7 @@ pack_known_add(struct pack_resolver *r, int x)
 	    (r->chunks[c] = calloc(PACK_KNOWN_CHUNK, sizeof(**r->chunks))) == NULL)
 		goto nomem;
 	k = &r->chunks[c][x % PACK_KNOWN_CHUNK];
-	memcpy(k->sha, r->entries[x].digest, 20);
+	memcpy(k->sha, r->entries[x].digest, HASH_BIN_SIZE);
 	k->offset = r->entries[x].offset;
 	/* A duplicate object keeps the first copy, which is as good */
 	(void)RB_INSERT(pack_known_tree, &r->tree, k);
@@ -604,7 +604,7 @@ pack_known_lookup(const unsigned char *sha, void *arg)
 		for (int i = 0; i < r->cur; i++)
 			pack_known_add(r, i);
 	}
-	memcpy(key.sha, sha, 20);
+	memcpy(key.sha, sha, HASH_BIN_SIZE);
 	k = RB_FIND(pack_known_tree, &r->tree, &key);
 	return (k != NULL ? k->offset : -1);
 }
@@ -625,7 +625,7 @@ pack_defer(struct pack_resolver *r, int x, const unsigned char *want)
 		r->deferred = grown;
 	}
 	r->deferred[r->ndeferred].x = x;
-	memcpy(r->deferred[r->ndeferred].want, want, 20);
+	memcpy(r->deferred[r->ndeferred].want, want, HASH_BIN_SIZE);
 	r->deferred[r->ndeferred].done = false;
 	r->ndeferred++;
 }
@@ -634,7 +634,7 @@ static int
 pack_deferred_cmp(const void *a, const void *b)
 {
 	return (memcmp(((const struct pack_deferred *)a)->want,
-	    ((const struct pack_deferred *)b)->want, 20));
+	    ((const struct pack_deferred *)b)->want, HASH_BIN_SIZE));
 }
 
 /* The first deferred delta that waits for sha, or -1 (sorted by want) */
@@ -645,12 +645,12 @@ pack_deferred_find(const struct pack_resolver *r, const unsigned char *sha)
 
 	while (lo < hi) {
 		mid = lo + (hi - lo) / 2;
-		if (memcmp(r->deferred[mid].want, sha, 20) < 0)
+		if (memcmp(r->deferred[mid].want, sha, HASH_BIN_SIZE) < 0)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
-	if (lo < r->ndeferred && memcmp(r->deferred[lo].want, sha, 20) == 0)
+	if (lo < r->ndeferred && memcmp(r->deferred[lo].want, sha, HASH_BIN_SIZE) == 0)
 		return (lo);
 	return (-1);
 }
@@ -720,14 +720,14 @@ pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *r)
 	}
 
 	for (i = 0; i < r->ndeferred; i++)
-		if ((i == 0 || memcmp(d[i].want, d[i - 1].want, 20) != 0) &&
+		if ((i == 0 || memcmp(d[i].want, d[i - 1].want, HASH_BIN_SIZE) != 0) &&
 		    pack_known_lookup(d[i].want, r) != -1)
 			queue[tail++] = i;
 
 	while (head < tail) {
 		g = queue[head++];
 		for (i = g; i < r->ndeferred &&
-		    memcmp(d[i].want, d[g].want, 20) == 0; i++) {
+		    memcmp(d[i].want, d[g].want, HASH_BIN_SIZE) == 0; i++) {
 			if (d[i].done)
 				continue;
 			d[i].done = true;
@@ -873,7 +873,7 @@ write_hashes(int idxfd, struct packfileinfo *packfileinfo,
 	int x;
 
 	for (x=0;x<packfileinfo->nobjects; x++)
-		sha_write(idxfd, index_entry[x].digest, 20, idxctx);
+		sha_write(idxfd, index_entry[x].digest, HASH_BIN_SIZE, idxctx);
 }
 
 static inline void
@@ -928,9 +928,9 @@ pack_write_64bit_table(int idxfd, struct packfileinfo *packfileinfo,
 static inline void
 write_checksums(int idxfd, struct packfileinfo *packfileinfo, SHA1_CTX *idxctx)
 {
-	sha_write(idxfd, packfileinfo->sha, 20, idxctx);
+	sha_write(idxfd, packfileinfo->sha, HASH_BIN_SIZE, idxctx);
 	SHA1_Final(packfileinfo->ctx, idxctx);
-	sha_write(idxfd, packfileinfo->ctx, 20, idxctx);
+	sha_write(idxfd, packfileinfo->ctx, HASH_BIN_SIZE, idxctx);
 }
 
 /*
@@ -1028,7 +1028,7 @@ pack_write_rev(int fd, struct packfileinfo *packfileinfo,
 {
 	struct pack_rev_pos *order;
 	uint32_t *table, hdr[3];
-	unsigned char sum[20];
+	unsigned char sum[HASH_BIN_SIZE];
 	SHA1_CTX ctx;
 	int n = packfileinfo->nobjects;
 
@@ -1052,9 +1052,9 @@ pack_write_rev(int fd, struct packfileinfo *packfileinfo,
 	hdr[2] = htonl(1);
 	sha_write(fd, hdr, sizeof(hdr), &ctx);
 	sha_write(fd, table, sizeof(*table) * n, &ctx);
-	sha_write(fd, packfileinfo->sha, 20, &ctx);
+	sha_write(fd, packfileinfo->sha, HASH_BIN_SIZE, &ctx);
 	SHA1_Final(sum, &ctx);
-	sha_write(fd, sum, 20, &ctx);
+	sha_write(fd, sum, HASH_BIN_SIZE, &ctx);
 
 	free(order);
 	free(table);
@@ -1489,7 +1489,7 @@ pack_cache_scan(void)
 static void
 pack_cache_check_offset(const struct pack_cache *pc, off_t offset)
 {
-	if (offset < 12 || (size_t)offset + 20 + 2 > pc->map->size) {
+	if (offset < 12 || (size_t)offset + HASH_BIN_SIZE + 2 > pc->map->size) {
 		fprintf(stderr, "fatal: index points outside its pack: %s\n",
 		    pc->idxpath);
 		exit(128);
@@ -1554,8 +1554,8 @@ pack_find_prefix(const char *hex, size_t len,
 		if (hi > n)
 			hi = n;
 		for (size_t j = lo; j < hi; j++)
-			if (common_sha_has_prefix(names + j * 20, hex, len))
-				cb(names + j * 20, arg);
+			if (common_sha_has_prefix(names + j * HASH_BIN_SIZE, hex, len))
+				cb(names + j * HASH_BIN_SIZE, arg);
 	}
 }
 
@@ -1576,7 +1576,7 @@ pack_count_objects(void)
 static off_t
 pack_lookup(const char *sha_str, struct pack_cache **found)
 {
-	uint8_t sha_bin[20];
+	uint8_t sha_bin[HASH_BIN_SIZE];
 	off_t offset;
 
 	if (!common_sha_hex_valid(sha_str))
@@ -1688,8 +1688,8 @@ pack_index_objects(int packfd, struct pack_stream *ps,
 
 	/* The objects end where the trailer starts, and nothing follows it */
 	end = (pm.stream != NULL) ? pack_stream_wait(pm.stream) : pm.size;
-	if ((size_t)offset + 20 != end || !pack_map_need(&pm, end) ||
-	    memcmp(pm.data + offset, packfileinfo->sha, 20) != 0) {
+	if ((size_t)offset + HASH_BIN_SIZE != end || !pack_map_need(&pm, end) ||
+	    memcmp(pm.data + offset, packfileinfo->sha, HASH_BIN_SIZE) != 0) {
 		fprintf(stderr, "fatal: pack is corrupted (SHA1 mismatch)\n");
 		exit(128);
 	}
@@ -1816,14 +1816,14 @@ static void
 pack_read_ref_base(const struct pack_map *pm, unsigned long *pos,
     unsigned char *sha, SHA1_CTX *packctx, uLong *crc)
 {
-	if (!pack_map_need(pm, *pos + 20))
+	if (!pack_map_need(pm, *pos + HASH_BIN_SIZE))
 		pack_corrupt("truncated object header");
-	memcpy(sha, pm->data + *pos, 20);
-	*pos += 20;
+	memcpy(sha, pm->data + *pos, HASH_BIN_SIZE);
+	*pos += HASH_BIN_SIZE;
 	if (packctx != NULL)
-		SHA1_Update(packctx, sha, 20);
+		SHA1_Update(packctx, sha, HASH_BIN_SIZE);
 	if (crc != NULL)
-		*crc = crc32(*crc, sha, 20);
+		*crc = crc32(*crc, sha, HASH_BIN_SIZE);
 }
 
 /* Turns a REF_DELTA's base SHA into an offset, or notes it as missing */
@@ -1836,7 +1836,7 @@ pack_ref_base(const unsigned char *sha, pack_ref_lookup *lookup, void *larg,
 	offset = (lookup != NULL) ? lookup(sha, larg) : -1;
 	if (offset == -1) {
 		objectinfo->missing_base = 1;
-		memcpy(objectinfo->missing_sha, sha, 20);
+		memcpy(objectinfo->missing_sha, sha, HASH_BIN_SIZE);
 		return (false);
 	}
 	*base = offset;
@@ -1858,7 +1858,7 @@ struct hmemo {
 	unsigned long		 size;		/* Declared size */
 	unsigned long		 data;		/* Where its data starts */
 	unsigned long		 base;		/* OBJ_OFS_DELTA: base's offset */
-	unsigned char		 refsha[20];	/* OBJ_REF_DELTA: base's SHA */
+	unsigned char		 refsha[HASH_BIN_SIZE];	/* OBJ_REF_DELTA: base's SHA */
 	struct hmemo		*next;
 };
 
@@ -1928,7 +1928,7 @@ pack_hmemo_read(const struct pack_map *pm, unsigned long offset)
 	else if (m->type == OBJ_REF_DELTA) {
 		/* Kept as a SHA: index-pack learns more SHAs as it goes */
 		pack_read_ref_base(pm, &pos, m->refsha, NULL, NULL);
-		ofshdr = 20;
+		ofshdr = HASH_BIN_SIZE;
 	}
 	m->data = offset + used + ofshdr;
 	m->offset = offset;
@@ -2022,7 +2022,7 @@ pack_object_header(const struct pack_map *pm, unsigned long offset,
     struct objectinfo *objectinfo, SHA1_CTX *packctx,
     pack_ref_lookup *lookup, void *larg)
 {
-	unsigned char refsha[20];
+	unsigned char refsha[HASH_BIN_SIZE];
 	unsigned long base = 0, hdrsize = 0, pos = offset;
 	unsigned type;
 
@@ -2049,7 +2049,7 @@ pack_object_header(const struct pack_map *pm, unsigned long offset,
 		    &objectinfo->crc);
 	else {
 		pack_read_ref_base(pm, &pos, refsha, packctx, &objectinfo->crc);
-		hdrsize = 20;
+		hdrsize = HASH_BIN_SIZE;
 	}
 	objectinfo->ofshdrsize = hdrsize;
 	if (type == OBJ_REF_DELTA &&
@@ -2107,7 +2107,7 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 		n = -1;
 		while (lo < hi) {
 			mid = lo + (hi - lo) / 2;
-			c = memcmp(entries[mid].sha, sha, 20);
+			c = memcmp(entries[mid].sha, sha, HASH_BIN_SIZE);
 			if (c == 0) {
 				n = mid;
 				break;

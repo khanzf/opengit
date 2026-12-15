@@ -43,7 +43,7 @@
 struct tree_entry {
 	const char	*name;
 	unsigned	 mode;
-	uint8_t		 sha[20];
+	uint8_t		 sha[HASH_BIN_SIZE];
 };
 
 struct tree {
