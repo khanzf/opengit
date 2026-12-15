@@ -27,7 +27,7 @@
 
 
 /*
- * Look at the work tree. Paths come from trees and the index, so no
+ * Look at the work tree. Paths come from trees and the index so no
  * symlink is followed anywhere in them: each directory is opened in turn.
  */
 
@@ -45,6 +45,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "common.h"
+#include "ref.h"
 #include "tree.h"
 #include "worktree.h"
 
@@ -77,11 +78,11 @@ worktree_fail(const char *path)
 /*
  * Open the directory path is in, one real directory at a time, and point
  * *base at its last part. *blocked is the length of a leading part that is
- * a file or a symlink.
+ * a file or a symlink. With create make the directories that are missing.
  */
 static enum worktree_state
-worktree_open_parent(const char *path, int *dirfd, const char **base,
-    size_t *blocked)
+worktree_open_dirs(const char *path, bool create, int *dirfd,
+    const char **base, size_t *blocked)
 {
 	char part[PATH_MAX];
 	const char *p, *slash;
@@ -99,6 +100,12 @@ worktree_open_parent(const char *path, int *dirfd, const char **base,
 		part[slash - p] = '\0';
 		next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
 		    O_CLOEXEC);
+		if (next == -1 && errno == ENOENT && create) {
+			if (mkdirat(fd, part, 0777) != 0 && errno != EEXIST)
+				worktree_fail(path);
+			next = openat(fd, part, O_RDONLY | O_DIRECTORY |
+			    O_NOFOLLOW | O_CLOEXEC);
+		}
 		if (next == -1) {
 			close(fd);
 			if (errno == ENOENT)
@@ -116,6 +123,13 @@ worktree_open_parent(const char *path, int *dirfd, const char **base,
 	*dirfd = fd;
 	*base = p;
 	return (WORKTREE_PRESENT);
+}
+
+static enum worktree_state
+worktree_open_parent(const char *path, int *dirfd, const char **base,
+    size_t *blocked)
+{
+	return (worktree_open_dirs(path, false, dirfd, base, blocked));
 }
 
 /* lstat(2) path in the work tree, without following a symlink in it */
@@ -248,7 +262,7 @@ worktree_matches(const char *path, unsigned mode, const uint8_t *sha,
 	return (ok);
 }
 
-/* Look through the directory fd, at path, for an untracked file */
+/* Look through the directory fd at path for an untracked file */
 static bool
 worktree_scan(int fd, char *path, size_t len, worktree_tracked *tracked,
     void *arg)
@@ -312,4 +326,150 @@ worktree_has_untracked(const char *path, worktree_tracked *tracked, void *arg)
 	}
 	strlcpy(buf, path, sizeof(buf));
 	return (worktree_scan(sub, buf, strlen(buf), tracked, arg));
+}
+
+/* Remove the directories above path that are left empty, as git does */
+static void
+worktree_prune(const char *path)
+{
+	char dir[PATH_MAX];
+	const char *base;
+	char *slash;
+	size_t blocked;
+	int fd, r;
+
+	strlcpy(dir, path, sizeof(dir));
+	while ((slash = strrchr(dir, '/')) != NULL) {
+		*slash = '\0';
+		if (worktree_open_parent(dir, &fd, &base, &blocked) !=
+		    WORKTREE_PRESENT)
+			break;
+		r = unlinkat(fd, base, AT_REMOVEDIR);
+		close(fd);
+		if (r != 0)
+			break;
+	}
+}
+
+/* Remove what the index had at path with mode, and empty directories */
+void
+worktree_remove(const char *path, unsigned mode)
+{
+	const char *base;
+	size_t blocked;
+	int fd;
+
+	if (worktree_open_parent(path, &fd, &base, &blocked) !=
+	    WORKTREE_PRESENT)
+		return;
+	/* A submodule's directory goes only if it is empty */
+	if (mode == TREE_MODE_GITLINK) {
+		if (unlinkat(fd, base, AT_REMOVEDIR) != 0 && errno != ENOENT &&
+		    errno != ENOTEMPTY && errno != EEXIST)
+			worktree_fail(path);
+	} else if (unlinkat(fd, base, 0) != 0 && errno != ENOENT) {
+		fprintf(stderr, "fatal: unable to remove %s: %s\n",
+		    common_quote_path(path), strerror(errno));
+		exit(128);
+	}
+	close(fd);
+	worktree_prune(path);
+}
+
+/* Write all of data to fd or exit */
+static void
+worktree_write_all(int fd, const char *data, size_t len, const char *path)
+{
+	ssize_t w;
+
+	while (len > 0) {
+		w = write(fd, data, len);
+		if (w == -1 && errno == EINTR)
+			continue;
+		if (w <= 0) {
+			fprintf(stderr, "fatal: unable to write %s: %s\n",
+			    common_quote_path(path),
+			    w == -1 ? strerror(errno) : "short write");
+			exit(128);
+		}
+		data += w;
+		len -= w;
+	}
+}
+
+/*
+ * Put the blob sha at path with mode, as git checks out a file: remove
+ * what is there, then create the new one. Never follow a symlink.
+ */
+void
+worktree_write(const char *path, unsigned mode, const uint8_t *sha)
+{
+	char hex[HASH_SIZE + 1];
+	const char *base;
+	struct stat st;
+	size_t blocked, size;
+	char *content;
+	int dirfd, fd;
+
+	if (worktree_open_dirs(path, true, &dirfd, &base, &blocked) !=
+	    WORKTREE_PRESENT) {
+		fprintf(stderr, "fatal: unable to create %s: a leading path is "
+		    "not a directory\n", common_quote_path(path));
+		exit(128);
+	}
+	if (fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (unlinkat(dirfd, base, S_ISDIR(st.st_mode) ?
+		    AT_REMOVEDIR : 0) != 0) {
+			fprintf(stderr, "fatal: unable to remove %s: %s\n",
+			    common_quote_path(path), strerror(errno));
+			exit(128);
+		}
+	} else if (errno != ENOENT)
+		worktree_fail(path);
+
+	/* A submodule is checked out as an empty directory, as git does */
+	if (mode == TREE_MODE_GITLINK) {
+		if (mkdirat(dirfd, base, 0777) != 0)
+			worktree_fail(path);
+		close(dirfd);
+		return;
+	}
+
+	sha_bin_to_str((uint8_t *)sha, hex);
+	hex[HASH_SIZE] = '\0';
+	if (!ref_object_exists(hex) || ref_object_type(hex) != OBJ_BLOB) {
+		fprintf(stderr, "fatal: unable to read blob %s for %s\n", hex,
+		    common_quote_path(path));
+		exit(128);
+	}
+	content = ref_object_content(hex, &size);
+
+	if (mode == TREE_MODE_LINK) {
+		/* A symlink's blob holds its target */
+		if (memchr(content, '\0', size) != NULL ||
+		    symlinkat(content, dirfd, base) != 0) {
+			fprintf(stderr, "fatal: unable to create symlink %s: "
+			    "%s\n", common_quote_path(path),
+			    memchr(content, '\0', size) != NULL ?
+			    "target has a NUL" : strerror(errno));
+			exit(128);
+		}
+	} else {
+		fd = openat(dirfd, base, O_WRONLY | O_CREAT | O_EXCL |
+		    O_NOFOLLOW | O_CLOEXEC,
+		    mode == TREE_MODE_EXEC ? 0777 : 0666);
+		if (fd == -1) {
+			fprintf(stderr, "fatal: unable to create %s: %s\n",
+			    common_quote_path(path), strerror(errno));
+			exit(128);
+		}
+		worktree_write_all(fd, content, size, path);
+		if (close(fd) != 0) {
+			fprintf(stderr, "fatal: unable to write %s: %s\n",
+			    common_quote_path(path), strerror(errno));
+			exit(128);
+		}
+	}
+	free(content);
+	close(dirfd);
 }

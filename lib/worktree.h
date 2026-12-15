@@ -49,5 +49,8 @@ bool			 worktree_matches(const char *path, unsigned mode,
 			    const uint8_t *sha, bool filemode);
 bool			 worktree_has_untracked(const char *path,
 			    worktree_tracked *tracked, void *arg);
+void			 worktree_remove(const char *path, unsigned mode);
+void			 worktree_write(const char *path, unsigned mode,
+			    const uint8_t *sha);
 
 #endif

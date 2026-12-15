@@ -56,16 +56,38 @@ enum {
 	MERGE_OPT_FF_ONLY = 256
 };
 
-/* Paths a merge would harm, for one of git's messages */
+/* Paths a merge would harm for one of git's messages */
 struct merge_list {
 	char	**path;
 	size_t	  n;
 	size_t	  cap;
 };
 
+/* What the fast-forward does to a path */
+enum merge_action {
+	MERGE_KEEP,			/* Leave it, the index has its own */
+	MERGE_REMOVE,
+	MERGE_WRITE
+};
+
+/* A path that differs between the two trees */
+struct merge_change {
+	char			*path;
+	bool			 has_old;
+	bool			 has_new;
+	unsigned		 oldmode;
+	unsigned		 newmode;
+	uint8_t			 oldsha[20];
+	uint8_t			 newsha[20];
+	enum merge_action	 action;
+};
+
 /* What is checked before the work tree is touched */
 struct merge_check {
 	struct indextree	index;
+	struct merge_change	*change;
+	size_t			 nchange;
+	size_t			 capchange;
 	bool			filemode;
 	struct merge_list	overwrite;	/* Staged changes */
 	struct merge_list	dirty;		/* Changes in the work tree */
@@ -136,7 +158,7 @@ merge_hint_diverged(enum merge_diverged diverged)
 static void
 merge_list_add(struct merge_list *l, const char *path, size_t len)
 {
-	/* Paths come in order, so a repeat is the last one */
+	/* Paths come in order so a repeat is the last one */
 	if (l->n > 0 && strlen(l->path[l->n - 1]) == len &&
 	    strncmp(l->path[l->n - 1], path, len) == 0)
 		return;
@@ -182,14 +204,6 @@ merge_index_mode(const struct dircleaf *d)
 	return (d->mode);
 }
 
-/* Whether the index entry d is the tree entry e */
-static bool
-merge_index_is(const struct dircleaf *d, const struct tree_entry *e)
-{
-	return (e != NULL && merge_index_mode(d) == e->mode &&
-	    memcmp(d->sha, e->sha, 20) == 0);
-}
-
 /* worktree_tracked: whether the index has path */
 static bool
 merge_tracked(const char *path, void *arg)
@@ -225,30 +239,74 @@ merge_check_absent(struct merge_check *chk, const char *path)
 	}
 }
 
-/*
- * tree_diff_cb: check one path the merge changes, from old to new, as
- * git's two-way merge does
- */
+/* tree_diff_cb: note one path the merge changes, from old to new */
 static void
-merge_check_path(const char *path, const struct tree_entry *old,
+merge_collect(const char *path, const struct tree_entry *old,
     const struct tree_entry *new, void *arg)
 {
 	struct merge_check *chk = arg;
+	struct merge_change *c;
+
+	if (chk->nchange == chk->capchange) {
+		chk->capchange = chk->capchange > 0 ? chk->capchange * 2 : 64;
+		chk->change = commit_alloc(chk->change, chk->capchange,
+		    sizeof(*chk->change));
+	}
+	c = &chk->change[chk->nchange++];
+	memset(c, 0, sizeof(*c));
+	c->path = strdup(path);
+	if (c->path == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	if (old != NULL) {
+		c->has_old = true;
+		c->oldmode = old->mode;
+		memcpy(c->oldsha, old->sha, 20);
+	}
+	if (new != NULL) {
+		c->has_new = true;
+		c->newmode = new->mode;
+		memcpy(c->newsha, new->sha, 20);
+	}
+}
+
+/* Whether the index entry d is the old or new side of c */
+static bool
+merge_index_is(const struct dircleaf *d, bool has, unsigned mode,
+    const uint8_t *sha)
+{
+	return (has && merge_index_mode(d) == mode &&
+	    memcmp(d->sha, sha, 20) == 0);
+}
+
+/*
+ * Check one path the merge changes and decide what to do with it, as
+ * git's two-way merge does
+ */
+static void
+merge_check_change(struct merge_check *chk, struct merge_change *c)
+{
 	struct dircleaf *d;
 
-	d = index_find(&chk->index, path);
+	c->action = MERGE_KEEP;
+	d = index_find(&chk->index, c->path);
 	if (d == NULL) {
 		/* A staged delete of a path that changes is a local change */
-		if (old != NULL && new != NULL)
-			merge_list_add(&chk->overwrite, path, strlen(path));
-		else if (new != NULL)
-			merge_check_absent(chk, path);
-	} else if (merge_index_is(d, old)) {
-		if (!worktree_matches(path, merge_index_mode(d), d->sha,
+		if (c->has_old && c->has_new)
+			merge_list_add(&chk->overwrite, c->path,
+			    strlen(c->path));
+		else if (c->has_new) {
+			merge_check_absent(chk, c->path);
+			c->action = MERGE_WRITE;
+		}
+	} else if (merge_index_is(d, c->has_old, c->oldmode, c->oldsha)) {
+		if (!worktree_matches(c->path, merge_index_mode(d), d->sha,
 		    chk->filemode))
-			merge_list_add(&chk->dirty, path, strlen(path));
-	} else if (!merge_index_is(d, new))
-		merge_list_add(&chk->overwrite, path, strlen(path));
+			merge_list_add(&chk->dirty, c->path, strlen(c->path));
+		c->action = c->has_new ? MERGE_WRITE : MERGE_REMOVE;
+	} else if (!merge_index_is(d, c->has_new, c->newmode, c->newsha))
+		merge_list_add(&chk->overwrite, c->path, strlen(c->path));
 }
 
 /* The tree of the commit sha */
@@ -271,44 +329,74 @@ merge_commit_tree(const char *sha, uint8_t *tree)
  * errors and return false if something would be lost.
  */
 static bool
-merge_check_worktree(const char *head, const char *sha)
+merge_check_worktree(struct merge_check *chk, const char *head,
+    const char *sha)
 {
-	struct merge_check chk;
 	uint8_t old[20], new[20];
 	bool ok;
 
-	memset(&chk, 0, sizeof(chk));
-	chk.filemode = true;
+	chk->filemode = true;
 	for (struct section *s = sections; s != NULL; s = s->next)
 		if (s->type == CORE && s->filemode == FALSE)
-			chk.filemode = false;
-	index_load(&chk.index);
+			chk->filemode = false;
+	index_load(&chk->index);
 	merge_commit_tree(head, old);
 	merge_commit_tree(sha, new);
-	tree_diff(old, new, merge_check_path, &chk);
+	tree_diff(old, new, merge_collect, chk);
+	for (size_t i = 0; i < chk->nchange; i++)
+		merge_check_change(chk, &chk->change[i]);
 
-	merge_list_print(&chk.overwrite, "Your local changes to the following "
+	merge_list_print(&chk->overwrite, "Your local changes to the "
+	    "following files would be overwritten by merge:", "Please commit "
+	    "your changes or stash them before you merge.");
+	merge_list_print(&chk->dirty, "Your local changes to the following "
 	    "files would be overwritten by merge:", "Please commit your "
 	    "changes or stash them before you merge.");
-	merge_list_print(&chk.dirty, "Your local changes to the following "
-	    "files would be overwritten by merge:", "Please commit your "
-	    "changes or stash them before you merge.");
-	merge_list_print(&chk.dirs, "Updating the following directories "
+	merge_list_print(&chk->dirs, "Updating the following directories "
 	    "would lose untracked files in them:", "");
-	merge_list_print(&chk.untracked, "The following untracked working "
+	merge_list_print(&chk->untracked, "The following untracked working "
 	    "tree files would be overwritten by merge:", "Please move or "
 	    "remove them before you merge.");
-	ok = chk.overwrite.n == 0 && chk.dirty.n == 0 && chk.dirs.n == 0 &&
-	    chk.untracked.n == 0;
+	ok = chk->overwrite.n == 0 && chk->dirty.n == 0 &&
+	    chk->dirs.n == 0 && chk->untracked.n == 0;
 	if (!ok)
 		fprintf(stderr, "Aborting\n");
-
-	merge_list_free(&chk.overwrite);
-	merge_list_free(&chk.dirty);
-	merge_list_free(&chk.dirs);
-	merge_list_free(&chk.untracked);
-	index_free(&chk.index);
 	return (ok);
+}
+
+/*
+ * Change the work tree: remove first, so a file can take a directory's
+ * place, then write. Paths come sorted so directories come before what
+ * is in them.
+ */
+static void
+merge_apply_worktree(struct merge_check *chk)
+{
+	struct merge_change *c;
+
+	for (size_t i = 0; i < chk->nchange; i++) {
+		c = &chk->change[i];
+		if (c->action == MERGE_REMOVE)
+			worktree_remove(c->path, c->oldmode);
+	}
+	for (size_t i = 0; i < chk->nchange; i++) {
+		c = &chk->change[i];
+		if (c->action == MERGE_WRITE)
+			worktree_write(c->path, c->newmode, c->newsha);
+	}
+}
+
+static void
+merge_check_free(struct merge_check *chk)
+{
+	for (size_t i = 0; i < chk->nchange; i++)
+		free(chk->change[i].path);
+	free(chk->change);
+	merge_list_free(&chk->overwrite);
+	merge_list_free(&chk->dirty);
+	merge_list_free(&chk->dirs);
+	merge_list_free(&chk->untracked);
+	index_free(&chk->index);
 }
 
 /* Move HEAD from head forward to sha, with the work tree and index */
@@ -317,12 +405,20 @@ merge_fast_forward(const char *head, const char *sha,
     const struct merge_opts *opts)
 {
 	(void)opts;
+	struct merge_check chk;
+
 	printf("Updating %.*s..%.*s\n", ref_abbrev(head), head,
 	    ref_abbrev(sha), sha);
-	if (!merge_check_worktree(head, sha))
+	memset(&chk, 0, sizeof(chk));
+	if (!merge_check_worktree(&chk, head, sha)) {
+		merge_check_free(&chk);
 		return (1);
-	/* TODO: update the work tree, the index and the branch */
-	fprintf(stderr, "fatal: fast-forward is not implemented yet\n");
+	}
+	merge_apply_worktree(&chk);
+	merge_check_free(&chk);
+	/* TODO: update the index and the branch */
+	fprintf(stderr, "fatal: updating the index and branch is not "
+	    "implemented yet\n");
 	return (128);
 }
 

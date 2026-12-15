@@ -82,6 +82,12 @@ tree_entry_cmp(const struct tree_entry *a, const struct tree_entry *b)
 	return ((int)cx - (int)cy);
 }
 
+static int
+tree_entry_bsearch_cmp(const void *a, const void *b)
+{
+	return (tree_entry_cmp(a, b));
+}
+
 /* The mode as git checks it out: a regular file is 644 or 755 */
 static bool
 tree_mode(const char *s, size_t len, unsigned *mode)
@@ -152,6 +158,19 @@ tree_read(const uint8_t *sha, struct tree *t)
 		if (t->n > 0 && tree_entry_cmp(&t->entries[t->n - 1], e) >= 0)
 			tree_corrupt(sha);
 		t->n++;
+	}
+
+	/* A name may not be both a directory and something else */
+	for (size_t i = 0; i < t->n; i++) {
+		struct tree_entry key;
+
+		if (t->entries[i].mode != TREE_MODE_DIR)
+			continue;
+		key = t->entries[i];
+		key.mode = TREE_MODE_FILE;
+		if (bsearch(&key, t->entries, t->n, sizeof(*t->entries),
+		    tree_entry_bsearch_cmp) != NULL)
+			tree_corrupt(sha);
 	}
 }
 
