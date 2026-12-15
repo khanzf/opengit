@@ -1,0 +1,490 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Farhan Khan. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+
+/*
+ * ogit merge: join another commit's history into the current branch, as
+ * git does. pull fetches, then merges here with merge_run.
+ */
+
+#include <sys/param.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <getopt.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "lib/common.h"
+#include "lib/commit.h"
+#include "lib/index.h"
+#include "lib/ini.h"
+#include "lib/ref.h"
+#include "lib/tree.h"
+#include "lib/worktree.h"
+#include "merge.h"
+
+/* Tags of tags are followed at most this deep */
+#define MERGE_MAX_PEEL		32
+
+enum {
+	MERGE_OPT_FF_ONLY = 256
+};
+
+/* Paths a merge would harm, for one of git's messages */
+struct merge_list {
+	char	**path;
+	size_t	  n;
+	size_t	  cap;
+};
+
+/* What is checked before the work tree is touched */
+struct merge_check {
+	struct indextree	index;
+	bool			filemode;
+	struct merge_list	overwrite;	/* Staged changes */
+	struct merge_list	dirty;		/* Changes in the work tree */
+	struct merge_list	dirs;		/* Directories with untracked files */
+	struct merge_list	untracked;	/* Untracked files in the way */
+};
+
+static struct option long_options[] =
+{
+	{"ff-only",	no_argument,	NULL,	MERGE_OPT_FF_ONLY},
+	{NULL, 0, NULL, 0}
+};
+
+static void
+merge_usage(FILE *fp)
+{
+	fprintf(fp, "usage: ogit merge [--ff-only] [<commit>]\n");
+}
+
+/* Follow tags in sha to what they point at. Return its type */
+static int
+merge_peel(char *sha)
+{
+	char target[HASH_SIZE + 1];
+
+	for (int i = 0; i < MERGE_MAX_PEEL; i++) {
+		if (!commit_peel_tag(sha, target))
+			break;
+		strlcpy(sha, target, HASH_SIZE + 1);
+	}
+	return (ref_object_exists(sha) ? ref_object_type(sha) : -1);
+}
+
+static void
+merge_hint_diverged(enum merge_diverged diverged)
+{
+	if (diverged == MERGE_DIVERGED_ASK) {
+		fprintf(stderr,
+		    "hint: You have divergent branches and need to specify how to reconcile them.\n"
+		    "hint: You can do so by running one of the following commands sometime before\n"
+		    "hint: your next pull:\n"
+		    "hint:\n"
+		    "hint:   git config pull.rebase false  # merge\n"
+		    "hint:   git config pull.rebase true   # rebase\n"
+		    "hint:   git config pull.ff only       # fast-forward only\n"
+		    "hint:\n"
+		    "hint: You can replace \"git config\" with \"git config --global\" to set a default\n"
+		    "hint: preference for all repositories. You can also pass --rebase, --no-rebase,\n"
+		    "hint: or --ff-only on the command line to override the configured default per\n"
+		    "hint: invocation.\n"
+		    "fatal: Need to specify how to reconcile divergent branches.\n");
+		return;
+	}
+	fprintf(stderr,
+	    "hint: Diverging branches can't be fast-forwarded, you need to either:\n"
+	    "hint:\n"
+	    "hint: \tgit merge --no-ff\n"
+	    "hint:\n"
+	    "hint: or:\n"
+	    "hint:\n"
+	    "hint: \tgit rebase\n"
+	    "hint:\n"
+	    "hint: Disable this message with \"git config set advice.diverging false\"\n"
+	    "fatal: Not possible to fast-forward, aborting.\n");
+}
+
+/* Add path, its first len bytes, once */
+static void
+merge_list_add(struct merge_list *l, const char *path, size_t len)
+{
+	/* Paths come in order, so a repeat is the last one */
+	if (l->n > 0 && strlen(l->path[l->n - 1]) == len &&
+	    strncmp(l->path[l->n - 1], path, len) == 0)
+		return;
+	if (l->n == l->cap) {
+		l->cap = l->cap > 0 ? l->cap * 2 : 16;
+		l->path = commit_alloc(l->path, l->cap, sizeof(*l->path));
+	}
+	l->path[l->n] = strndup(path, len);
+	if (l->path[l->n] == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	l->n++;
+}
+
+static void
+merge_list_free(struct merge_list *l)
+{
+	for (size_t i = 0; i < l->n; i++)
+		free(l->path[i]);
+	free(l->path);
+}
+
+/* Print one of git's lists of paths a merge would harm */
+static void
+merge_list_print(const struct merge_list *l, const char *head,
+    const char *tail)
+{
+	if (l->n == 0)
+		return;
+	fprintf(stderr, "error: %s\n", head);
+	for (size_t i = 0; i < l->n; i++)
+		fprintf(stderr, "\t%s\n", l->path[i]);
+	fprintf(stderr, "%s\n", tail);
+}
+
+/* The index's mode as a tree has it */
+static unsigned
+merge_index_mode(const struct dircleaf *d)
+{
+	if ((d->mode & 0170000) == 0100000)
+		return ((d->mode & 0100) ? TREE_MODE_EXEC : TREE_MODE_FILE);
+	return (d->mode);
+}
+
+/* Whether the index entry d is the tree entry e */
+static bool
+merge_index_is(const struct dircleaf *d, const struct tree_entry *e)
+{
+	return (e != NULL && merge_index_mode(d) == e->mode &&
+	    memcmp(d->sha, e->sha, 20) == 0);
+}
+
+/* worktree_tracked: whether the index has path */
+static bool
+merge_tracked(const char *path, void *arg)
+{
+	struct merge_check *chk = arg;
+
+	return (index_find(&chk->index, path) != NULL);
+}
+
+/* Nothing untracked may be where the merge puts path */
+static void
+merge_check_absent(struct merge_check *chk, const char *path)
+{
+	char lead[PATH_MAX];
+	struct stat st;
+	size_t blocked;
+
+	switch (worktree_lstat(path, &st, &blocked)) {
+	case WORKTREE_MISSING:
+		break;
+	case WORKTREE_BLOCKED:
+		/* A tracked file there goes away in the same merge */
+		strlcpy(lead, path, MIN(blocked + 1, sizeof(lead)));
+		if (index_find(&chk->index, lead) == NULL)
+			merge_list_add(&chk->untracked, path, blocked);
+		break;
+	case WORKTREE_PRESENT:
+		if (!S_ISDIR(st.st_mode))
+			merge_list_add(&chk->untracked, path, strlen(path));
+		else if (worktree_has_untracked(path, merge_tracked, chk))
+			merge_list_add(&chk->dirs, path, strlen(path));
+		break;
+	}
+}
+
+/*
+ * tree_diff_cb: check one path the merge changes, from old to new, as
+ * git's two-way merge does
+ */
+static void
+merge_check_path(const char *path, const struct tree_entry *old,
+    const struct tree_entry *new, void *arg)
+{
+	struct merge_check *chk = arg;
+	struct dircleaf *d;
+
+	d = index_find(&chk->index, path);
+	if (d == NULL) {
+		/* A staged delete of a path that changes is a local change */
+		if (old != NULL && new != NULL)
+			merge_list_add(&chk->overwrite, path, strlen(path));
+		else if (new != NULL)
+			merge_check_absent(chk, path);
+	} else if (merge_index_is(d, old)) {
+		if (!worktree_matches(path, merge_index_mode(d), d->sha,
+		    chk->filemode))
+			merge_list_add(&chk->dirty, path, strlen(path));
+	} else if (!merge_index_is(d, new))
+		merge_list_add(&chk->overwrite, path, strlen(path));
+}
+
+/* The tree of the commit sha */
+static void
+merge_commit_tree(const char *sha, uint8_t *tree)
+{
+	struct commitcontent cc;
+
+	if (!commit_read(sha, &cc) || !common_sha_hex_valid(cc.treesha)) {
+		fprintf(stderr, "fatal: unable to read commit %s\n", sha);
+		exit(128);
+	}
+	sha_str_to_bin_network(cc.treesha, tree);
+	free_commitcontent(&cc);
+}
+
+/*
+ * Check that moving from head to sha loses nothing: no local change to a
+ * path that changes, nothing untracked where a path is added. Print git's
+ * errors and return false if something would be lost.
+ */
+static bool
+merge_check_worktree(const char *head, const char *sha)
+{
+	struct merge_check chk;
+	uint8_t old[20], new[20];
+	bool ok;
+
+	memset(&chk, 0, sizeof(chk));
+	chk.filemode = true;
+	for (struct section *s = sections; s != NULL; s = s->next)
+		if (s->type == CORE && s->filemode == FALSE)
+			chk.filemode = false;
+	index_load(&chk.index);
+	merge_commit_tree(head, old);
+	merge_commit_tree(sha, new);
+	tree_diff(old, new, merge_check_path, &chk);
+
+	merge_list_print(&chk.overwrite, "Your local changes to the following "
+	    "files would be overwritten by merge:", "Please commit your "
+	    "changes or stash them before you merge.");
+	merge_list_print(&chk.dirty, "Your local changes to the following "
+	    "files would be overwritten by merge:", "Please commit your "
+	    "changes or stash them before you merge.");
+	merge_list_print(&chk.dirs, "Updating the following directories "
+	    "would lose untracked files in them:", "");
+	merge_list_print(&chk.untracked, "The following untracked working "
+	    "tree files would be overwritten by merge:", "Please move or "
+	    "remove them before you merge.");
+	ok = chk.overwrite.n == 0 && chk.dirty.n == 0 && chk.dirs.n == 0 &&
+	    chk.untracked.n == 0;
+	if (!ok)
+		fprintf(stderr, "Aborting\n");
+
+	merge_list_free(&chk.overwrite);
+	merge_list_free(&chk.dirty);
+	merge_list_free(&chk.dirs);
+	merge_list_free(&chk.untracked);
+	index_free(&chk.index);
+	return (ok);
+}
+
+/* Move HEAD from head forward to sha, with the work tree and index */
+static int
+merge_fast_forward(const char *head, const char *sha,
+    const struct merge_opts *opts)
+{
+	(void)opts;
+	printf("Updating %.*s..%.*s\n", ref_abbrev(head), head,
+	    ref_abbrev(sha), sha);
+	if (!merge_check_worktree(head, sha))
+		return (1);
+	/* TODO: update the work tree, the index and the branch */
+	fprintf(stderr, "fatal: fast-forward is not implemented yet\n");
+	return (128);
+}
+
+/*
+ * Whether a merge can start: in a work tree, with no unmerged files and no
+ * merge in progress. Print git's error and return its exit status if not,
+ * worded for pull or merge.
+ */
+int
+merge_ready(bool pull)
+{
+	struct indextree index;
+	char path[PATH_MAX];
+	struct stat st;
+	bool unmerged;
+
+	for (struct section *s = sections; s != NULL; s = s->next)
+		if (s->type == CORE && s->bare == TRUE) {
+			fprintf(stderr, "fatal: this operation must be run in "
+			    "a work tree\n");
+			return (128);
+		}
+	index_load(&index);
+	unmerged = index_has_unmerged(&index);
+	index_free(&index);
+	if (unmerged) {
+		fprintf(stderr, "error: %s is not possible because you have "
+		    "unmerged files.\n"
+		    "hint: Fix them up in the work tree, and then use 'git "
+		    "add/rm <file>'\n"
+		    "hint: as appropriate to mark resolution and make a "
+		    "commit.\n"
+		    "fatal: Exiting because of an unresolved conflict.\n",
+		    pull ? "Pulling" : "Merging");
+		return (128);
+	}
+	snprintf(path, sizeof(path), "%s/MERGE_HEAD", dotgitpath);
+	if (lstat(path, &st) == 0) {
+		if (pull)
+			fprintf(stderr, "error: You have not concluded your "
+			    "merge (MERGE_HEAD exists).\n"
+			    "hint: Please, commit your changes before "
+			    "merging.\n"
+			    "fatal: Exiting because of unfinished merge.\n");
+		else
+			fprintf(stderr, "fatal: You have not concluded your "
+			    "merge (MERGE_HEAD exists).\n"
+			    "Please, commit your changes before you merge.\n");
+		return (128);
+	}
+	return (0);
+}
+
+/*
+ * Merge the commit sha into HEAD, as git does
+ * Call after git_repository_path and config_parser
+ * Return git's exit status
+ */
+int
+merge_run(const char *sha, const struct merge_opts *opts)
+{
+	char head[HASH_SIZE + 1], theirs[HASH_SIZE + 1];
+
+	strlcpy(theirs, sha, sizeof(theirs));
+	if (!common_sha_hex_valid(theirs) || merge_peel(theirs) != OBJ_COMMIT) {
+		fprintf(stderr, "merge: %s - not something we can merge\n",
+		    opts->label);
+		return (1);
+	}
+	if (!ref_read("HEAD", head)) {
+		fprintf(stderr, "fatal: merging into an unborn branch is not "
+		    "supported yet\n");
+		return (128);
+	}
+
+	if (commit_is_ancestor(theirs, head)) {
+		printf("Already up to date.\n");
+		return (0);
+	}
+	if (commit_is_ancestor(head, theirs))
+		return (merge_fast_forward(head, theirs, opts));
+
+	if (opts->diverged != MERGE_DIVERGED_MERGE) {
+		merge_hint_diverged(opts->diverged);
+		return (128);
+	}
+	/* TODO: find the merge base, merge the trees and commit */
+	fprintf(stderr, "fatal: a true merge is not implemented yet\n");
+	return (128);
+}
+
+int
+merge_main(int argc, char *argv[])
+{
+	struct merge_opts opts = { MERGE_DIVERGED_MERGE, NULL };
+	char sha[HASH_SIZE + 1];
+	int ch, type, ret;
+
+	argc--; argv++;
+
+	opterr = 0;	/* Errors are reported below, worded as git does */
+	while ((ch = getopt_long(argc, argv, "h", long_options, NULL)) != -1)
+		switch (ch) {
+		case 'h':
+			merge_usage(stdout);
+			return (0);
+		case MERGE_OPT_FF_ONLY:
+			opts.diverged = MERGE_DIVERGED_FAIL;
+			break;
+		default:
+			if (optopt != 0)
+				fprintf(stderr, "error: unknown switch `%c'\n",
+				    optopt);
+			else
+				fprintf(stderr, "error: unknown option `%s'\n",
+				    argv[optind - 1] + 2);
+			merge_usage(stderr);
+			return (129);
+		}
+	argc -= optind;
+	argv += optind;
+
+	if (git_repository_path() != 0) {
+		fprintf(stderr, "fatal: not a git repository (or any of the "
+		    "parent directories): .git\n");
+		return (128);
+	}
+	if (config_parser() != 0)
+		return (128);
+	if ((ret = merge_ready(false)) != 0)
+		return (ret);
+
+	/* TODO: without a commit, merge the upstream */
+	if (argc == 0) {
+		fprintf(stderr, "fatal: No remote for the current branch.\n");
+		return (128);
+	}
+	/* Each name must mean a commit, as git checks before merging */
+	for (int i = 0; i < argc; i++) {
+		if (!ref_resolve(argv[i], sha)) {
+			fprintf(stderr, "merge: %s - not something we can "
+			    "merge\n", argv[i]);
+			return (1);
+		}
+		type = merge_peel(sha);
+		if (type != OBJ_COMMIT) {
+			if (type != -1)
+				fprintf(stderr, "error: %s: expected commit "
+				    "type, but the object dereferences to %s "
+				    "type\n", argv[i],
+				    common_object_type_name(type));
+			fprintf(stderr, "merge: %s - not something we can "
+			    "merge\n", argv[i]);
+			return (1);
+		}
+	}
+	if (argc > 1) {
+		fprintf(stderr, "fatal: merging more than one commit is not "
+		    "supported yet\n");
+		return (128);
+	}
+
+	opts.label = argv[0];
+	return (merge_run(sha, &opts));
+}

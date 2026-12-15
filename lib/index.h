@@ -114,6 +114,9 @@ struct treeleaf {
 
 #define INDEX_VERSION_2		0x2
 
+/* An entry's merge stage, 0 unless it is unmerged */
+#define INDEX_STAGE(d)		(((d)->flags >> 12) & 0x3)
+
 struct indextree {
 	int			 version;
 	int			 entries;
@@ -133,6 +136,10 @@ struct indexpath {
 	int current_position;
 };
 
+void		index_load(struct indextree *indextree);
+void		index_free(struct indextree *indextree);
+struct dircleaf	*index_find(const struct indextree *indextree, const char *path);
+bool		index_has_unmerged(const struct indextree *indextree);
 void		index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsize);
 void		index_write(struct indextree *indextree, int indexfd);
 void		index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, void *arg);

@@ -1,0 +1,315 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Farhan Khan. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+
+/*
+ * Look at the work tree. Paths come from trees and the index, so no
+ * symlink is followed anywhere in them: each directory is opened in turn.
+ */
+
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sha.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "common.h"
+#include "tree.h"
+#include "worktree.h"
+
+/* The work tree's root, dotgitpath without its "/.git" */
+const char *
+worktree_root(void)
+{
+	static char root[PATH_MAX];
+	size_t len;
+
+	strlcpy(root, dotgitpath, sizeof(root));
+	len = strlen(root);
+	while (len > 1 && root[len - 1] == '/')
+		root[--len] = '\0';
+	if (len >= 5 && strcmp(root + len - 5, "/.git") == 0)
+		root[len - 5] = '\0';
+	if (root[0] == '\0')
+		strlcpy(root, "/", sizeof(root));
+	return (root);
+}
+
+static void
+worktree_fail(const char *path)
+{
+	fprintf(stderr, "fatal: unable to read %s: %s\n",
+	    common_quote_path(path), strerror(errno));
+	exit(128);
+}
+
+/*
+ * Open the directory path is in, one real directory at a time, and point
+ * *base at its last part. *blocked is the length of a leading part that is
+ * a file or a symlink.
+ */
+static enum worktree_state
+worktree_open_parent(const char *path, int *dirfd, const char **base,
+    size_t *blocked)
+{
+	char part[PATH_MAX];
+	const char *p, *slash;
+	int fd, next;
+
+	fd = open(worktree_root(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd == -1)
+		worktree_fail(worktree_root());
+	for (p = path; (slash = strchr(p, '/')) != NULL; p = slash + 1) {
+		if ((size_t)(slash - p) >= sizeof(part)) {
+			errno = ENAMETOOLONG;
+			worktree_fail(path);
+		}
+		memcpy(part, p, slash - p);
+		part[slash - p] = '\0';
+		next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+		    O_CLOEXEC);
+		if (next == -1) {
+			close(fd);
+			if (errno == ENOENT)
+				return (WORKTREE_MISSING);
+			if (errno == ENOTDIR || errno == ELOOP ||
+			    errno == EMLINK) {
+				*blocked = slash - path;
+				return (WORKTREE_BLOCKED);
+			}
+			worktree_fail(path);
+		}
+		close(fd);
+		fd = next;
+	}
+	*dirfd = fd;
+	*base = p;
+	return (WORKTREE_PRESENT);
+}
+
+/* lstat(2) path in the work tree, without following a symlink in it */
+enum worktree_state
+worktree_lstat(const char *path, struct stat *st, size_t *blocked)
+{
+	enum worktree_state state;
+	const char *base;
+	int fd;
+
+	state = worktree_open_parent(path, &fd, &base, blocked);
+	if (state != WORKTREE_PRESENT)
+		return (state);
+	if (fstatat(fd, base, st, AT_SYMLINK_NOFOLLOW) != 0) {
+		if (errno != ENOENT)
+			worktree_fail(path);
+		state = WORKTREE_MISSING;
+	}
+	close(fd);
+	return (state);
+}
+
+static void
+worktree_hash_start(SHA1_CTX *ctx, uintmax_t size)
+{
+	char hdr[32];
+	int n;
+
+	n = snprintf(hdr, sizeof(hdr), "blob %ju", size);
+	SHA1_Init(ctx);
+	SHA1_Update(ctx, hdr, n + 1);
+}
+
+/* Whether the regular file base in fd hashes to sha */
+static bool
+worktree_file_matches(int dirfd, const char *base, const struct stat *st,
+    const uint8_t *sha, const char *path)
+{
+	unsigned char buf[65536], digest[20];
+	struct stat now;
+	SHA1_CTX ctx;
+	uintmax_t total = 0;
+	ssize_t r;
+	int fd;
+
+	fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+	    O_CLOEXEC);
+	if (fd == -1)
+		worktree_fail(path);
+	/* The file looked at must be the file read */
+	if (fstat(fd, &now) != 0 || !S_ISREG(now.st_mode) ||
+	    now.st_dev != st->st_dev || now.st_ino != st->st_ino) {
+		close(fd);
+		return (false);
+	}
+	worktree_hash_start(&ctx, (uintmax_t)now.st_size);
+	while ((r = read(fd, buf, sizeof(buf))) > 0) {
+		SHA1_Update(&ctx, buf, r);
+		total += r;
+	}
+	if (r == -1)
+		worktree_fail(path);
+	close(fd);
+	SHA1_Final(digest, &ctx);
+	/* A file that changed size while read is not what was hashed */
+	return (total == (uintmax_t)now.st_size &&
+	    memcmp(digest, sha, 20) == 0);
+}
+
+/* Whether the symlink base in fd points where the blob sha says */
+static bool
+worktree_link_matches(int dirfd, const char *base, const uint8_t *sha,
+    const char *path)
+{
+	char target[PATH_MAX + 1];
+	unsigned char digest[20];
+	SHA1_CTX ctx;
+	ssize_t len;
+
+	len = readlinkat(dirfd, base, target, sizeof(target));
+	if (len == -1)
+		worktree_fail(path);
+	if ((size_t)len >= sizeof(target))
+		return (false);
+	worktree_hash_start(&ctx, (uintmax_t)len);
+	SHA1_Update(&ctx, target, len);
+	SHA1_Final(digest, &ctx);
+	return (memcmp(digest, sha, 20) == 0);
+}
+
+/*
+ * Whether path is as the index has it, the blob sha with mode. A missing
+ * file counts, as git lets a merge put it back.
+ */
+bool
+worktree_matches(const char *path, unsigned mode, const uint8_t *sha,
+    bool filemode)
+{
+	enum worktree_state state;
+	const char *base;
+	struct stat st;
+	size_t blocked;
+	bool ok;
+	int fd;
+
+	state = worktree_open_parent(path, &fd, &base, &blocked);
+	if (state == WORKTREE_MISSING)
+		return (true);
+	if (state == WORKTREE_BLOCKED)
+		return (false);
+	if (fstatat(fd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+		if (errno != ENOENT)
+			worktree_fail(path);
+		close(fd);
+		return (true);
+	}
+	if (mode == TREE_MODE_GITLINK)
+		ok = true;
+	else if (mode == TREE_MODE_LINK)
+		ok = S_ISLNK(st.st_mode) &&
+		    worktree_link_matches(fd, base, sha, path);
+	else if (!S_ISREG(st.st_mode))
+		ok = false;
+	else if (filemode && ((st.st_mode & S_IXUSR) != 0) !=
+	    (mode == TREE_MODE_EXEC))
+		ok = false;
+	else
+		ok = worktree_file_matches(fd, base, &st, sha, path);
+	close(fd);
+	return (ok);
+}
+
+/* Look through the directory fd, at path, for an untracked file */
+static bool
+worktree_scan(int fd, char *path, size_t len, worktree_tracked *tracked,
+    void *arg)
+{
+	struct dirent *de;
+	struct stat st;
+	DIR *dir;
+	bool found = false;
+	int sub, n;
+
+	dir = fdopendir(fd);
+	if (dir == NULL)
+		worktree_fail(path);
+	while (!found && (de = readdir(dir)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 ||
+		    strcmp(de->d_name, "..") == 0)
+			continue;
+		n = snprintf(path + len, PATH_MAX - len, "/%s", de->d_name);
+		if (n < 0 || (size_t)n >= PATH_MAX - len) {
+			/* Too deep to be tracked */
+			found = true;
+			break;
+		}
+		if (fstatat(dirfd(dir), de->d_name, &st,
+		    AT_SYMLINK_NOFOLLOW) != 0) {
+			if (errno != ENOENT)
+				worktree_fail(path);
+		} else if (S_ISDIR(st.st_mode)) {
+			sub = openat(dirfd(dir), de->d_name, O_RDONLY |
+			    O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			if (sub == -1)
+				worktree_fail(path);
+			found = worktree_scan(sub, path, len + n, tracked, arg);
+		} else
+			found = !tracked(path, arg);
+		path[len] = '\0';
+	}
+	closedir(dir);
+	return (found);
+}
+
+/* Whether the directory path holds a file that tracked says is not */
+bool
+worktree_has_untracked(const char *path, worktree_tracked *tracked, void *arg)
+{
+	char buf[PATH_MAX];
+	const char *base;
+	size_t blocked;
+	int fd, sub;
+
+	if (worktree_open_parent(path, &fd, &base, &blocked) !=
+	    WORKTREE_PRESENT)
+		return (false);
+	sub = openat(fd, base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+	    O_CLOEXEC);
+	close(fd);
+	if (sub == -1) {
+		if (errno == ENOENT)
+			return (false);
+		worktree_fail(path);
+	}
+	strlcpy(buf, path, sizeof(buf));
+	return (worktree_scan(sub, buf, strlen(buf), tracked, arg));
+}

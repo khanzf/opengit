@@ -29,5 +29,6 @@
 #define __FETCH_H__
 
 int	fetch_main(int argc, char *argv[]);
+int	fetch_run(const char *remote);
 
 #endif

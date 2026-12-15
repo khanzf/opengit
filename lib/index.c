@@ -27,11 +27,13 @@
 
 #include <sys/param.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -358,6 +360,104 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 
 		offset = data + extsize;
 	}
+}
+
+static void
+index_order_corrupt(void)
+{
+	fprintf(stderr, "fatal: index file corrupt (order)\n");
+	exit(128);
+}
+
+/* Read the index, or an empty one if there is none. Free with index_free */
+void
+index_load(struct indextree *indextree)
+{
+	char path[PATH_MAX];
+	unsigned char *map = NULL;
+	struct dircleaf *d;
+	struct stat sb;
+	int fd, c;
+
+	memset(indextree, 0, sizeof(*indextree));
+	indextree->version = INDEX_VERSION_2;
+	snprintf(path, sizeof(path), "%s/index", dotgitpath);
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd == -1 && errno == ENOENT)
+		return;
+	if (fd == -1 || fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+		fprintf(stderr, "fatal: unable to read %s: %s\n", path,
+		    fd == -1 ? strerror(errno) : "not a regular file");
+		exit(128);
+	}
+	if (sb.st_size > 0) {
+		map = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+		if (map == MAP_FAILED) {
+			fprintf(stderr, "fatal: unable to map %s: %s\n", path,
+			    strerror(errno));
+			exit(128);
+		}
+	}
+	close(fd);
+	index_parse(indextree, map, sb.st_size);
+	if (map != NULL)
+		munmap(map, sb.st_size);
+
+	/* Sorted by name, then stage, as index_find needs */
+	if (indextree->entries < 0)
+		index_order_corrupt();
+	for (int i = 0; i < indextree->entries; i++) {
+		d = &indextree->dircleaf[i];
+		/* A name this long may have been cut short */
+		if (strlen(d->name) >= PATH_MAX - 1)
+			index_order_corrupt();
+		if (i == 0)
+			continue;
+		c = strcmp(d[-1].name, d->name);
+		if (c > 0 || (c == 0 && INDEX_STAGE(&d[-1]) >= INDEX_STAGE(d)))
+			index_order_corrupt();
+	}
+}
+
+void
+index_free(struct indextree *indextree)
+{
+	free(indextree->dircleaf);
+	if (indextree->treeleaf != NULL)
+		free(indextree->treeleaf->subtree);
+	free(indextree->treeleaf);
+	indextree->dircleaf = NULL;
+	indextree->treeleaf = NULL;
+	indextree->entries = 0;
+}
+
+/* The first entry for path, at any stage, or NULL */
+struct dircleaf *
+index_find(const struct indextree *indextree, const char *path)
+{
+	int lo = 0, hi = indextree->entries, mid;
+
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2;
+		if (strcmp(indextree->dircleaf[mid].name, path) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo < indextree->entries &&
+	    strcmp(indextree->dircleaf[lo].name, path) == 0)
+		return (&indextree->dircleaf[lo]);
+	return (NULL);
+}
+
+/* Whether any entry is unmerged, at a stage other than 0 */
+bool
+index_has_unmerged(const struct indextree *indextree)
+{
+	for (int i = 0; i < indextree->entries; i++)
+		if (INDEX_STAGE(&indextree->dircleaf[i]) != 0)
+			return (true);
+	return (false);
 }
 
 /* Write one TREE entry as git does, or only measure it if ctx is NULL */

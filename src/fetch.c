@@ -42,6 +42,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lib/common.h"
+#include "lib/commit.h"
 #include "lib/ini.h"
 #include "lib/ref.h"
 #include "lib/transport.h"
@@ -64,13 +65,6 @@ struct fetch_ref {
 	const char	*error;
 };
 
-/* A set of object IDs, open addressing */
-struct fetch_set {
-	char		(*slot)[HASH_SIZE + 1];
-	size_t		  n;
-	size_t		  cap;
-};
-
 /* Every local ref and its object, read once, open addressing */
 struct fetch_refmap {
 	struct fetch_refmap_slot {
@@ -79,21 +73,6 @@ struct fetch_refmap {
 	}		*slot;
 	size_t		 n;
 	size_t		 cap;
-};
-
-/* Commits waiting to be walked, newest taken first */
-struct fetch_commit {
-	char		  sha[HASH_SIZE + 1];
-	time_t		  when;
-	char		**parent;
-	int		  nparent;
-};
-
-struct fetch_queue {
-	struct fetch_commit	*c;
-	size_t			 n;
-	size_t			 cap;
-	struct fetch_set	 seen;
 };
 
 static struct option long_options[] =
@@ -116,57 +95,6 @@ fetch_alloc(void *p, size_t n, size_t size)
 		exit(ENOMEM);
 	}
 	return (p);
-}
-
-static size_t
-fetch_set_hash(const char *sha, size_t cap)
-{
-	return (strtoul((char [9]){ sha[0], sha[1], sha[2], sha[3], sha[4],
-	    sha[5], sha[6], sha[7], '\0' }, NULL, 16) % cap);
-}
-
-/* Add sha to the set. Return false if it was already there */
-static bool
-fetch_set_add(struct fetch_set *s, const char *sha)
-{
-	char (*old)[HASH_SIZE + 1];
-	size_t i, oldcap;
-
-	if ((s->n + 1) * 2 > s->cap) {
-		old = s->slot;
-		oldcap = s->cap;
-		s->cap = s->cap > 0 ? s->cap * 2 : 1024;
-		s->slot = calloc(s->cap, sizeof(*s->slot));
-		if (s->slot == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
-		s->n = 0;
-		for (i = 0; i < oldcap; i++)
-			if (old[i][0] != '\0')
-				fetch_set_add(s, old[i]);
-		free(old);
-	}
-	for (i = fetch_set_hash(sha, s->cap); s->slot[i][0] != '\0';
-	    i = (i + 1) % s->cap)
-		if (strcmp(s->slot[i], sha) == 0)
-			return (false);
-	strlcpy(s->slot[i], sha, sizeof(s->slot[i]));
-	s->n++;
-	return (true);
-}
-
-/* Whether sha is in the set */
-static bool
-fetch_set_has(const struct fetch_set *s, const char *sha)
-{
-	if (s->cap == 0)
-		return (false);
-	for (size_t i = fetch_set_hash(sha, s->cap); s->slot[i][0] != '\0';
-	    i = (i + 1) % s->cap)
-		if (strcmp(s->slot[i], sha) == 0)
-			return (true);
-	return (false);
 }
 
 /* FNV-1a, for ref names */
@@ -243,126 +171,32 @@ fetch_refmap_free(struct fetch_refmap *m)
 	free(m->slot);
 }
 
-/* Read the commit sha. Return false if it is missing or not a commit */
-static bool
-fetch_read_commit(const char *sha, struct commitcontent *cc)
-{
-	size_t size;
-	char *content;
-
-	if (!ref_object_exists(sha) || ref_object_type(sha) != OBJ_COMMIT)
-		return (false);
-	content = ref_object_content(sha, &size);
-	parse_commitcontent(cc, content, size);
-	free(content);
-	return (true);
-}
-
-/* Queue the commit sha, once, with its date and parents */
-static void
-fetch_queue_push(struct fetch_queue *q, const char *sha)
-{
-	struct commitcontent cc;
-	struct fetch_commit *c;
-
-	if (!common_sha_hex_valid(sha) || !fetch_set_add(&q->seen, sha) ||
-	    !fetch_read_commit(sha, &cc))
-		return;
-	if (q->n == q->cap) {
-		q->cap = q->cap > 0 ? q->cap * 2 : 64;
-		q->c = fetch_alloc(q->c, q->cap, sizeof(*q->c));
-	}
-	c = &q->c[q->n++];
-	strlcpy(c->sha, sha, sizeof(c->sha));
-	c->when = cc.committer_time;
-	c->parent = cc.parent;
-	c->nparent = cc.numparent;
-	cc.parent = NULL;
-	cc.numparent = 0;
-	free_commitcontent(&cc);
-}
-
-/* Take the newest commit off the queue */
-static bool
-fetch_queue_pop(struct fetch_queue *q, struct fetch_commit *out)
-{
-	size_t best = 0;
-
-	if (q->n == 0)
-		return (false);
-	for (size_t i = 1; i < q->n; i++)
-		if (q->c[i].when > q->c[best].when)
-			best = i;
-	*out = q->c[best];
-	q->c[best] = q->c[--q->n];
-	return (true);
-}
-
-static void
-fetch_commit_free(struct fetch_commit *c)
-{
-	for (int i = 0; i < c->nparent; i++)
-		free(c->parent[i]);
-	free(c->parent);
-}
-
-static void
-fetch_queue_free(struct fetch_queue *q)
-{
-	for (size_t i = 0; i < q->n; i++)
-		fetch_commit_free(&q->c[i]);
-	free(q->c);
-	free(q->seen.slot);
-}
-
-/* A tag's "object" line, if the object is a tag */
-static bool
-fetch_peel_tag(const char *sha, char *target)
-{
-	size_t size;
-	char *content;
-	bool ok;
-
-	if (!ref_object_exists(sha) || ref_object_type(sha) != OBJ_TAG)
-		return (false);
-	content = ref_object_content(sha, &size);
-	ok = size > 7 + HASH_SIZE && strncmp(content, "object ", 7) == 0 &&
-	    content[7 + HASH_SIZE] == '\n';
-	if (ok) {
-		memcpy(target, content + 7, HASH_SIZE);
-		target[HASH_SIZE] = '\0';
-		ok = common_sha_hex_valid(target);
-	}
-	free(content);
-	return (ok);
-}
-
 /* ref_foreach_cb: queue the commit a ref names, through a tag */
 static void
 fetch_queue_ref(const char *name, const char *sha, void *arg)
 {
 	char target[HASH_SIZE + 1];
 
-	if (fetch_peel_tag(sha, target))
-		fetch_queue_push(arg, target);
+	if (commit_peel_tag(sha, target))
+		commit_queue_push(arg, target);
 	else
-		fetch_queue_push(arg, sha);
+		commit_queue_push(arg, sha);
 }
 
 /* The newest commits we have, from every ref, as git sends them */
 static int
 fetch_collect_haves(char ***have)
 {
-	struct fetch_queue q = { 0 };
-	struct fetch_commit c;
+	struct commit_queue q = { 0 };
+	struct commit_entry c;
 	char sha[HASH_SIZE + 1];
 	int nhave = 0;
 
 	*have = fetch_alloc(NULL, FETCH_MAX_HAVES, sizeof(**have));
 	ref_foreach(fetch_queue_ref, &q);
 	if (ref_read("HEAD", sha))
-		fetch_queue_push(&q, sha);
-	while (nhave < FETCH_MAX_HAVES && fetch_queue_pop(&q, &c)) {
+		commit_queue_push(&q, sha);
+	while (nhave < FETCH_MAX_HAVES && commit_queue_pop(&q, &c)) {
 		(*have)[nhave] = strdup(c.sha);
 		if ((*have)[nhave] == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
@@ -370,30 +204,11 @@ fetch_collect_haves(char ***have)
 		}
 		nhave++;
 		for (int i = 0; i < c.nparent; i++)
-			fetch_queue_push(&q, c.parent[i]);
-		fetch_commit_free(&c);
+			commit_queue_push(&q, c.parent[i]);
+		commit_entry_free(&c);
 	}
-	fetch_queue_free(&q);
+	commit_queue_free(&q);
 	return (nhave);
-}
-
-/* Whether the commit old is new or one of its ancestors */
-static bool
-fetch_is_ancestor(const char *old, const char *new)
-{
-	struct fetch_queue q = { 0 };
-	struct fetch_commit c;
-	bool found = false;
-
-	fetch_queue_push(&q, new);
-	while (!found && fetch_queue_pop(&q, &c)) {
-		found = strcmp(c.sha, old) == 0;
-		for (int i = 0; i < c.nparent; i++)
-			fetch_queue_push(&q, c.parent[i]);
-		fetch_commit_free(&c);
-	}
-	fetch_queue_free(&q);
-	return (found);
 }
 
 /* iterate_tree handler: every entry but a submodule's commit must exist */
@@ -428,7 +243,7 @@ fetch_check_objects(const unsigned char *objects, int n)
 		type = ref_object_type(sha);
 		switch (type) {
 		case OBJ_COMMIT:
-			if (!fetch_read_commit(sha, &cc))
+			if (!commit_read(sha, &cc))
 				return (false);
 			ok = ref_object_exists(cc.treesha);
 			for (int i = 0; ok && i < cc.numparent; i++)
@@ -444,7 +259,7 @@ fetch_check_objects(const unsigned char *objects, int n)
 			iterate_tree(&dobj, fetch_check_tree_entry, &ok);
 			break;
 		case OBJ_TAG:
-			ok = fetch_peel_tag(sha, target) &&
+			ok = commit_peel_tag(sha, target) &&
 			    ref_object_exists(target);
 			break;
 		case OBJ_BLOB:
@@ -506,7 +321,7 @@ fetch_refspec_valid(const char *src, const char *dst)
  */
 static void
 fetch_follow_tags(struct smart_head *sh, struct fetch_ref *refs, int *nrefs,
-    const struct fetch_refmap *local, const struct fetch_set *tips,
+    const struct fetch_refmap *local, const struct commit_set *tips,
     bool *followed, const char *src, const char *dst, bool after)
 {
 	const char *peeled;
@@ -534,7 +349,7 @@ fetch_follow_tags(struct smart_head *sh, struct fetch_ref *refs, int *nrefs,
 			    ref_object_exists(peeled);
 		else
 			follow = ref_object_exists(peeled) ||
-			    fetch_set_has(tips, peeled);
+			    commit_set_has(tips, peeled);
 		if (!follow)
 			continue;
 
@@ -678,8 +493,13 @@ fetch_display(const char *url, bool *shown_url, char code, int width,
 	fprintf(stderr, "\n");
 }
 
+/*
+ * Fetch from remote, or the current branch's remote if it is NULL
+ * Call after git_repository_path and config_parser
+ * Return git's exit status
+ */
 int
-fetch_main(int argc, char *argv[])
+fetch_run(const char *remote)
 {
 	struct smart_head smart_head;
 	struct transport_handler *handler;
@@ -694,46 +514,12 @@ fetch_main(int argc, char *argv[])
 	bool force = false, shown_url = false, rejected = false;
 	bool lock_failed = false, bare;
 	int nrefs = 0, nwant = 0, nhave = 0, nobjects;
-	int width, refcol, columns, ch, ret = 0, pass;
+	int width, refcol, columns, ret = 0, pass;
 	FILE *fetch_head;
-	struct fetch_set tips = { 0 };
+	struct commit_set tips = { 0 };
 	struct fetch_refmap localrefs = { 0 };
 	const char *old;
 	bool *followed = NULL;
-
-	argc--; argv++;
-
-	opterr = 0;	/* Errors are reported below, worded as git does */
-	while ((ch = getopt_long(argc, argv, "h", long_options, NULL)) != -1)
-		switch (ch) {
-		case 'h':
-			fetch_usage(stdout);
-			return (0);
-		default:
-			if (optopt != 0)
-				fprintf(stderr, "error: unknown switch `%c'\n",
-				    optopt);
-			else
-				fprintf(stderr, "error: unknown option `%s'\n",
-				    argv[optind - 1] + 2);
-			fetch_usage(stderr);
-			return (129);
-		}
-	argc -= optind;
-	argv += optind;
-	if (argc > 1) {
-		fprintf(stderr, "fatal: refspecs on the command line are not "
-		    "supported yet\n");
-		return (128);
-	}
-
-	if (git_repository_path() != 0) {
-		fprintf(stderr, "fatal: not a git repository (or any of the "
-		    "parent directories): .git\n");
-		return (128);
-	}
-	if (config_parser() != 0)
-		return (128);
 
 	/* FETCH_HEAD is emptied before the remote is contacted, as git does */
 	snprintf(path, sizeof(path), "%s/FETCH_HEAD", dotgitpath);
@@ -748,8 +534,8 @@ fetch_main(int argc, char *argv[])
 	branch = fetch_head_branch();
 	branch_section = branch != NULL ?
 	    fetch_find_section(BRANCH, branch + 11) : NULL;
-	if (argc == 1)
-		remote_name = argv[0];
+	if (remote != NULL)
+		remote_name = remote;
 	else if (branch_section != NULL && branch_section->remote != NULL)
 		remote_name = branch_section->remote;
 	else
@@ -864,7 +650,7 @@ fetch_main(int argc, char *argv[])
 		exit(ENOMEM);
 	}
 	for (int x = 0; x < nrefs; x++)
-		fetch_set_add(&tips, refs[x].sha);
+		commit_set_add(&tips, refs[x].sha);
 	if (dst != NULL)
 		fetch_follow_tags(&smart_head, refs, &nrefs, &localrefs, &tips,
 		    followed, src, dst, false);
@@ -948,7 +734,7 @@ fetch_main(int argc, char *argv[])
 			    r->force ? "[tag update]" : "[rejected]");
 			if (!r->force)
 				r->error = "would clobber existing tag";
-		} else if (fetch_is_ancestor(r->old, r->sha)) {
+		} else if (commit_is_ancestor(r->old, r->sha)) {
 			r->code = ' ';
 			snprintf(r->summary, sizeof(r->summary), "%.*s..%.*s",
 			    ref_abbrev(r->old), r->old, ref_abbrev(r->sha),
@@ -1062,7 +848,49 @@ out:
 		fclose(fetch_head);
 	free(display_url);
 	free(followed);
-	free(tips.slot);
+	commit_set_free(&tips);
 	fetch_refmap_free(&localrefs);
 	return (ret);
+}
+
+int
+fetch_main(int argc, char *argv[])
+{
+	int ch;
+
+	argc--; argv++;
+
+	opterr = 0;	/* Errors are reported below, worded as git does */
+	while ((ch = getopt_long(argc, argv, "h", long_options, NULL)) != -1)
+		switch (ch) {
+		case 'h':
+			fetch_usage(stdout);
+			return (0);
+		default:
+			if (optopt != 0)
+				fprintf(stderr, "error: unknown switch `%c'\n",
+				    optopt);
+			else
+				fprintf(stderr, "error: unknown option `%s'\n",
+				    argv[optind - 1] + 2);
+			fetch_usage(stderr);
+			return (129);
+		}
+	argc -= optind;
+	argv += optind;
+	if (argc > 1) {
+		fprintf(stderr, "fatal: refspecs on the command line are not "
+		    "supported yet\n");
+		return (128);
+	}
+
+	if (git_repository_path() != 0) {
+		fprintf(stderr, "fatal: not a git repository (or any of the "
+		    "parent directories): .git\n");
+		return (128);
+	}
+	if (config_parser() != 0)
+		return (128);
+
+	return (fetch_run(argc == 1 ? argv[0] : NULL));
 }

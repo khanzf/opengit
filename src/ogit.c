@@ -38,6 +38,8 @@
 #include "cat-file.h"
 #include "clone.h"
 #include "fetch.h"
+#include "merge.h"
+#include "pull.h"
 #include "ogit.h"
 #include "init.h"
 
@@ -53,7 +55,9 @@ static struct cmd cmds[] = {
 	{"log",			log_main},
 	{"clone",		clone_main},
 	{"fetch",		fetch_main},
-	{"index-pack",		index_pack_main}
+	{"index-pack",		index_pack_main},
+	{"merge",		merge_main},
+	{"pull",		pull_main}
 };
 
 bool color = true;
@@ -93,6 +97,8 @@ usage()
 	printf("\n");
 	printf("Repository management\n");
 	printf("   fetch         Download objects and refs from another repository\n");
+	printf("   merge         Join two or more development histories together\n");
+	printf("   pull          Fetch from and integrate with another repository or a local branch\n");
 	printf("   remote        Manage set of tracked repositories\n");
 	printf("\n");
 	printf("plumming commands\n");
