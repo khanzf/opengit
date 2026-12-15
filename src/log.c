@@ -55,6 +55,7 @@
 #include "lib/ini.h"
 #include "log.h"
 #include "ogit.h"
+#include "pager.h"
 
 /* -n <n>, --max-count=<n> or -<n>. Negative means no limit, as in git */
 static long limit = -1;
@@ -840,6 +841,7 @@ log_main(int argc, char *argv[])
 	}
 	config_parser();
 
+	pager_start();
 	log_display_commits();
 
 	return (ret);

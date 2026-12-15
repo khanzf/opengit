@@ -42,9 +42,19 @@ enum worktree_state {
 
 typedef bool	worktree_tracked(const char *path, void *arg);
 
+/* A file or symlink as worktree_read found it */
+struct worktree_file {
+	struct stat	 st;
+	uint8_t		 sha[HASH_BIN_SIZE];	/* Its blob's hash */
+	char		*data;		/* Its content, unless too large */
+	size_t		 size;
+};
+
 const char		*worktree_root(void);
 enum worktree_state	 worktree_lstat(const char *path, struct stat *st,
 			    size_t *blocked);
+enum worktree_state	 worktree_read(const char *path, size_t limit,
+			    struct worktree_file *wf);
 bool			 worktree_matches(const char *path, unsigned mode,
 			    const uint8_t *sha, bool filemode);
 bool			 worktree_has_untracked(const char *path,

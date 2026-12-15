@@ -31,26 +31,27 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* One side of a diff: its lines, and which of them changed */
 struct diff_side {
 	const char	*data;
-	long		 nlines;	/* Lines */
-	long		*off;		/* Where each line starts in data */
-	long		*len;		/* Line lengths, newline included */
-	long		*cls;		/* Equal lines share a class */
+	long		 nlines;
+	uint32_t	*off;		/* Line starts, then the end */
 	bool		*changed;	/* Added or removed lines */
+	/* Kept from one diff to the next */
 	bool		*chgbase;	/* What changed points into */
-	long		 dstart;	/* Lines outside are the same on both */
-	long		 dend;		/* sides, cut before the search */
-	long		*rindex;	/* The lines the search looks at */
-	long		*rcls;
-	long		 nreff;
+	size_t		 offcap;
+	size_t		 chgcap;
 };
 
+struct diff_work;
+
+/* Zero it before the first diff, reuse it, then call diff_free */
 struct diff_result {
-	struct diff_side	old;	/* The old text */
-	struct diff_side	new;	/* The new text */
+	struct diff_side	 old;	/* The old text */
+	struct diff_side	 new;	/* The new text */
+	struct diff_work	*work;	/* Space the search reuses */
 };
 
 /* Lines shown together, changes with the context around them */
@@ -63,12 +64,22 @@ struct diff_hunk {
 	size_t		 funclen;
 };
 
-/* Bytes of a line git shows after @@ at most */
+/*
+ * Bytes of a line git shows after @@ at most
+ * Inspired by GNU git, is_func_rec() in xdiff/xemit.c:
+ * https://github.com/git/git/blob/master/xdiff/xemit.c
+ */
 #define DIFF_FUNC_MAX		80
-/* Bytes searched for a NUL to call a text binary */
+/*
+ * Bytes searched for a NUL to call a text binary
+ * Inspired by GNU git, FIRST_FEW_BYTES in xdiff-interface.c:
+ * https://github.com/git/git/blob/master/xdiff-interface.c
+ */
 #define DIFF_BINARY_CHECK	8000
+/* Longest text diff_texts takes */
+#define DIFF_MAX_SIZE		((size_t)UINT32_MAX - 1)
 
-void	diff_texts(struct diff_result *res, const char *oldtext, size_t oldlen,
+bool	diff_texts(struct diff_result *res, const char *oldtext, size_t oldlen,
 	    const char *newtext, size_t newlen);
 void	diff_free(struct diff_result *res);
 size_t	diff_hunks(const struct diff_result *res, long context,

@@ -220,6 +220,130 @@ worktree_link_matches(int dirfd, const char *base, const uint8_t *sha,
 	return (memcmp(digest, sha, HASH_BIN_SIZE) == 0);
 }
 
+/* Read up to len bytes of fd into buf, hashing them. Return how many */
+static size_t
+worktree_read_all(int fd, char *buf, size_t len, SHA1_CTX *ctx,
+    const char *path)
+{
+	size_t total = 0;
+	ssize_t r;
+
+	while (total < len) {
+		r = read(fd, buf + total, len - total);
+		if (r == -1 && errno == EINTR)
+			continue;
+		if (r == -1)
+			worktree_fail(path);
+		if (r == 0)
+			break;
+		SHA1_Update(ctx, buf + total, r);
+		total += r;
+	}
+	return (total);
+}
+
+/* Read and hash the regular file base in dirfd, keeping it if small enough */
+static void
+worktree_read_file(int dirfd, const char *base, size_t limit,
+    struct worktree_file *wf, const char *path)
+{
+	char chunk[65536];
+	struct stat now;
+	SHA1_CTX ctx;
+	uintmax_t total = 0;
+	size_t n;
+	int fd;
+
+	fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+	    O_CLOEXEC);
+	if (fd == -1)
+		worktree_fail(path);
+	/* The file looked at must be the file read */
+	if (fstat(fd, &now) != 0 || !S_ISREG(now.st_mode) ||
+	    now.st_dev != wf->st.st_dev || now.st_ino != wf->st.st_ino) {
+		fprintf(stderr, "fatal: %s changed while being read\n",
+		    common_quote_path(path));
+		exit(128);
+	}
+	wf->st = now;
+	wf->size = now.st_size;
+	worktree_hash_start(&ctx, (uintmax_t)now.st_size);
+	if ((uintmax_t)now.st_size <= limit) {
+		/* One byte more than the size shows a file that grew */
+		wf->data = malloc(wf->size + 1);
+		if (wf->data == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
+		}
+		total = worktree_read_all(fd, wf->data, wf->size + 1, &ctx,
+		    path);
+	} else {
+		/* Too big to keep: only hash it */
+		while ((n = worktree_read_all(fd, chunk, sizeof(chunk), &ctx,
+		    path)) > 0)
+			total += n;
+	}
+	close(fd);
+	if (total != (uintmax_t)now.st_size) {
+		fprintf(stderr, "fatal: %s changed while being read\n",
+		    common_quote_path(path));
+		exit(128);
+	}
+	SHA1_Final(wf->sha, &ctx);
+}
+
+/*
+ * Look at path in the work tree without following a symlink in it. For a
+ * regular file or a symlink read its content, or its target, and hash it
+ * as a blob. Keep the content in wf->data, for the caller to free, unless
+ * it is larger than limit. Anything else leaves wf->data NULL.
+ */
+enum worktree_state
+worktree_read(const char *path, size_t limit, struct worktree_file *wf)
+{
+	char target[PATH_MAX + 1];
+	enum worktree_state state;
+	const char *base;
+	SHA1_CTX ctx;
+	size_t blocked;
+	ssize_t len;
+	int fd;
+
+	memset(wf, 0, sizeof(*wf));
+	state = worktree_open_parent(path, &fd, &base, &blocked);
+	if (state != WORKTREE_PRESENT)
+		return (state);
+	if (fstatat(fd, base, &wf->st, AT_SYMLINK_NOFOLLOW) != 0) {
+		if (errno != ENOENT)
+			worktree_fail(path);
+		close(fd);
+		return (WORKTREE_MISSING);
+	}
+	if (S_ISREG(wf->st.st_mode))
+		worktree_read_file(fd, base, limit, wf, path);
+	else if (S_ISLNK(wf->st.st_mode)) {
+		len = readlinkat(fd, base, target, sizeof(target));
+		if (len == -1)
+			worktree_fail(path);
+		if ((size_t)len >= sizeof(target)) {
+			errno = ENAMETOOLONG;
+			worktree_fail(path);
+		}
+		worktree_hash_start(&ctx, (uintmax_t)len);
+		SHA1_Update(&ctx, target, len);
+		SHA1_Final(wf->sha, &ctx);
+		wf->size = len;
+		wf->data = malloc(len + 1);
+		if (wf->data == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
+		}
+		memcpy(wf->data, target, len);
+	}
+	close(fd);
+	return (WORKTREE_PRESENT);
+}
+
 /*
  * Whether path is as the index has it, the blob sha with mode. A missing
  * file counts, as git lets a merge put it back.

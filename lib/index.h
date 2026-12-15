@@ -61,6 +61,7 @@ struct dircentry {
 
 #define DIRC_EXT_FLAG		BIT(14)
 #define DIRC_SKIP_WORKTREE	BIT(14)	/* In flags2 */
+#define DIRC_INTENT_TO_ADD	BIT(13)	/* In flags2, from git add -N */
 
 struct dircextentry {
 	uint32_t		ctime_sec;

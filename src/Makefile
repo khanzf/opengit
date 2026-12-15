@@ -14,7 +14,7 @@ PROG=		ogit
 
 SRCS=		ogit.c remote.c init.c hash-object.c update-index.c log.c \
 		cat-file.c clone.c fetch.c index-pack.c merge.c pull.c \
-		diff.c
+		diff.c pager.c
 
 CLEANFILES+=	${PROG}.core
 
