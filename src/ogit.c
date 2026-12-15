@@ -36,6 +36,7 @@
 #include "hash-object.h"
 #include "index-pack.h"
 #include "cat-file.h"
+#include "checkout.h"
 #include "clone.h"
 #include "fetch.h"
 #include "diff.h"
@@ -59,7 +60,8 @@ static struct cmd cmds[] = {
 	{"index-pack",		index_pack_main},
 	{"merge",		merge_main},
 	{"pull",		pull_main},
-	{"diff",		diff_main}
+	{"diff",		diff_main},
+	{"checkout",		checkout_main}
 };
 
 bool color = true;
@@ -96,6 +98,9 @@ usage()
 	printf("start a working area\n");
 	printf("   clone         Clone a repository into a new directory\n");
 	printf("   init          Create an empty Git repository or reinitialize an existing one\n");
+	printf("\n");
+	printf("work on the current change\n");
+	printf("   checkout      Switch branches or restore working tree files\n");
 	printf("\n");
 	printf("Examine the history and state\n");
 	printf("   diff          Show changes between commits, commit and working tree, etc\n");
