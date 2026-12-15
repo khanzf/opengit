@@ -179,23 +179,19 @@ update_branch_pointer(char repodir, char *ref, char *sha)
 
 /*
  * Description: Converts a SHA in binary format to a string
- * Arguments: 1) pointer to the SHA, 2) str is a char[HASH_SIZE]
- * which stores the output string
+ * Arguments: 1) pointer to the SHA, 2) str is a char[HASH_SIZE + 1]
+ * which stores the NUL-terminated output string
  */
 void
 sha_bin_to_str(uint8_t *bin, char *str)
 {
-	int x;
-	for(x=0;x<HASH_BIN_SIZE;x++) {
-		str[(x*2)] = bin[x] >> 4;
-		str[(x*2)+1] = bin[x] & 0x0f;
-	}
+	static const char digits[] = "0123456789abcdef";
 
-	for(x=0;x<HASH_SIZE;x++)
-		if (str[x] <= 9)
-			str[x] = str[x] + '0';
-		else
-			str[x] = str[x] + 87;
+	for (int x = 0; x < HASH_BIN_SIZE; x++) {
+		str[x * 2] = digits[bin[x] >> 4];
+		str[x * 2 + 1] = digits[bin[x] & 0x0f];
+	}
+	str[HASH_SIZE] = '\0';
 }
 
 /*
