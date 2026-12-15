@@ -60,11 +60,20 @@ struct commit_queue {
 	struct commit_set	 seen;
 };
 
+/* Commits only one side reaches, from commit_apart */
+struct commit_apart {
+	char	(*left)[HASH_SIZE + 1];	/* Left's alone, newest first */
+	size_t	  nlisted;
+	size_t	  nleft;		/* How many left reaches alone */
+	size_t	  nright;		/* How many right reaches alone */
+};
+
 void	*commit_alloc(void *ptr, size_t count, size_t size);
 bool	 commit_set_add(struct commit_set *set, const char *sha);
 bool	 commit_set_has(const struct commit_set *set, const char *sha);
 void	 commit_set_free(struct commit_set *set);
 bool	 commit_read(const char *sha, struct commitcontent *cc);
+char	*commit_subject(const struct commitcontent *cc);
 bool	 commit_peel_tag(const char *sha, char *target);
 void	 commit_queue_push(struct commit_queue *queue, const char *sha);
 bool	 commit_queue_pop(struct commit_queue *queue,
@@ -72,5 +81,9 @@ bool	 commit_queue_pop(struct commit_queue *queue,
 void	 commit_entry_free(struct commit_entry *entry);
 void	 commit_queue_free(struct commit_queue *queue);
 bool	 commit_is_ancestor(const char *old, const char *new);
+void	 commit_apart(const char *const *left, size_t nleft,
+	    const char *const *right, size_t nright,
+	    struct commit_apart *apart);
+void	 commit_apart_free(struct commit_apart *apart);
 
 #endif

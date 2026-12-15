@@ -54,9 +54,12 @@ const char		*worktree_root(void);
 enum worktree_state	 worktree_lstat(const char *path, struct stat *st,
 			    size_t *blocked);
 enum worktree_state	 worktree_read(const char *path, size_t limit,
+			    const uint8_t *indexsha, struct worktree_file *wf);
+enum worktree_state	 worktree_read_raw(const char *path, size_t limit,
 			    struct worktree_file *wf);
 bool			 worktree_matches(const char *path, unsigned mode,
-			    const uint8_t *sha, bool filemode);
+			    const uint8_t *sha, uint32_t indexsize,
+			    bool filemode);
 bool			 worktree_has_untracked(const char *path,
 			    worktree_tracked *tracked, void *arg);
 void			 worktree_remove(const char *path, unsigned mode);

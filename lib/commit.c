@@ -31,6 +31,7 @@
  * first, and whether one commit is an ancestor of another.
  */
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -129,6 +130,55 @@ commit_set_free(struct commit_set *set)
 	free(set->slot);
 	set->slot = NULL;
 	set->n = set->cap = 0;
+}
+
+/* Whether a message line holds only whitespace */
+static bool
+commit_blank(const char *str)
+{
+	for (; *str != '\0'; str++)
+		if (!isspace((unsigned char)*str))
+			return (false);
+	return (true);
+}
+
+/*
+ * A commit's subject as git shows it: the first paragraph of its message,
+ * its lines joined by spaces. The caller frees it.
+ */
+char *
+commit_subject(const struct commitcontent *cc)
+{
+	char *subject, *grown;
+	const char *line;
+	size_t slen = 0, len;
+	int i = 0;
+
+	subject = strdup("");
+	if (subject == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	while (i < cc->lines && commit_blank(cc->message[i]))
+		i++;
+	for (; i < cc->lines && !commit_blank(cc->message[i]); i++) {
+		line = cc->message[i];
+		len = strlen(line);
+		while (len > 0 && isspace((unsigned char)line[len - 1]))
+			len--;
+		grown = realloc(subject, slen + len + 2);
+		if (grown == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
+		}
+		subject = grown;
+		if (slen > 0)
+			subject[slen++] = ' ';
+		memcpy(subject + slen, line, len);
+		slen += len;
+		subject[slen] = '\0';
+	}
+	return (subject);
 }
 
 /* Read the commit sha. Return false if it is missing or not a commit */
@@ -292,4 +342,76 @@ commit_is_ancestor(const char *old, const char *new)
 	}
 	commit_queue_free(&queue);
 	return (found);
+}
+
+/*
+ * Find the commits only one side reaches: left and right are lists of
+ * commits. apart gets how many each side reaches alone, and the ones only
+ * left reaches, newest first. Walk as commit_is_ancestor does, until every
+ * queued commit is reachable from both.
+ */
+void
+commit_apart(const char *const *left, size_t nleft,
+    const char *const *right, size_t nright, struct commit_apart *apart)
+{
+	struct commit_queue queue = { 0 };
+	struct commit_set listed = { 0 };
+	struct commit_entry entry;
+	char (*order)[HASH_SIZE + 1] = NULL;
+	size_t norder = 0, caporder = 0;
+	unsigned flags;
+	bool live;
+
+	memset(apart, 0, sizeof(*apart));
+	for (size_t i = 0; i < nright; i++)
+		commit_paint(&queue, right[i], COMMIT_FROM_NEW);
+	for (size_t i = 0; i < nleft; i++)
+		commit_paint(&queue, left[i], COMMIT_FROM_OLD);
+	for (;;) {
+		live = false;
+		for (size_t i = 0; i < queue.n && !live; i++)
+			live = commit_flags(&queue, queue.c[i].sha) !=
+			    COMMIT_FROM_BOTH;
+		if (!live || !commit_queue_pop(&queue, &entry))
+			break;
+		/* Popped newest first, the order the list is shown in */
+		if (norder == caporder) {
+			caporder = caporder > 0 ? caporder * 2 : 64;
+			order = commit_alloc(order, caporder, sizeof(*order));
+		}
+		strlcpy(order[norder++], entry.sha, sizeof(*order));
+		flags = commit_flags(&queue, entry.sha);
+		for (int i = 0; i < entry.nparent; i++)
+			commit_paint(&queue, entry.parent[i], flags);
+		commit_entry_free(&entry);
+	}
+
+	/* What a side reaches alone is only known once the walk is done */
+	for (size_t i = 0; i < queue.seen.cap; i++) {
+		if (queue.seen.slot[i].sha[0] == '\0')
+			continue;
+		if (queue.seen.slot[i].flags == COMMIT_FROM_OLD)
+			apart->nleft++;
+		else if (queue.seen.slot[i].flags == COMMIT_FROM_NEW)
+			apart->nright++;
+	}
+	for (size_t i = 0; i < norder; i++) {
+		if (commit_flags(&queue, order[i]) != COMMIT_FROM_OLD ||
+		    !commit_set_add(&listed, order[i]))
+			continue;
+		apart->left = commit_alloc(apart->left, apart->nlisted + 1,
+		    sizeof(*apart->left));
+		strlcpy(apart->left[apart->nlisted++], order[i],
+		    sizeof(*apart->left));
+	}
+	free(order);
+	commit_set_free(&listed);
+	commit_queue_free(&queue);
+}
+
+void
+commit_apart_free(struct commit_apart *apart)
+{
+	free(apart->left);
+	memset(apart, 0, sizeof(*apart));
 }

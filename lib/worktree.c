@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "attr.h"
 #include "common.h"
 #include "ref.h"
 #include "tree.h"
@@ -51,6 +52,9 @@
 
 /* The blob of an empty file, which git never needs to have stored */
 #define WORKTREE_EMPTY_BLOB	"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+/* A text file this large is read twice rather than kept */
+#define WORKTREE_TEXT_KEEP	((size_t)1024 * 1024)
 
 /* A directory this deep is not removed */
 #define WORKTREE_MAX_DEPTH	1024
@@ -190,16 +194,119 @@ worktree_hash_start(SHA1_CTX *ctx, uintmax_t size)
 	SHA1_Update(ctx, hdr, hdrlen + 1);
 }
 
+/* Read up to len bytes of fd into buf. Return how many */
+static size_t
+worktree_read_plain(int fd, char *buf, size_t len, const char *path)
+{
+	size_t total = 0;
+	ssize_t nread;
+
+	while (total < len) {
+		nread = read(fd, buf + total, len - total);
+		if (nread == -1 && errno == EINTR)
+			continue;
+		if (nread == -1)
+			worktree_fail(path);
+		if (nread == 0)
+			break;
+		total += nread;
+	}
+	return (total);
+}
+
+/*
+ * Hash the regular file fd, size bytes long, as git stores it: with its line
+ * endings converted as eol says. indexsha is the index's blob for it, or
+ * NULL. Keep the stored content in *data if size is no more than limit, else
+ * set it NULL. With warn, say if the line endings would change, as git
+ * does. Return false if the file changed size while read.
+ */
+static bool
+worktree_hash_text(int fd, uintmax_t size, enum attr_eol eol,
+    const uint8_t *indexsha, size_t limit, bool warn, uint8_t *digest,
+    char **data, size_t *datasize, const char *path)
+{
+	struct attr_stats stats;
+	char chunk[65536], *buf;
+	SHA1_CTX ctx;
+	uintmax_t total = 0;
+	size_t nread, len;
+	bool convert, held = false;
+
+	memset(&stats, 0, sizeof(stats));
+	*data = NULL;
+	*datasize = 0;
+	if (size <= limit) {
+		/* One byte more than the size shows a file that grew */
+		buf = malloc(size + 1);
+		if (buf == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
+		}
+		if (worktree_read_plain(fd, buf, size + 1, path) != size) {
+			free(buf);
+			return (false);
+		}
+		attr_stats_add(&stats, buf, size);
+		attr_stats_end(&stats);
+		if (warn)
+			attr_warn(eol, &stats, indexsha, path);
+		len = size;
+		if (attr_clean_converts(eol, &stats, indexsha)) {
+			len = attr_clean(buf, size, &held);
+			if (held)
+				buf[len++] = '\r';
+		}
+		worktree_hash_start(&ctx, (uintmax_t)len);
+		SHA1_Update(&ctx, buf, len);
+		SHA1_Final(digest, &ctx);
+		*data = buf;
+		*datasize = len;
+		return (true);
+	}
+
+	/* Too big to keep: count what it holds, then hash it */
+	while ((nread = worktree_read_plain(fd, chunk, sizeof(chunk),
+	    path)) > 0) {
+		attr_stats_add(&stats, chunk, nread);
+		total += nread;
+	}
+	attr_stats_end(&stats);
+	if (total != size)
+		return (false);
+	if (warn)
+		attr_warn(eol, &stats, indexsha, path);
+	convert = attr_clean_converts(eol, &stats, indexsha);
+	if (lseek(fd, 0, SEEK_SET) == -1)
+		worktree_fail(path);
+	worktree_hash_start(&ctx, convert ? size - stats.crlf : size);
+	total = 0;
+	while ((nread = worktree_read_plain(fd, chunk, sizeof(chunk),
+	    path)) > 0) {
+		total += nread;
+		len = convert ? attr_clean(chunk, nread, &held) : nread;
+		SHA1_Update(&ctx, chunk, len);
+	}
+	if (held)
+		SHA1_Update(&ctx, "\r", 1);
+	SHA1_Final(digest, &ctx);
+	return (total == size);
+}
+
 /* Whether the regular file base in fd hashes to sha */
 static bool
 worktree_file_matches(int dirfd, const char *base, const struct stat *st,
     const uint8_t *sha, const char *path)
 {
 	unsigned char buf[65536], digest[HASH_BIN_SIZE];
+	enum attr_eol eol;
 	struct stat now;
 	SHA1_CTX ctx;
 	uintmax_t total = 0;
 	ssize_t nread;
+	char *data;
+	size_t size;
+	bool ok;
 	int fd;
 
 	fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
@@ -211,6 +318,15 @@ worktree_file_matches(int dirfd, const char *base, const struct stat *st,
 	    now.st_dev != st->st_dev || now.st_ino != st->st_ino) {
 		close(fd);
 		return (false);
+	}
+	/* Text is compared as git stores it */
+	eol = attr_eol(path);
+	if (eol != ATTR_EOL_NONE) {
+		ok = worktree_hash_text(fd, now.st_size, eol, sha,
+		    WORKTREE_TEXT_KEEP, false, digest, &data, &size, path);
+		free(data);
+		close(fd);
+		return (ok && memcmp(digest, sha, HASH_BIN_SIZE) == 0);
 	}
 	worktree_hash_start(&ctx, (uintmax_t)now.st_size);
 	while ((nread = read(fd, buf, sizeof(buf))) > 0) {
@@ -272,7 +388,8 @@ worktree_read_all(int fd, char *buf, size_t len, SHA1_CTX *ctx,
 /* Read and hash the regular file base in dirfd, keeping it if small enough */
 static void
 worktree_read_file(int dirfd, const char *base, size_t limit,
-    struct worktree_file *wf, const char *path)
+    enum attr_eol eol, const uint8_t *indexsha, struct worktree_file *wf,
+    const char *path)
 {
 	char chunk[65536];
 	struct stat now;
@@ -294,6 +411,16 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 	}
 	wf->st = now;
 	wf->size = now.st_size;
+	if (eol != ATTR_EOL_NONE) {
+		if (!worktree_hash_text(fd, now.st_size, eol, indexsha, limit,
+		    true, wf->sha, &wf->data, &wf->size, path)) {
+			fprintf(stderr, "fatal: %s changed while being read\n",
+			    common_quote_path(path));
+			exit(128);
+		}
+		close(fd);
+		return;
+	}
 	worktree_hash_start(&ctx, (uintmax_t)now.st_size);
 	if ((uintmax_t)now.st_size <= limit) {
 		/* One byte more than the size shows a file that grew */
@@ -323,11 +450,13 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 /*
  * Look at path in the work tree without following a symlink in it. For a
  * regular file or a symlink read its content, or its target, and hash it
- * as a blob. Keep the content in wf->data, for the caller to free, unless
- * it is larger than limit. Anything else leaves wf->data NULL.
+ * as a blob, a regular file's line endings converted as eol says. Keep the
+ * content in wf->data, for the caller to free, unless it is larger than
+ * limit. Anything else leaves wf->data NULL.
  */
-enum worktree_state
-worktree_read(const char *path, size_t limit, struct worktree_file *wf)
+static enum worktree_state
+worktree_read_any(const char *path, size_t limit, enum attr_eol eol,
+    const uint8_t *indexsha, struct worktree_file *wf)
 {
 	char target[PATH_MAX + 1];
 	enum worktree_state state;
@@ -348,7 +477,7 @@ worktree_read(const char *path, size_t limit, struct worktree_file *wf)
 		return (WORKTREE_MISSING);
 	}
 	if (S_ISREG(wf->st.st_mode))
-		worktree_read_file(fd, base, limit, wf, path);
+		worktree_read_file(fd, base, limit, eol, indexsha, wf, path);
 	else if (S_ISLNK(wf->st.st_mode)) {
 		len = readlinkat(fd, base, target, sizeof(target));
 		if (len == -1)
@@ -373,12 +502,32 @@ worktree_read(const char *path, size_t limit, struct worktree_file *wf)
 }
 
 /*
+ * Read path as git stores it, a text file's line endings converted as its
+ * attributes say. indexsha is the index's blob for path, or NULL.
+ */
+enum worktree_state
+worktree_read(const char *path, size_t limit, const uint8_t *indexsha,
+    struct worktree_file *wf)
+{
+	return (worktree_read_any(path, limit, attr_eol(path), indexsha, wf));
+}
+
+/* Read path with its content exactly as the file has it */
+enum worktree_state
+worktree_read_raw(const char *path, size_t limit, struct worktree_file *wf)
+{
+	return (worktree_read_any(path, limit, ATTR_EOL_NONE, NULL, wf));
+}
+
+/*
  * Whether path is as the index has it, the blob sha with mode. A missing
- * file counts, as git lets a merge put it back.
+ * file counts, as git lets a merge put it back. A size other than
+ * indexsize, the size the index saw unless 0, is a change without reading
+ * the file, as in git, though a text file might store the same.
  */
 bool
 worktree_matches(const char *path, unsigned mode, const uint8_t *sha,
-    bool filemode)
+    uint32_t indexsize, bool filemode)
 {
 	enum worktree_state state;
 	const char *base;
@@ -400,6 +549,8 @@ worktree_matches(const char *path, unsigned mode, const uint8_t *sha,
 	}
 	if (mode == TREE_MODE_GITLINK)
 		ok = true;
+	else if (indexsize != 0 && (uint32_t)st.st_size != indexsize)
+		ok = false;
 	else if (mode == TREE_MODE_LINK)
 		ok = S_ISLNK(st.st_mode) &&
 		    worktree_link_matches(fd, base, sha, path);
@@ -504,6 +655,17 @@ worktree_prune(const char *path)
 	}
 }
 
+/* Read attributes again once path, a .gitattributes, was written or removed */
+static void
+worktree_attr_changed(const char *path)
+{
+	const char *name = strrchr(path, '/');
+
+	name = name != NULL ? name + 1 : path;
+	if (strcmp(name, ".gitattributes") == 0)
+		attr_reset();
+}
+
 /* Remove what the index had at path with mode, and empty directories */
 void
 worktree_remove(const char *path, unsigned mode)
@@ -527,6 +689,7 @@ worktree_remove(const char *path, unsigned mode)
 	}
 	close(fd);
 	worktree_prune(path);
+	worktree_attr_changed(path);
 }
 
 /* Write all of data to fd or exit */
@@ -628,7 +791,8 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 	const char *base;
 	struct stat st;
 	size_t blocked, size;
-	char *content;
+	char *content, *converted;
+	enum attr_eol eol;
 	int dirfd, fd;
 
 	if (worktree_open_dirs(path, replace ? WORKTREE_REPLACE :
@@ -674,6 +838,21 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 	} else
 		content = ref_object_content(hex, &size);
 
+	/* Text gets the line endings its attributes ask for */
+	if (mode != TREE_MODE_LINK &&
+	    (eol = attr_eol(path)) != ATTR_EOL_NONE) {
+		struct attr_stats stats;
+
+		memset(&stats, 0, sizeof(stats));
+		attr_stats_add(&stats, content, size);
+		attr_stats_end(&stats);
+		if (attr_smudge_converts(eol, &stats)) {
+			converted = attr_smudge(content, size, &size);
+			free(content);
+			content = converted;
+		}
+	}
+
 	if (mode == TREE_MODE_LINK) {
 		/* A symlink's blob holds its target */
 		if (memchr(content, '\0', size) != NULL ||
@@ -702,6 +881,7 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 	}
 	free(content);
 	close(dirfd);
+	worktree_attr_changed(path);
 }
 
 /* Write the blob at path, failing if something is in the way */

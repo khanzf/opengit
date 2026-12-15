@@ -623,8 +623,8 @@ diff_file_from_worktree(struct diff_file *file, const struct diff_entry *entry,
 		return;
 	}
 
-	if (worktree_read(entry->path, DIFF_BIG_FILE,
-	    &wf) != WORKTREE_PRESENT ||
+	if (worktree_read(entry->path, DIFF_BIG_FILE, entry->leaf != NULL ?
+	    entry->leaf->sha : NULL, &wf) != WORKTREE_PRESENT ||
 	    (!S_ISREG(wf.st.st_mode) && !S_ISLNK(wf.st.st_mode))) {
 		free(wf.data);
 		return;

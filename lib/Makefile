@@ -2,9 +2,10 @@
 LIB=		ogit
 SHLIB_MAJOR=	0
 SHLIB_MINOR=	0
-SRCS=		buffering.c common.c index.c ini.c loose.c pack.c protocol.c \
+SRCS=		attr.c buffering.c common.c index.c ini.c loose.c pack.c \
+		progress.c protocol.c \
 		commit.c ref.c transport.c transport_http.c transport_ssh.c \
-		diff.c tree.c worktree.c \
+		diff.c tree.c twoway.c worktree.c \
 		zlib-handler.c
 
 .if defined(NDEBUG)

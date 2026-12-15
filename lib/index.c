@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include "common.h"
 #include "index.h"
+#include "tree.h"
 
 static void	index_calculate_tree_ext_size(struct treeleaf *treeleaf);
 
@@ -478,6 +479,28 @@ index_stat_clean(const struct dircleaf *leaf, const struct stat *st,
 	return (leaf->mtime_sec < (uint32_t)index_time->tv_sec ||
 	    (leaf->mtime_sec == (uint32_t)index_time->tv_sec &&
 	    leaf->mtime_nsec < (uint32_t)index_time->tv_nsec));
+}
+
+/*
+ * Whether the stat data says the file is the one the entry was made from.
+ * Times count to the second and dev not at all, as git is built by default.
+ */
+bool
+index_stat_match(const struct dircleaf *leaf, const struct stat *st,
+    bool filemode)
+{
+	if (leaf->mode == TREE_MODE_LINK ? !S_ISLNK(st->st_mode) :
+	    !S_ISREG(st->st_mode))
+		return (false);
+	if (filemode && leaf->mode != TREE_MODE_LINK &&
+	    ((st->st_mode & S_IXUSR) != 0) != (leaf->mode == TREE_MODE_EXEC))
+		return (false);
+	return (leaf->mtime_sec == (uint32_t)st->st_mtim.tv_sec &&
+	    leaf->ctime_sec == (uint32_t)st->st_ctim.tv_sec &&
+	    leaf->ino == (uint32_t)st->st_ino &&
+	    leaf->uid == (uint32_t)st->st_uid &&
+	    leaf->gid == (uint32_t)st->st_gid &&
+	    leaf->size == (uint32_t)st->st_size);
 }
 
 /* Fill in an entry's stat data, as git keeps it to spot changed files */

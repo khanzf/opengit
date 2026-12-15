@@ -146,6 +146,8 @@ void		index_commit(struct indextree *indextree, int fd);
 void		index_set_stat(struct dircleaf *leaf, const struct stat *st);
 bool		index_stat_clean(const struct dircleaf *leaf,
 		    const struct stat *st, const struct timespec *index_time);
+bool		index_stat_match(const struct dircleaf *leaf,
+		    const struct stat *st, bool filemode);
 void		index_free(struct indextree *indextree);
 struct dircleaf	*index_find(const struct indextree *indextree, const char *path);
 bool		index_has_unmerged(const struct indextree *indextree);

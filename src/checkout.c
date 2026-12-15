@@ -30,6 +30,7 @@
  * does. One file at a time can be restored from the index so far.
  */
 
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <getopt.h>
@@ -44,8 +45,10 @@
 #include "lib/commit.h"
 #include "lib/index.h"
 #include "lib/ini.h"
+#include "lib/progress.h"
 #include "lib/ref.h"
 #include "lib/tree.h"
+#include "lib/twoway.h"
 #include "lib/worktree.h"
 #include "checkout.h"
 
@@ -281,28 +284,6 @@ checkout_same_stat(const struct stat *before, const struct stat *after)
 }
 
 /*
- * Whether the stat data says the file is the one the entry was made from.
- * Times count to the second and dev not at all, as git is built by default.
- */
-static bool
-checkout_stat_match(const struct dircleaf *leaf, const struct stat *st,
-    bool filemode)
-{
-	if (leaf->mode == TREE_MODE_LINK ? !S_ISLNK(st->st_mode) :
-	    !S_ISREG(st->st_mode))
-		return (false);
-	if (filemode && leaf->mode != TREE_MODE_LINK &&
-	    ((st->st_mode & S_IXUSR) != 0) != (leaf->mode == TREE_MODE_EXEC))
-		return (false);
-	return (leaf->mtime_sec == (uint32_t)st->st_mtim.tv_sec &&
-	    leaf->ctime_sec == (uint32_t)st->st_ctim.tv_sec &&
-	    leaf->ino == (uint32_t)st->st_ino &&
-	    leaf->uid == (uint32_t)st->st_uid &&
-	    leaf->gid == (uint32_t)st->st_gid &&
-	    leaf->size == (uint32_t)st->st_size);
-}
-
-/*
  * Whether the work tree already has what the entry says, as git decides:
  * by stat data, and by content only when the file changed in the second the
  * index was written. With refresh, a file whose stat data differs is also
@@ -320,14 +301,15 @@ checkout_up_to_date(struct dircleaf *leaf, const struct timespec *index_time,
 		return (false);
 	if (leaf->mode == TREE_MODE_GITLINK)
 		return (S_ISDIR(st.st_mode));
-	if (checkout_stat_match(leaf, &st, filemode)) {
+	if (index_stat_match(leaf, &st, filemode)) {
 		/* Racy: changed in the second the index was written */
 		if (index_time != NULL &&
 		    leaf->mtime_sec < (uint32_t)index_time->tv_sec)
 			return (true);
 	} else if (!refresh)
 		return (false);
-	if (!worktree_matches(leaf->name, leaf->mode, leaf->sha, filemode))
+	if (!worktree_matches(leaf->name, leaf->mode, leaf->sha, leaf->size,
+	    filemode))
 		return (false);
 	/* Changed while being compared: write it again */
 	if (worktree_lstat(leaf->name, &again, &blocked) != WORKTREE_PRESENT ||
@@ -446,6 +428,23 @@ checkout_refresh(struct indextree *index, const bool *selected,
 	}
 }
 
+/* Whether core.filemode is on, refusing a bare repository */
+static bool
+checkout_work_tree(bool *filemode)
+{
+	*filemode = true;
+	for (struct section *s = sections; s != NULL; s = s->next) {
+		if (s->type == CORE && s->bare == TRUE) {
+			fprintf(stderr, "fatal: this operation must be run in "
+			    "a work tree\n");
+			return (false);
+		}
+		if (s->type == CORE && s->filemode == FALSE)
+			*filemode = false;
+	}
+	return (true);
+}
+
 /*
  * Copy one file from the index, or later from a revision into the index
  * too, to the work tree
@@ -457,7 +456,7 @@ checkout_paths(const struct checkout_args *args)
 	struct timespec index_time, *itime = NULL;
 	char prefix[PATH_MAX], path[PATH_MAX], indexpath[PATH_MAX];
 	struct stat st;
-	bool *selected, dir_only, filemode = true;
+	bool *selected, dir_only, filemode;
 	int lockfd, nupdated = 0, ret;
 
 	if (args->has_rev) {
@@ -466,15 +465,8 @@ checkout_paths(const struct checkout_args *args)
 		    "not implemented yet\n");
 		return (128);
 	}
-	for (struct section *s = sections; s != NULL; s = s->next) {
-		if (s->type == CORE && s->bare == TRUE) {
-			fprintf(stderr, "fatal: this operation must be run in "
-			    "a work tree\n");
-			return (128);
-		}
-		if (s->type == CORE && s->filemode == FALSE)
-			filemode = false;
-	}
+	if (!checkout_work_tree(&filemode))
+		return (128);
 	if (!checkout_prefix(prefix, sizeof(prefix))) {
 		fprintf(stderr, "fatal: this operation must be run in a work "
 		    "tree\n");
@@ -523,14 +515,609 @@ checkout_paths(const struct checkout_args *args)
 	return (ret);
 }
 
-/* Switch the work tree, index and HEAD to the branch or commit */
+/* What HEAD is before a switch */
+struct checkout_head {
+	bool	on_branch;		/* A symref, else detached */
+	char	ref[PATH_MAX];		/* What it points to, on a branch */
+	char	sha[HASH_SIZE + 1];
+};
+
+/* One file of a tree, for the list of local changes */
+struct checkout_item {
+	char		*path;
+	unsigned	 mode;
+	uint8_t		 sha[HASH_BIN_SIZE];
+};
+
+struct checkout_items {
+	struct checkout_item	*item;
+	size_t			 n;
+	size_t			 cap;
+};
+
+/* Refs to walk from, for the commits a detached HEAD leaves behind */
+struct checkout_refs {
+	char	**sha;
+	size_t	  n;
+};
+
+/* Print what, then sha's short ID and subject, on stderr */
+static void
+checkout_print_commit(const char *what, const char *sha)
+{
+	struct commitcontent cc;
+	char *subject;
+
+	if (!commit_read(sha, &cc)) {
+		fprintf(stderr, "%s %.*s\n", what, ref_abbrev(sha), sha);
+		return;
+	}
+	subject = commit_subject(&cc);
+	fprintf(stderr, "%s %.*s %s\n", what, ref_abbrev(sha), sha, subject);
+	free(subject);
+	free_commitcontent(&cc);
+}
+
+/* ref_foreach_cb: keep the commit each ref points at */
+static void
+checkout_add_ref(const char *name, const char *sha, void *arg)
+{
+	struct checkout_refs *refs = arg;
+	char commit[HASH_SIZE + 1];
+
+	(void)name;
+	strlcpy(commit, sha, sizeof(commit));
+	if (checkout_peel(commit) != OBJ_COMMIT)
+		return;
+	refs->sha = commit_alloc(refs->sha, refs->n + 1, sizeof(*refs->sha));
+	refs->sha[refs->n] = strdup(commit);
+	if (refs->sha[refs->n] == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	refs->n++;
+}
+
+/*
+ * Warn about commits only the detached HEAD old reached, now that HEAD is
+ * at new, as git does. Return false if there are none.
+ */
+static bool
+checkout_orphans(const char *old, const char *new)
+{
+	struct checkout_refs refs = { 0 };
+	struct commit_apart apart;
+	const char *left[1] = { old };
+	size_t shown;
+
+	ref_foreach(checkout_add_ref, &refs);
+	checkout_add_ref("HEAD", new, &refs);
+	commit_apart(left, 1, (const char *const *)refs.sha, refs.n, &apart);
+	for (size_t i = 0; i < refs.n; i++)
+		free(refs.sha[i]);
+	free(refs.sha);
+	if (apart.nlisted == 0) {
+		commit_apart_free(&apart);
+		return (false);
+	}
+
+	fprintf(stderr, "Warning: you are leaving %zu commit%s behind, not "
+	    "connected to\nany of your branches:\n\n", apart.nlisted,
+	    apart.nlisted == 1 ? "" : "s");
+	/* Four are shown, or all five rather than "1 more" */
+	shown = apart.nlisted == 5 ? 5 : MIN(apart.nlisted, 4);
+	for (size_t i = 0; i < shown; i++)
+		checkout_print_commit(" ", apart.left[i]);
+	if (shown < apart.nlisted)
+		fprintf(stderr, " ... and %zu more.\n",
+		    apart.nlisted - shown);
+	fprintf(stderr, "\nIf you want to keep %s by creating a new branch, "
+	    "this may be a good time\nto do so with:\n\n"
+	    " git branch <new-branch-name> %.*s\n\n",
+	    apart.nlisted == 1 ? "it" : "them", ref_abbrev(old), old);
+	commit_apart_free(&apart);
+	return (true);
+}
+
+static void
+checkout_items_add(struct checkout_items *items, const char *path,
+    unsigned mode, const uint8_t *sha)
+{
+	struct checkout_item *item;
+
+	if (items->n == items->cap) {
+		items->cap = items->cap > 0 ? items->cap * 2 : 256;
+		items->item = commit_alloc(items->item, items->cap,
+		    sizeof(*items->item));
+	}
+	item = &items->item[items->n++];
+	item->path = strdup(path);
+	if (item->path == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	item->mode = mode;
+	memcpy(item->sha, sha, HASH_BIN_SIZE);
+}
+
+/* Add every file of the tree sha, its paths under path, len bytes long */
+static void
+checkout_tree_items(const uint8_t *sha, char *path, size_t len,
+    struct checkout_items *items)
+{
+	struct tree tree;
+	size_t sublen;
+
+	tree_read(sha, &tree);
+	for (size_t i = 0; i < tree.n; i++) {
+		sublen = len + (len > 0) + strlen(tree.entries[i].name);
+		if (sublen >= PATH_MAX) {
+			fprintf(stderr, "fatal: path too long in tree\n");
+			exit(128);
+		}
+		snprintf(path + len, PATH_MAX - len, "%s%s", len > 0 ? "/" : "",
+		    tree.entries[i].name);
+		if (tree.entries[i].mode == TREE_MODE_DIR)
+			checkout_tree_items(tree.entries[i].sha, path, sublen,
+			    items);
+		else
+			checkout_items_add(items, path, tree.entries[i].mode,
+			    tree.entries[i].sha);
+		path[len] = '\0';
+	}
+	tree_free(&tree);
+}
+
+static int
+checkout_item_cmp(const void *first, const void *second)
+{
+	return (strcmp(((const struct checkout_item *)first)->path,
+	    ((const struct checkout_item *)second)->path));
+}
+
+/* Whether two modes are of the same type, file, symlink or submodule */
+static bool
+checkout_same_type(unsigned first, unsigned second)
+{
+	return ((first & 0170000) == (second & 0170000));
+}
+
+/*
+ * How the work tree differs from the index entry leaf: 'D' if the file is
+ * gone, 'T' if it is another type, 'M' if changed, or 0
+ */
+static char
+checkout_worktree_status(const struct dircleaf *leaf,
+    const struct timespec *index_time, bool filemode)
+{
+	struct stat st;
+	size_t blocked;
+	unsigned mode;
+
+	if (checkout_skipped(leaf))
+		return (0);
+	if (worktree_lstat(leaf->name, &st, &blocked) != WORKTREE_PRESENT)
+		return ('D');
+	if (leaf->mode == TREE_MODE_GITLINK)
+		return (S_ISDIR(st.st_mode) ? 0 : 'T');
+	if (S_ISDIR(st.st_mode))
+		return ('D');
+	mode = S_ISLNK(st.st_mode) ? TREE_MODE_LINK : TREE_MODE_FILE;
+	if (!checkout_same_type(mode, leaf->mode))
+		return ('T');
+	if (checkout_intent(leaf))
+		return (0);
+	if (index_stat_clean(leaf, &st, index_time) ||
+	    worktree_matches(leaf->name, leaf->mode, leaf->sha, leaf->size,
+	    filemode))
+		return (0);
+	return ('M');
+}
+
+static void
+checkout_print_status(char status, const char *path)
+{
+	char *quoted;
+
+	quoted = common_quote_path(path);
+	printf("%c\t%s\n", status, quoted);
+	free(quoted);
+}
+
+/*
+ * List how the index and work tree differ from the commit sha, as git does
+ * after a switch: "M", "A", "D" or "T", a tab and the path from the top.
+ * The index has no unmerged paths.
+ */
+static void
+checkout_show_changes(const char *sha, const struct indextree *index,
+    const struct timespec *index_time, bool filemode)
+{
+	struct checkout_items items = { 0 };
+	struct checkout_item *item;
+	const struct dircleaf *leaf;
+	uint8_t tree[HASH_BIN_SIZE];
+	char path[PATH_MAX] = "", status;
+	unsigned mode;
+	size_t pos = 0;
+	int next = 0, cmp;
+
+	twoway_commit_tree(sha, tree);
+	checkout_tree_items(tree, path, 0, &items);
+	qsort(items.item, items.n, sizeof(*items.item), checkout_item_cmp);
+
+	while (pos < items.n || next < index->entries) {
+		item = pos < items.n ? &items.item[pos] : NULL;
+		leaf = next < index->entries ? &index->dircleaf[next] : NULL;
+		if (item == NULL)
+			cmp = 1;
+		else if (leaf == NULL)
+			cmp = -1;
+		else
+			cmp = strcmp(item->path, leaf->name);
+		if (cmp < 0) {
+			checkout_print_status('D', item->path);
+			pos++;
+			continue;
+		}
+		next++;
+		status = checkout_worktree_status(leaf, index_time, filemode);
+		if (cmp > 0) {
+			/* Added, unless the work tree no longer has it */
+			if (status != 'D')
+				checkout_print_status('A', leaf->name);
+			continue;
+		}
+		pos++;
+		mode = twoway_index_mode(leaf);
+		if (status == 0 && !checkout_same_type(item->mode, mode))
+			status = 'T';
+		else if (status == 0 && (item->mode != mode ||
+		    memcmp(item->sha, leaf->sha, HASH_BIN_SIZE) != 0))
+			status = 'M';
+		if (status != 0)
+			checkout_print_status(status, leaf->name);
+	}
+
+	for (size_t i = 0; i < items.n; i++)
+		free(items.item[i].path);
+	free(items.item);
+}
+
+/*
+ * Map ref through a fetch refspec, its source and destination patterns with
+ * one '*' each, into out. Return false if it does not match.
+ */
+static bool
+checkout_map_refspec(const char *refspec, const char *ref, char *out,
+    size_t size)
+{
+	const char *colon, *srcstar, *dststar;
+	size_t srclen, prefix, suffix, reflen = strlen(ref);
+
+	if (refspec[0] == '+')
+		refspec++;
+	colon = strchr(refspec, ':');
+	if (colon == NULL)
+		return (false);
+	srclen = colon - refspec;
+	srcstar = memchr(refspec, '*', srclen);
+	dststar = strchr(colon + 1, '*');
+	if (srcstar == NULL || dststar == NULL) {
+		if (srcstar != NULL || dststar != NULL || srclen != reflen ||
+		    strncmp(refspec, ref, srclen) != 0)
+			return (false);
+		return (strlcpy(out, colon + 1, size) < size);
+	}
+	prefix = srcstar - refspec;
+	suffix = srclen - prefix - 1;
+	if (reflen < prefix + suffix || strncmp(ref, refspec, prefix) != 0 ||
+	    strncmp(ref + reflen - suffix, srcstar + 1, suffix) != 0)
+		return (false);
+	return ((size_t)snprintf(out, size, "%.*s%.*s%s",
+	    (int)(dststar - colon - 1), colon + 1,
+	    (int)(reflen - prefix - suffix), ref + prefix, dststar + 1) < size);
+}
+
+/* The ref the branch's upstream is fetched into. Return false if none */
+static bool
+checkout_upstream(const char *branch, char *upstream, size_t size)
+{
+	const struct section *found = NULL;
+
+	for (struct section *s = sections; s != NULL; s = s->next)
+		if (s->type == BRANCH && s->repo_name != NULL &&
+		    strcmp(s->repo_name, branch) == 0)
+			found = s;
+	if (found == NULL || found->remote == NULL || found->merge == NULL)
+		return (false);
+	if (strcmp(found->remote, ".") == 0)
+		return (strlcpy(upstream, found->merge, size) < size);
+	for (struct section *s = sections; s != NULL; s = s->next)
+		if (s->type == REMOTE && s->repo_name != NULL &&
+		    s->fetch != NULL && strcmp(s->repo_name,
+		    found->remote) == 0 && checkout_map_refspec(s->fetch,
+		    found->merge, upstream, size))
+			return (true);
+	return (false);
+}
+
+/* Say how the branch, a name under refs/heads, compares with its upstream */
+static void
+checkout_tracking(const char *branch)
+{
+	char upstream[PATH_MAX], ref[PATH_MAX], mine[HASH_SIZE + 1];
+	char theirs[HASH_SIZE + 1];
+	const char *left[1] = { mine }, *right[1] = { theirs };
+	const char *shown;
+	struct commit_apart apart;
+
+	if (!checkout_upstream(branch, upstream, sizeof(upstream)))
+		return;
+	shown = upstream;
+	if (strncmp(shown, "refs/remotes/", 13) == 0)
+		shown += 13;
+	else if (strncmp(shown, "refs/heads/", 11) == 0)
+		shown += 11;
+	if (!ref_read(upstream, theirs)) {
+		printf("Your branch is based on '%s', but the upstream is "
+		    "gone.\n  (use \"git branch --unset-upstream\" to fixup)\n",
+		    shown);
+		return;
+	}
+	snprintf(ref, sizeof(ref), "refs/heads/%s", branch);
+	if (!ref_read(ref, mine))
+		return;
+	commit_apart(left, 1, right, 1, &apart);
+	if (apart.nleft == 0 && apart.nright == 0)
+		printf("Your branch is up to date with '%s'.\n", shown);
+	else if (apart.nright == 0)
+		printf("Your branch is ahead of '%s' by %zu commit%s.\n"
+		    "  (use \"git push\" to publish your local commits)\n",
+		    shown, apart.nleft, apart.nleft == 1 ? "" : "s");
+	else if (apart.nleft == 0)
+		printf("Your branch is behind '%s' by %zu commit%s, and can be "
+		    "fast-forwarded.\n"
+		    "  (use \"git pull\" to update your local branch)\n",
+		    shown, apart.nright, apart.nright == 1 ? "" : "s");
+	else
+		printf("Your branch and '%s' have diverged,\n"
+		    "and have %zu and %zu different commits each, "
+		    "respectively.\n"
+		    "  (use \"git pull\" if you want to integrate the remote "
+		    "branch with yours)\n", shown, apart.nleft, apart.nright);
+	commit_apart_free(&apart);
+}
+
+/* Read HEAD. Return false if its branch has no commit yet */
+static bool
+checkout_read_head(struct checkout_head *head)
+{
+	memset(head, 0, sizeof(*head));
+	head->on_branch = ref_read_symref("HEAD", head->ref,
+	    sizeof(head->ref));
+	return (ref_read("HEAD", head->sha));
+}
+
+/* The time the index was last written, NULL if it is not there */
+static struct timespec *
+checkout_index_time(struct timespec *when)
+{
+	char indexpath[PATH_MAX];
+	struct stat st;
+
+	snprintf(indexpath, sizeof(indexpath), "%s/index", dotgitpath);
+	if (stat(indexpath, &st) != 0)
+		return (NULL);
+	*when = st.st_mtim;
+	return (when);
+}
+
+/* Refuse an index with unmerged paths, listing them as git does */
+static bool
+checkout_index_resolved(void)
+{
+	struct indextree index;
+	const struct dircleaf *leaf;
+	bool resolved = true;
+
+	index_load(&index);
+	for (int i = 0; i < index.entries; i++) {
+		leaf = &index.dircleaf[i];
+		if (INDEX_STAGE(leaf) == 0 || (i > 0 &&
+		    strcmp(leaf[-1].name, leaf->name) == 0))
+			continue;
+		printf("%s: needs merge\n", leaf->name);
+		resolved = false;
+	}
+	index_free(&index);
+	if (!resolved)
+		fprintf(stderr, "error: you need to resolve your current "
+		    "index first\n");
+	return (resolved);
+}
+
+/*
+ * What git says when staying where HEAD is, with no branch or "HEAD": the
+ * local changes, and how the branch compares with its upstream
+ */
+static int
+checkout_report(void)
+{
+	struct checkout_head head;
+	struct indextree index;
+	struct timespec index_time, *itime;
+	bool filemode;
+
+	if (!checkout_work_tree(&filemode))
+		return (128);
+	if (!checkout_read_head(&head))
+		return (0);
+	if (!checkout_index_resolved())
+		return (1);
+	itime = checkout_index_time(&index_time);
+	index_load(&index);
+	checkout_show_changes(head.sha, &index, itime, filemode);
+	index_free(&index);
+	if (head.on_branch && strncmp(head.ref, "refs/heads/", 11) == 0)
+		checkout_tracking(head.ref + 11);
+	return (0);
+}
+
+/* Point HEAD at the branch ref, or at sha if ref is NULL */
+static bool
+checkout_update_head(const struct checkout_head *old, const char *ref,
+    const char *sha)
+{
+	char now[HASH_SIZE + 1];
+
+	/* Nothing else may have moved HEAD meanwhile */
+	if (!ref_read("HEAD", now) || strcmp(now, old->sha) != 0) {
+		fprintf(stderr, "fatal: HEAD changed during the checkout\n");
+		return (false);
+	}
+	if (ref != NULL ? !ref_write_symref("HEAD", ref) :
+	    !ref_write("HEAD", sha)) {
+		fprintf(stderr, "fatal: unable to update HEAD\n");
+		return (false);
+	}
+	return (true);
+}
+
+/* Print what git does once HEAD moved from old to the branch ref or sha */
+static void
+checkout_print_switch(const struct checkout_head *old, const char *ref,
+    const char *sha, const char *name)
+{
+	if (!old->on_branch && strcmp(old->sha, sha) != 0 &&
+	    !checkout_orphans(old->sha, sha))
+		checkout_print_commit("Previous HEAD position was", old->sha);
+	if (ref != NULL) {
+		if (old->on_branch && strcmp(old->ref, ref) == 0)
+			fprintf(stderr, "Already on '%s'\n", ref + 11);
+		else
+			fprintf(stderr, "Switched to branch '%s'\n", ref + 11);
+		return;
+	}
+	if (old->on_branch)
+		fprintf(stderr, "Note: switching to '%s'.\n\n"
+		    "You are in 'detached HEAD' state. You can look around, "
+		    "make experimental\n"
+		    "changes and commit them, and you can discard any commits "
+		    "you make in this\n"
+		    "state without impacting any branches by switching back to "
+		    "a branch.\n\n"
+		    "If you want to create a new branch to retain commits you "
+		    "create, you may\n"
+		    "do so (now or later) by using -c with the switch command. "
+		    "Example:\n\n"
+		    "  git switch -c <new-branch-name>\n\n"
+		    "Or undo this operation with:\n\n"
+		    "  git switch -\n\n"
+		    "Turn off this advice by setting config variable "
+		    "advice.detachedHead to false\n\n", name);
+	checkout_print_commit("HEAD is now at", sha);
+}
+
+/*
+ * Switch the work tree, index and HEAD to the branch named in args, or
+ * detach HEAD at the commit, as git does
+ */
 static int
 checkout_switch(const struct checkout_args *args)
 {
-	/* TODO: two-way switch as merge does, then point HEAD */
-	(void)args;
-	fprintf(stderr, "fatal: switching branches is not implemented yet\n");
-	return (128);
+	const struct twoway_words words = { "checkout", "switch branches" };
+	struct checkout_head old;
+	struct twoway tw;
+	struct timespec index_time, *itime;
+	char ref[PATH_MAX], sha[HASH_SIZE + 1];
+	const char *branch = NULL;
+	struct dircleaf *leaf;
+	struct progress *meter;
+	bool *written, filemode;
+	int lockfd;
+
+	/* "HEAD" stays where it is, as no revision at all does */
+	if (strcmp(args->name, "HEAD") == 0)
+		return (checkout_report());
+	if (!checkout_work_tree(&filemode))
+		return (128);
+
+	/* A branch by that name wins over any other meaning */
+	if ((size_t)snprintf(ref, sizeof(ref), "refs/heads/%s", args->name) <
+	    sizeof(ref) && common_ref_name_valid(ref) && ref_read(ref, sha)) {
+		if (checkout_peel(sha) != OBJ_COMMIT) {
+			fprintf(stderr, "fatal: Cannot switch branch to a "
+			    "non-commit '%s'\n", args->name);
+			return (128);
+		}
+		branch = ref;
+	} else {
+		strlcpy(sha, args->rev, sizeof(sha));
+		if (ref_object_type(sha) != OBJ_COMMIT) {
+			fprintf(stderr, "fatal: Cannot switch branch to a "
+			    "non-commit '%s'\n", args->name);
+			return (128);
+		}
+	}
+
+	if (!checkout_read_head(&old)) {
+		fprintf(stderr, "fatal: switching from a branch with no "
+		    "commits is not supported yet\n");
+		return (128);
+	}
+
+	/* Held from the checks until the new index is in place */
+	lockfd = index_lock(true);
+	if (lockfd == -1)
+		return (128);
+	if (!checkout_index_resolved()) {
+		index_unlock(lockfd);
+		return (1);
+	}
+	itime = checkout_index_time(&index_time);
+	if (!twoway_check(&tw, old.sha, sha, &words)) {
+		twoway_free(&tw);
+		index_unlock(lockfd);
+		return (1);
+	}
+	if (tw.sparse) {
+		fprintf(stderr, "fatal: switching branches in a sparse "
+		    "checkout is not supported yet\n");
+		twoway_free(&tw);
+		index_unlock(lockfd);
+		return (128);
+	}
+	/* git shows how far it got on a terminal */
+	meter = isatty(STDERR_FILENO) ? progress_new("Updating files") : NULL;
+	twoway_apply(&tw, meter);
+	progress_free(meter);
+
+	/* What was just written has fresh stat data, the rest is refreshed */
+	written = calloc(tw.index.entries + 1, sizeof(*written));
+	if (written == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	for (size_t i = 0; i < tw.nchange; i++)
+		if (tw.change[i].action == TWOWAY_WRITE &&
+		    (leaf = index_find(&tw.index, tw.change[i].path)) != NULL)
+			written[leaf - tw.index.dircleaf] = true;
+	checkout_refresh(&tw.index, written, itime, filemode);
+	free(written);
+	index_commit(&tw.index, lockfd);
+
+	if (!checkout_update_head(&old, branch, sha)) {
+		twoway_free(&tw);
+		return (128);
+	}
+	checkout_print_switch(&old, branch, sha, args->name);
+	itime = checkout_index_time(&index_time);
+	checkout_show_changes(sha, &tw.index, itime, filemode);
+	twoway_free(&tw);
+	if (branch != NULL)
+		checkout_tracking(branch + 11);
+	return (0);
 }
 
 /*
@@ -637,6 +1224,5 @@ checkout_main(int argc, char *argv[])
 		return (checkout_paths(&args));
 	if (args.has_rev)
 		return (checkout_switch(&args));
-	/* TODO: git reports how the branch compares with its upstream */
-	return (0);
+	return (checkout_report());
 }

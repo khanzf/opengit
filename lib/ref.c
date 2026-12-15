@@ -47,6 +47,7 @@
 
 #include "zlib-handler.h"
 #include "common.h"
+#include "commit.h"
 #include "loose.h"
 #include "pack.h"
 #include "ref.h"
@@ -428,54 +429,21 @@ ref_short_date(time_t when, const char *tz, char *buf, size_t bufsize)
 		buf[0] = '\0';
 }
 
-/* Whether a message line holds only whitespace */
-static bool
-ref_blank(const char *str)
-{
-	for (; *str != '\0'; str++)
-		if (!isspace((unsigned char)*str))
-			return (false);
-	return (true);
-}
-
 /* A commit's hint: "commit <author date> - <subject>", as git prints it */
 static char *
 ref_describe_commit(char *hex)
 {
 	struct commitcontent cc;
-	char date[32], *content, *desc, *subject = NULL, *grown;
-	const char *line;
-	size_t size, slen = 0, len;
-	int i = 0;
+	char date[32], *content, *desc, *subject;
+	size_t size;
 
 	content = ref_object_content(hex, &size);
 	parse_commitcontent(&cc, content, size);
 	free(content);
 
-	/* The subject is the first paragraph, its lines joined by spaces */
-	while (i < cc.lines && ref_blank(cc.message[i]))
-		i++;
-	for (; i < cc.lines && !ref_blank(cc.message[i]); i++) {
-		line = cc.message[i];
-		len = strlen(line);
-		while (len > 0 && isspace((unsigned char)line[len - 1]))
-			len--;
-		grown = realloc(subject, slen + len + 2);
-		if (grown == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
-		subject = grown;
-		if (slen > 0)
-			subject[slen++] = ' ';
-		memcpy(subject + slen, line, len);
-		slen += len;
-		subject[slen] = '\0';
-	}
-
+	subject = commit_subject(&cc);
 	ref_short_date(cc.author_time, cc.author_tz, date, sizeof(date));
-	if (asprintf(&desc, "commit %s - %s", date,
-	    subject != NULL ? subject : "") == -1) {
+	if (asprintf(&desc, "commit %s - %s", date, subject) == -1) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
