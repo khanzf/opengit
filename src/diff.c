@@ -565,30 +565,6 @@ diff_index_collect(const struct indextree *index, struct diff_list *list)
 	}
 }
 
-/*
- * Whether the stat data the index keeps says the file is unchanged. A file
- * changed in the same instant the index was written cannot be trusted.
- */
-static bool
-diff_stat_clean(const struct dircleaf *leaf, const struct stat *st,
-    const struct diff_opts *opts)
-{
-	if (leaf->mtime_sec != (uint32_t)st->st_mtim.tv_sec ||
-	    leaf->mtime_nsec != (uint32_t)st->st_mtim.tv_nsec ||
-	    leaf->ctime_sec != (uint32_t)st->st_ctim.tv_sec ||
-	    leaf->ctime_nsec != (uint32_t)st->st_ctim.tv_nsec ||
-	    leaf->ino != (uint32_t)st->st_ino ||
-	    leaf->uid != (uint32_t)st->st_uid ||
-	    leaf->gid != (uint32_t)st->st_gid ||
-	    leaf->size != (uint32_t)st->st_size)
-		return (false);
-	if (!opts->index_time_known)
-		return (false);
-	return (leaf->mtime_sec < (uint32_t)opts->index_time.tv_sec ||
-	    (leaf->mtime_sec == (uint32_t)opts->index_time.tv_sec &&
-	    leaf->mtime_nsec < (uint32_t)opts->index_time.tv_nsec));
-}
-
 /* Set file to the index's or a tree's version of entry */
 static void
 diff_file_from_entry(struct diff_file *file, const struct diff_entry *entry)
@@ -641,7 +617,8 @@ diff_file_from_worktree(struct diff_file *file, const struct diff_entry *entry,
 		return;
 	mode = diff_worktree_mode(&st, entry, opts);
 	if (!entry->unmerged && !entry->intent && mode == entry->mode &&
-	    diff_stat_clean(entry->leaf, &st, opts)) {
+	    index_stat_clean(entry->leaf, &st,
+	    opts->index_time_known ? &opts->index_time : NULL)) {
 		diff_file_from_entry(file, entry);
 		return;
 	}

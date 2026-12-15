@@ -140,10 +140,12 @@ struct indexpath {
 };
 
 void		index_load(struct indextree *indextree);
-int		index_lock(void);
+int		index_lock(bool fatal);
 void		index_unlock(int fd);
 void		index_commit(struct indextree *indextree, int fd);
 void		index_set_stat(struct dircleaf *leaf, const struct stat *st);
+bool		index_stat_clean(const struct dircleaf *leaf,
+		    const struct stat *st, const struct timespec *index_time);
 void		index_free(struct indextree *indextree);
 struct dircleaf	*index_find(const struct indextree *indextree, const char *path);
 bool		index_has_unmerged(const struct indextree *indextree);

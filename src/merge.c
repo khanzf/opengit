@@ -548,7 +548,7 @@ merge_fast_forward(const char *head, const char *sha,
 	printf("Updating %.*s..%.*s\n", ref_abbrev(head), head,
 	    ref_abbrev(sha), sha);
 	/* Held from the checks until the new index is in place */
-	lockfd = index_lock();
+	lockfd = index_lock(false);
 	if (lockfd == -1)
 		return (1);
 	memset(&chk, 0, sizeof(chk));

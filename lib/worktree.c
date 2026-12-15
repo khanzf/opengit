@@ -49,6 +49,19 @@
 #include "tree.h"
 #include "worktree.h"
 
+/* The blob of an empty file, which git never needs to have stored */
+#define WORKTREE_EMPTY_BLOB	"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+/* A directory this deep is not removed */
+#define WORKTREE_MAX_DEPTH	1024
+
+/* How worktree_open_dirs treats the directories leading to a path */
+enum worktree_how {
+	WORKTREE_EXISTING,	/* Only open them */
+	WORKTREE_CREATE,	/* Make those that are missing */
+	WORKTREE_REPLACE	/* Also replace a file or symlink in the way */
+};
+
 /* The work tree's root, dotgitpath without its "/.git" */
 const char *
 worktree_root(void)
@@ -78,10 +91,10 @@ worktree_fail(const char *path)
 /*
  * Open the directory path is in, one real directory at a time, and point
  * *base at its last part. *blocked is the length of a leading part that is
- * a file or a symlink. With create make the directories that are missing.
+ * a file or a symlink. how says what to change on the way.
  */
 static enum worktree_state
-worktree_open_dirs(const char *path, bool create, int *dirfd,
+worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
     const char **base, size_t *blocked)
 {
 	char part[PATH_MAX];
@@ -100,9 +113,22 @@ worktree_open_dirs(const char *path, bool create, int *dirfd,
 		part[slash - p] = '\0';
 		next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
 		    O_CLOEXEC);
-		if (next == -1 && errno == ENOENT && create) {
+		if (next == -1 && errno == ENOENT && how != WORKTREE_EXISTING) {
 			if (mkdirat(fd, part, 0777) != 0 && errno != EEXIST)
 				worktree_fail(path);
+			next = openat(fd, part, O_RDONLY | O_DIRECTORY |
+			    O_NOFOLLOW | O_CLOEXEC);
+		}
+		/* Not a directory: unlinking removes a symlink, not its target */
+		if (next == -1 && how == WORKTREE_REPLACE && (errno == ENOTDIR ||
+		    errno == ELOOP || errno == EMLINK)) {
+			if (unlinkat(fd, part, 0) != 0 ||
+			    mkdirat(fd, part, 0777) != 0) {
+				fprintf(stderr, "fatal: unable to create %s: "
+				    "%s\n", common_quote_path(path),
+				    strerror(errno));
+				exit(128);
+			}
 			next = openat(fd, part, O_RDONLY | O_DIRECTORY |
 			    O_NOFOLLOW | O_CLOEXEC);
 		}
@@ -129,7 +155,8 @@ static enum worktree_state
 worktree_open_parent(const char *path, int *dirfd, const char **base,
     size_t *blocked)
 {
-	return (worktree_open_dirs(path, false, dirfd, base, blocked));
+	return (worktree_open_dirs(path, WORKTREE_EXISTING, dirfd, base,
+	    blocked));
 }
 
 /* lstat(2) path in the work tree, without following a symlink in it */
@@ -524,11 +551,78 @@ worktree_write_all(int fd, const char *data, size_t len, const char *path)
 }
 
 /*
- * Put the blob sha at path with mode, as git checks out a file: remove
- * what is there, then create the new one. Never follow a symlink.
+ * Remove the directory name in dirfd and all in it, without following a
+ * symlink. path names it for messages.
  */
-void
-worktree_write(const char *path, unsigned mode, const uint8_t *sha)
+static void
+worktree_remove_tree(int dirfd, const char *name, const char *path,
+    int depth)
+{
+	struct dirent *ent;
+	struct stat st;
+	bool removed;
+	DIR *dirp;
+	int fd;
+
+	if (depth >= WORKTREE_MAX_DEPTH) {
+		fprintf(stderr, "fatal: unable to remove %s: too deep\n",
+		    common_quote_path(path));
+		exit(128);
+	}
+	fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+	    O_CLOEXEC);
+	if (fd == -1 || (dirp = fdopendir(fd)) == NULL) {
+		fprintf(stderr, "fatal: unable to remove %s: %s\n",
+		    common_quote_path(path), strerror(errno));
+		exit(128);
+	}
+	/* Removing while reading can skip names, so read until none are left */
+	do {
+		removed = false;
+		rewinddir(dirp);
+		while ((ent = readdir(dirp)) != NULL) {
+			if (strcmp(ent->d_name, ".") == 0 ||
+			    strcmp(ent->d_name, "..") == 0)
+				continue;
+			if (fstatat(fd, ent->d_name, &st,
+			    AT_SYMLINK_NOFOLLOW) != 0) {
+				if (errno == ENOENT)
+					continue;
+				fprintf(stderr, "fatal: unable to remove %s: "
+				    "%s\n", common_quote_path(path),
+				    strerror(errno));
+				exit(128);
+			}
+			if (S_ISDIR(st.st_mode))
+				worktree_remove_tree(fd, ent->d_name, path,
+				    depth + 1);
+			else if (unlinkat(fd, ent->d_name, 0) != 0 &&
+			    errno != ENOENT) {
+				fprintf(stderr, "fatal: unable to remove %s: "
+				    "%s\n", common_quote_path(path),
+				    strerror(errno));
+				exit(128);
+			}
+			removed = true;
+		}
+	} while (removed);
+	closedir(dirp);
+	if (unlinkat(dirfd, name, AT_REMOVEDIR) != 0) {
+		fprintf(stderr, "fatal: unable to remove %s: %s\n",
+		    common_quote_path(path), strerror(errno));
+		exit(128);
+	}
+}
+
+/*
+ * Put the blob sha at path with mode, as git checks out a file: remove
+ * what is there, then create the new one. Never follow a symlink. With
+ * replace, a file or symlink where a directory belongs, and a directory
+ * with all in it where path belongs, are removed too.
+ */
+static void
+worktree_put(const char *path, unsigned mode, const uint8_t *sha,
+    bool replace)
 {
 	char hex[HASH_SIZE + 1];
 	const char *base;
@@ -537,14 +631,16 @@ worktree_write(const char *path, unsigned mode, const uint8_t *sha)
 	char *content;
 	int dirfd, fd;
 
-	if (worktree_open_dirs(path, true, &dirfd, &base, &blocked) !=
-	    WORKTREE_PRESENT) {
+	if (worktree_open_dirs(path, replace ? WORKTREE_REPLACE :
+	    WORKTREE_CREATE, &dirfd, &base, &blocked) != WORKTREE_PRESENT) {
 		fprintf(stderr, "fatal: unable to create %s: a leading path is "
 		    "not a directory\n", common_quote_path(path));
 		exit(128);
 	}
 	if (fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-		if (unlinkat(dirfd, base, S_ISDIR(st.st_mode) ?
+		if (replace && S_ISDIR(st.st_mode))
+			worktree_remove_tree(dirfd, base, path, 0);
+		else if (unlinkat(dirfd, base, S_ISDIR(st.st_mode) ?
 		    AT_REMOVEDIR : 0) != 0) {
 			fprintf(stderr, "fatal: unable to remove %s: %s\n",
 			    common_quote_path(path), strerror(errno));
@@ -563,12 +659,20 @@ worktree_write(const char *path, unsigned mode, const uint8_t *sha)
 
 	sha_bin_to_str((uint8_t *)sha, hex);
 	hex[HASH_SIZE] = '\0';
-	if (!ref_object_exists(hex) || ref_object_type(hex) != OBJ_BLOB) {
+	if (strcmp(hex, WORKTREE_EMPTY_BLOB) == 0) {
+		content = strdup("");
+		size = 0;
+		if (content == NULL) {
+			fprintf(stderr, "fatal: out of memory\n");
+			exit(128);
+		}
+	} else if (!ref_object_exists(hex) ||
+	    ref_object_type(hex) != OBJ_BLOB) {
 		fprintf(stderr, "fatal: unable to read blob %s for %s\n", hex,
 		    common_quote_path(path));
 		exit(128);
-	}
-	content = ref_object_content(hex, &size);
+	} else
+		content = ref_object_content(hex, &size);
 
 	if (mode == TREE_MODE_LINK) {
 		/* A symlink's blob holds its target */
@@ -598,4 +702,18 @@ worktree_write(const char *path, unsigned mode, const uint8_t *sha)
 	}
 	free(content);
 	close(dirfd);
+}
+
+/* Write the blob at path, failing if something is in the way */
+void
+worktree_write(const char *path, unsigned mode, const uint8_t *sha)
+{
+	worktree_put(path, mode, sha, false);
+}
+
+/* Write the blob at path as git checkout does, replacing what is in the way */
+void
+worktree_checkout(const char *path, unsigned mode, const uint8_t *sha)
+{
+	worktree_put(path, mode, sha, true);
 }

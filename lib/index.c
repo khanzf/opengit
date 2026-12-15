@@ -393,12 +393,14 @@ index_lock_cleanup(void)
 
 /*
  * Take .git/index.lock, as git does before it changes the index or the
- * work tree. Print git's error and return -1 if it is held.
+ * work tree. Print git's error, as fatal or not, and return -1 if it is
+ * held.
  */
 int
-index_lock(void)
+index_lock(bool fatal)
 {
 	static bool registered;
+	const char *level = fatal ? "fatal" : "error";
 	char path[PATH_MAX];
 	int fd;
 
@@ -407,13 +409,13 @@ index_lock(void)
 	    0666);
 	if (fd == -1) {
 		if (errno == EEXIST)
-			fprintf(stderr, "error: Unable to create '%s': File "
+			fprintf(stderr, "%s: Unable to create '%s': File "
 			    "exists.\n\nAnother git process seems to be "
 			    "running in this repository, or the lock file may "
-			    "be stale\n", path);
+			    "be stale\n", level, path);
 		else
-			fprintf(stderr, "error: Unable to create '%s': %s\n",
-			    path, strerror(errno));
+			fprintf(stderr, "%s: Unable to create '%s': %s\n",
+			    level, path, strerror(errno));
 		return (-1);
 	}
 	strlcpy(index_lock_path, path, sizeof(index_lock_path));
@@ -451,6 +453,31 @@ index_commit(struct indextree *indextree, int fd)
 		exit(128);
 	}
 	index_lock_path[0] = '\0';
+}
+
+/*
+ * Whether the stat data the index keeps says the file is unchanged. A file
+ * changed in the same instant the index was written, at index_time, cannot
+ * be trusted. Without index_time nothing can.
+ */
+bool
+index_stat_clean(const struct dircleaf *leaf, const struct stat *st,
+    const struct timespec *index_time)
+{
+	if (leaf->mtime_sec != (uint32_t)st->st_mtim.tv_sec ||
+	    leaf->mtime_nsec != (uint32_t)st->st_mtim.tv_nsec ||
+	    leaf->ctime_sec != (uint32_t)st->st_ctim.tv_sec ||
+	    leaf->ctime_nsec != (uint32_t)st->st_ctim.tv_nsec ||
+	    leaf->ino != (uint32_t)st->st_ino ||
+	    leaf->uid != (uint32_t)st->st_uid ||
+	    leaf->gid != (uint32_t)st->st_gid ||
+	    leaf->size != (uint32_t)st->st_size)
+		return (false);
+	if (index_time == NULL)
+		return (false);
+	return (leaf->mtime_sec < (uint32_t)index_time->tv_sec ||
+	    (leaf->mtime_sec == (uint32_t)index_time->tv_sec &&
+	    leaf->mtime_nsec < (uint32_t)index_time->tv_nsec));
 }
 
 /* Fill in an entry's stat data, as git keeps it to spot changed files */

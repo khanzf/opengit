@@ -62,5 +62,7 @@ bool			 worktree_has_untracked(const char *path,
 void			 worktree_remove(const char *path, unsigned mode);
 void			 worktree_write(const char *path, unsigned mode,
 			    const uint8_t *sha);
+void			 worktree_checkout(const char *path, unsigned mode,
+			    const uint8_t *sha);
 
 #endif
