@@ -1,7 +1,8 @@
 # Protocol capabilities
 
 OpenGit speaks git's protocol **version 0**, the original protocol. It does not
-ask for version 1 or 2. It only clones, so push capabilities do not apply.
+ask for version 1 or 2. It clones and fetches but has no push, so push
+capabilities do not apply.
 
 OpenGit reads the capabilities the server offers but does not check them yet:
 it requests the ones it uses whether or not the server offers them.
@@ -10,10 +11,10 @@ it requests the ones it uses whether or not the server offers them.
 
 | Capability | Supported | Notes |
 |---|---|---|
-| `multi_ack` | No | Not needed: a clone sends no `have` lines |
-| `multi_ack_detailed` | Requested | Not used, for the same reason |
-| `no-done` | Requested | Not used, OpenGit sends `done` right away |
-| `thin-pack` | No | Not requested. A clone has no objects for a thin pack to rely on |
+| `multi_ack` | No | `multi_ack_detailed` is used instead |
+| `multi_ack_detailed` | Yes | Fetch sends its `have` lines at once, then reads the `ACK`s |
+| `no-done` | Requested | Not used, OpenGit sends `done` after its `have` lines |
+| `thin-pack` | No | Not requested, so a pack holds every delta's base |
 | `side-band` | No | No fallback if the server lacks `side-band-64k` |
 | `side-band-64k` | Yes | Pack data, progress and errors |
 | `ofs-delta` | Yes | `REF_DELTA` packs are read too |
@@ -24,7 +25,7 @@ it requests the ones it uses whether or not the server offers them.
 | `deepen-not` | Requested | Not used, no `--shallow-exclude` |
 | `deepen-relative` | No | |
 | `no-progress` | No | Progress is always requested (see #22) |
-| `include-tag` | No | Not needed: every tag is wanted by name |
+| `include-tag` | Yes | Fetch stores new tags that point into the pack |
 | `allow-tip-sha1-in-want` | No | |
 | `allow-reachable-sha1-in-want` | No | |
 | `filter` | No | No partial clone |
