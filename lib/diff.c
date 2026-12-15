@@ -843,6 +843,11 @@ diff_texts(struct diff_result *res, const char *oldtext, size_t oldlen,
 	long lim, i, total;
 
 	memset(res, 0, sizeof(*res));
+	/* An absent text is an empty one */
+	if (oldtext == NULL || oldlen == 0)
+		oldtext = "";
+	if (newtext == NULL || newlen == 0)
+		newtext = "";
 	diff_split_lines(&res->old, oldtext, oldlen);
 	diff_split_lines(&res->new, newtext, newlen);
 
@@ -904,4 +909,125 @@ diff_free(struct diff_result *res)
 	diff_side_free(&res->old);
 	diff_side_free(&res->new);
 	memset(res, 0, sizeof(*res));
+}
+
+/*
+ * The line git shows after @@ if line is one: one starting with a letter,
+ * '_' or '$', cut to DIFF_FUNC_MAX bytes and stripped of trailing spaces
+ */
+static bool
+diff_func_line(const struct diff_side *side, long line, struct diff_hunk *hunk)
+{
+	const char *text = side->data + side->off[line];
+	size_t len = side->len[line];
+
+	if (len == 0 || !((text[0] >= 'a' && text[0] <= 'z') ||
+	    (text[0] >= 'A' && text[0] <= 'Z') || text[0] == '_' ||
+	    text[0] == '$'))
+		return (false);
+	if (len > DIFF_FUNC_MAX)
+		len = DIFF_FUNC_MAX;
+	while (len > 0 && (text[len - 1] == ' ' || text[len - 1] == '\t' ||
+	    text[len - 1] == '\n' || text[len - 1] == '\r'))
+		len--;
+	hunk->func = text;
+	hunk->funclen = len;
+	return (true);
+}
+
+/*
+ * Group the changes into hunks with context lines around them, as git does:
+ * changes closer than twice the context share a hunk. The caller frees
+ * hunks. Return how many there are.
+ */
+size_t
+diff_hunks(const struct diff_result *res, long context,
+    struct diff_hunk **hunks)
+{
+	const struct diff_side *old = &res->old, *new = &res->new;
+	struct diff_hunk *out = NULL, *hunk;
+	size_t nhunks = 0, cap = 0;
+	long i = 0, j = 0, end1 = 0, end2 = 0, lctx, searched = -1;
+	const char *func = NULL;
+	size_t funclen = 0;
+	bool open = false;
+
+	/* More context than lines changes nothing, and cannot overflow */
+	if (context < 0)
+		context = 0;
+	if (context > old->nlines + new->nlines)
+		context = old->nlines + new->nlines;
+
+	while (i < old->nlines || j < new->nlines) {
+		if (!old->changed[i] && !new->changed[j]) {
+			if (i >= old->nlines || j >= new->nlines)
+				diff_bug("unchanged lines run out unevenly");
+			i++;
+			j++;
+			continue;
+		}
+
+		/* Join the open hunk if close enough, else start one */
+		if (!open || i - end1 > 2 * context) {
+			if (nhunks == cap) {
+				cap = cap == 0 ? 16 : cap * 2;
+				out = reallocarray(out, cap, sizeof(*out));
+				if (out == NULL) {
+					fprintf(stderr, "Unable to allocate "
+					    "memory\n");
+					exit(ENOMEM);
+				}
+			}
+			hunk = &out[nhunks++];
+			hunk->old_start = i - context > 0 ? i - context : 0;
+			hunk->new_start = j - context > 0 ? j - context : 0;
+
+			/* The nearest line above, past the last search */
+			for (long l = hunk->old_start - 1; l > searched; l--)
+				if (diff_func_line(old, l, hunk)) {
+					func = hunk->func;
+					funclen = hunk->funclen;
+					break;
+				}
+			if (hunk->old_start - 1 > searched)
+				searched = hunk->old_start - 1;
+			hunk->func = func;
+			hunk->funclen = funclen;
+			open = true;
+		}
+		while (i < old->nlines && old->changed[i])
+			i++;
+		while (j < new->nlines && new->changed[j])
+			j++;
+		end1 = i;
+		end2 = j;
+
+		/* Context after, as far as the shorter text allows */
+		lctx = context;
+		if (lctx > old->nlines - end1)
+			lctx = old->nlines - end1;
+		if (lctx > new->nlines - end2)
+			lctx = new->nlines - end2;
+		hunk->old_count = end1 + lctx - hunk->old_start;
+		hunk->new_count = end2 + lctx - hunk->new_start;
+	}
+	*hunks = out;
+	return (nhunks);
+}
+
+/* The text of a line and its length. Return whether it ends with a newline */
+bool
+diff_line(const struct diff_side *side, long line, const char **text,
+    size_t *len)
+{
+	*text = side->data + side->off[line];
+	*len = side->len[line];
+	return (*len > 0 && (*text)[*len - 1] == '\n');
+}
+
+/* Whether git calls the text binary: a NUL in its first bytes */
+bool
+diff_is_binary(const char *data, size_t size)
+{
+	return (memchr(data, '\0', MIN(size, DIFF_BINARY_CHECK)) != NULL);
 }

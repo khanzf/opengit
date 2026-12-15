@@ -38,6 +38,7 @@
 #include "cat-file.h"
 #include "clone.h"
 #include "fetch.h"
+#include "diff.h"
 #include "merge.h"
 #include "pull.h"
 #include "ogit.h"
@@ -57,7 +58,8 @@ static struct cmd cmds[] = {
 	{"fetch",		fetch_main},
 	{"index-pack",		index_pack_main},
 	{"merge",		merge_main},
-	{"pull",		pull_main}
+	{"pull",		pull_main},
+	{"diff",		diff_main}
 };
 
 bool color = true;
@@ -94,6 +96,9 @@ usage()
 	printf("start a working area\n");
 	printf("   clone         Clone a repository into a new directory\n");
 	printf("   init          Create an empty Git repository or reinitialize an existing one\n");
+	printf("\n");
+	printf("Examine the history and state\n");
+	printf("   diff          Show changes between commits, commit and working tree, etc\n");
 	printf("\n");
 	printf("Repository management\n");
 	printf("   fetch         Download objects and refs from another repository\n");

@@ -53,8 +53,28 @@ struct diff_result {
 	struct diff_side	new;	/* The new text */
 };
 
+/* Lines shown together, changes with the context around them */
+struct diff_hunk {
+	long		 old_start;	/* First line, counted from 0 */
+	long		 old_count;
+	long		 new_start;
+	long		 new_count;
+	const char	*func;		/* Line to show after @@, or NULL */
+	size_t		 funclen;
+};
+
+/* Bytes of a line git shows after @@ at most */
+#define DIFF_FUNC_MAX		80
+/* Bytes searched for a NUL to call a text binary */
+#define DIFF_BINARY_CHECK	8000
+
 void	diff_texts(struct diff_result *res, const char *oldtext, size_t oldlen,
 	    const char *newtext, size_t newlen);
 void	diff_free(struct diff_result *res);
+size_t	diff_hunks(const struct diff_result *res, long context,
+	    struct diff_hunk **hunks);
+bool	diff_line(const struct diff_side *side, long line, const char **text,
+	    size_t *len);
+bool	diff_is_binary(const char *data, size_t size);
 
 #endif
