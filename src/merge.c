@@ -89,6 +89,7 @@ struct merge_check {
 	size_t			 nchange;
 	size_t			 capchange;
 	bool			filemode;
+	bool			sparse;		/* A change to a skip-worktree path */
 	struct merge_list	overwrite;	/* Staged changes */
 	struct merge_list	dirty;		/* Changes in the work tree */
 	struct merge_list	dirs;		/* Directories with untracked files */
@@ -291,6 +292,20 @@ merge_check_change(struct merge_check *chk, struct merge_change *c)
 
 	c->action = MERGE_KEEP;
 	d = index_find(&chk->index, c->path);
+	/*
+	 * A skip-worktree file that is there anyway counts as a local change,
+	 * as git has it. One that is not there needs sparse checkout support.
+	 */
+	if (d != NULL && d->isextended && (d->flags2 & DIRC_SKIP_WORKTREE)) {
+		struct stat st;
+		size_t blocked;
+
+		if (worktree_lstat(c->path, &st, &blocked) == WORKTREE_PRESENT)
+			merge_list_add(&chk->dirty, c->path, strlen(c->path));
+		else
+			chk->sparse = true;
+		return;
+	}
 	if (d == NULL) {
 		/* A staged delete of a path that changes is a local change */
 		if (c->has_old && c->has_new)
@@ -399,27 +414,155 @@ merge_check_free(struct merge_check *chk)
 	index_free(&chk->index);
 }
 
+static int
+merge_path_cmp(const void *a, const void *b)
+{
+	return (strcmp(((const struct dircleaf *)a)->name,
+	    ((const struct dircleaf *)b)->name));
+}
+
+/* Fill in d for the file just written at c's path */
+static void
+merge_index_entry(struct dircleaf *d, const struct merge_change *c)
+{
+	struct stat st;
+	size_t blocked;
+
+	memset(d, 0, sizeof(*d));
+	strlcpy(d->name, c->path, sizeof(d->name));
+	d->mode = c->newmode;
+	memcpy(d->sha, c->newsha, HASH_BIN_SIZE);
+	if (worktree_lstat(c->path, &st, &blocked) != WORKTREE_PRESENT) {
+		fprintf(stderr, "fatal: unable to stat %s\n",
+		    common_quote_path(c->path));
+		exit(128);
+	}
+	index_set_stat(d, &st);
+}
+
+/*
+ * Turn the index into the new one: entries removed or written change, every
+ * other entry stays as it was, staged changes included
+ */
+static void
+merge_update_index(struct merge_check *chk)
+{
+	struct indextree *ix = &chk->index;
+	struct dircleaf *add = NULL, *d;
+	size_t nadd = 0, live = 0, i, j, k;
+	struct merge_change *c;
+	bool *gone;
+
+	/* The cached trees no longer match, git rebuilds them */
+	if (ix->treeleaf != NULL)
+		free(ix->treeleaf->subtree);
+	free(ix->treeleaf);
+	ix->treeleaf = NULL;
+
+	/* Marked, not cleared, so index_find still sees a sorted index */
+	gone = calloc(ix->entries + 1, sizeof(*gone));
+	if (gone == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	for (i = 0; i < chk->nchange; i++) {
+		c = &chk->change[i];
+		if (c->action == MERGE_KEEP)
+			continue;
+		d = index_find(ix, c->path);
+		if (c->action == MERGE_REMOVE) {
+			if (d != NULL)
+				gone[d - ix->dircleaf] = true;
+		} else if (d != NULL)
+			merge_index_entry(d, c);
+		else {
+			add = commit_alloc(add, nadd + 1, sizeof(*add));
+			merge_index_entry(&add[nadd++], c);
+		}
+	}
+
+	/* Drop the removed entries */
+	for (i = 0; i < (size_t)ix->entries; i++)
+		if (!gone[i]) {
+			if (live != i)
+				ix->dircleaf[live] = ix->dircleaf[i];
+			live++;
+		}
+	free(gone);
+
+	/* Merge in the new ones, both sorted, from the end */
+	qsort(add, nadd, sizeof(*add), merge_path_cmp);
+	ix->dircleaf = commit_alloc(ix->dircleaf, live + nadd + 1,
+	    sizeof(*ix->dircleaf));
+	i = live;
+	j = nadd;
+	k = live + nadd;
+	while (j > 0) {
+		if (i > 0 && strcmp(ix->dircleaf[i - 1].name,
+		    add[j - 1].name) > 0)
+			ix->dircleaf[--k] = ix->dircleaf[--i];
+		else
+			ix->dircleaf[--k] = add[--j];
+	}
+	ix->entries = live + nadd;
+	free(add);
+}
+
+/* Point the branch HEAD names, or a detached HEAD, from head to sha */
+static bool
+merge_update_head(const char *head, const char *sha)
+{
+	char target[PATH_MAX], now[HASH_SIZE + 1];
+
+	/* Nothing else may have moved HEAD meanwhile */
+	if (!ref_read("HEAD", now) || strcmp(now, head) != 0) {
+		fprintf(stderr, "fatal: HEAD changed during the merge\n");
+		return (false);
+	}
+	if (!ref_write("ORIG_HEAD", head))
+		return (false);
+	if (ref_read_symref("HEAD", target, sizeof(target)))
+		return (ref_write(target, sha));
+	return (ref_write("HEAD", sha));
+}
+
 /* Move HEAD from head forward to sha, with the work tree and index */
 static int
 merge_fast_forward(const char *head, const char *sha,
     const struct merge_opts *opts)
 {
-	(void)opts;
 	struct merge_check chk;
+	int lockfd;
 
+	(void)opts;
 	printf("Updating %.*s..%.*s\n", ref_abbrev(head), head,
 	    ref_abbrev(sha), sha);
+	/* Held from the checks until the new index is in place */
+	lockfd = index_lock();
+	if (lockfd == -1)
+		return (1);
 	memset(&chk, 0, sizeof(chk));
 	if (!merge_check_worktree(&chk, head, sha)) {
 		merge_check_free(&chk);
+		index_unlock(lockfd);
 		return (1);
 	}
+	if (chk.sparse) {
+		fprintf(stderr, "fatal: merging into a sparse checkout is not "
+		    "supported yet\n");
+		merge_check_free(&chk);
+		index_unlock(lockfd);
+		return (128);
+	}
 	merge_apply_worktree(&chk);
+	merge_update_index(&chk);
+	index_commit(&chk.index, lockfd);
 	merge_check_free(&chk);
-	/* TODO: update the index and the branch */
-	fprintf(stderr, "fatal: updating the index and branch is not "
-	    "implemented yet\n");
-	return (128);
+
+	printf("Fast-forward\n");
+	if (!merge_update_head(head, sha))
+		return (128);
+	return (0);
 }
 
 /*

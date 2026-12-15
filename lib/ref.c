@@ -694,6 +694,20 @@ ref_read_symref(const char *name, char *target, size_t size)
 	return (true);
 }
 
+/* Whether name is HEAD or a pseudo-ref such as ORIG_HEAD: capitals and '_' */
+static bool
+ref_pseudo_name(const char *name)
+{
+	size_t len = strlen(name);
+
+	if (len < 4 || strcmp(name + len - 4, "HEAD") != 0)
+		return (false);
+	for (const char *p = name; *p != '\0'; p++)
+		if ((*p < 'A' || *p > 'Z') && *p != '_')
+			return (false);
+	return (true);
+}
+
 /*
  * Write content as the ref name, as git does: to <name>.lock, then renamed
  * into place. Print git's error and return false if it cannot be written.
@@ -707,7 +721,8 @@ ref_write_file(const char *name, const char *content)
 	char *slash;
 	int fd;
 
-	if (strncmp(name, "refs/", 5) != 0 || !common_ref_name_valid(name) ||
+	if (((strncmp(name, "refs/", 5) != 0 || !common_ref_name_valid(name)) &&
+	    !ref_pseudo_name(name)) ||
 	    snprintf(path, sizeof(path), "%s/%s", dotgitpath, name) >=
 	    (int)sizeof(path) ||
 	    snprintf(lock, sizeof(lock), "%s.lock", path) >= (int)sizeof(lock)) {

@@ -64,12 +64,30 @@ index_write_all(int fd, const void *data, size_t len)
 	}
 }
 
+/* Index bytes waiting to be written, so each field is not a write(2) */
+static unsigned char	index_wbuf[65536];
+static size_t		index_wbuf_len;
+
+static void
+index_write_flush(int fd)
+{
+	index_write_all(fd, index_wbuf, index_wbuf_len);
+	index_wbuf_len = 0;
+}
+
 /* Write and update the SHA Context */
 static void
 write_sha(SHA1_CTX *ctx, int fd, const void *data, size_t len)
 {
-	index_write_all(fd, data, len);
 	SHA1_Update(ctx, data, len);
+	if (index_wbuf_len + len > sizeof(index_wbuf))
+		index_write_flush(fd);
+	if (len > sizeof(index_wbuf)) {
+		index_write_all(fd, data, len);
+		return;
+	}
+	memcpy(index_wbuf + index_wbuf_len, data, len);
+	index_wbuf_len += len;
 }
 
 /* The TREE extension may be crafted: reads stay within [*offset, end) */
@@ -362,6 +380,95 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 	}
 }
 
+/* The held index.lock, removed at exit unless committed */
+static char index_lock_path[PATH_MAX];
+
+static void
+index_lock_cleanup(void)
+{
+	if (index_lock_path[0] != '\0')
+		unlink(index_lock_path);
+	index_lock_path[0] = '\0';
+}
+
+/*
+ * Take .git/index.lock, as git does before it changes the index or the
+ * work tree. Print git's error and return -1 if it is held.
+ */
+int
+index_lock(void)
+{
+	static bool registered;
+	char path[PATH_MAX];
+	int fd;
+
+	snprintf(path, sizeof(path), "%s/index.lock", dotgitpath);
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+	    0666);
+	if (fd == -1) {
+		if (errno == EEXIST)
+			fprintf(stderr, "error: Unable to create '%s': File "
+			    "exists.\n\nAnother git process seems to be "
+			    "running in this repository, or the lock file may "
+			    "be stale\n", path);
+		else
+			fprintf(stderr, "error: Unable to create '%s': %s\n",
+			    path, strerror(errno));
+		return (-1);
+	}
+	strlcpy(index_lock_path, path, sizeof(index_lock_path));
+	if (!registered) {
+		atexit(index_lock_cleanup);
+		registered = true;
+	}
+	return (fd);
+}
+
+/* Give up the lock taken by index_lock, leaving the index as it was */
+void
+index_unlock(int fd)
+{
+	close(fd);
+	index_lock_cleanup();
+}
+
+/* Write the index to the lock taken by index_lock, then put it in place */
+void
+index_commit(struct indextree *indextree, int fd)
+{
+	char path[PATH_MAX];
+
+	index_write(indextree, fd);
+	if (fsync(fd) != 0 || close(fd) != 0) {
+		fprintf(stderr, "fatal: unable to write %s: %s\n",
+		    index_lock_path, strerror(errno));
+		exit(128);
+	}
+	snprintf(path, sizeof(path), "%s/index", dotgitpath);
+	if (rename(index_lock_path, path) != 0) {
+		fprintf(stderr, "fatal: unable to write %s: %s\n", path,
+		    strerror(errno));
+		exit(128);
+	}
+	index_lock_path[0] = '\0';
+}
+
+/* Fill in an entry's stat data, as git keeps it to spot changed files */
+void
+index_set_stat(struct dircleaf *d, const struct stat *st)
+{
+	d->ctime_sec = st->st_ctim.tv_sec;
+	d->ctime_nsec = st->st_ctim.tv_nsec;
+	d->mtime_sec = st->st_mtim.tv_sec;
+	d->mtime_nsec = st->st_mtim.tv_nsec;
+	d->dev = st->st_dev;
+	d->ino = st->st_ino;
+	d->uid = st->st_uid;
+	d->gid = st->st_gid;
+	/* git keeps the low 32 bits, and no size for a submodule */
+	d->size = (d->mode == 0160000) ? 0 : (uint32_t)st->st_size;
+}
+
 static void
 index_order_corrupt(void)
 {
@@ -528,7 +635,16 @@ index_write(struct indextree *indextree, int indexfd)
 	uint32_t fourbyte;
 	uint16_t twobyte;
 
+	bool extended = false;
+	size_t namelen;
+
 	SHA1_Init(&indexctx);
+
+	/* Version 3 only when an entry has extended flags, as git writes it */
+	for (int i = 0; i < indextree->entries; i++)
+		if (dircleaf[i].isextended)
+			extended = true;
+	indextree->version = extended ? 3 : INDEX_VERSION_2;
 
 	/* DIRC signature */
 	write_sha(&indexctx, indexfd, "DIRC", 4);
@@ -572,19 +688,27 @@ index_write(struct indextree *indextree, int indexfd)
 
 		/* Stored as git stores it: the hash's bytes, in order */
 		write_sha(&indexctx, indexfd, dircleaf[i].sha, HASH_BIN_SIZE);
-		/* The low 12 bits of the flags hold the name length, capped at 0xfff */
-		twobyte = MIN(strlen(dircleaf[i].name), 0xfff);
+		/*
+		 * Keep the assume-valid and stage bits, set the extended bit as
+		 * the entry needs it. The low 12 bits hold the name length,
+		 * capped at 0xfff.
+		 */
+		namelen = strlen(dircleaf[i].name);
+		twobyte = (dircleaf[i].flags & 0xb000) |
+		    (dircleaf[i].isextended ? DIRC_EXT_FLAG : 0) |
+		    MIN(namelen, 0xfff);
 		twobyte = htons(twobyte);
 		write_sha(&indexctx, indexfd, &twobyte, 2);
+		if (dircleaf[i].isextended) {
+			twobyte = htons(dircleaf[i].flags2);
+			write_sha(&indexctx, indexfd, &twobyte, 2);
+		}
 
-		write_sha(&indexctx, indexfd, &dircleaf[i].name, strlen(dircleaf[i].name));
+		write_sha(&indexctx, indexfd, &dircleaf[i].name, namelen);
 
-		/*
-		 * This determines how much null character padding to add after the filename
-		 * Another possible function:
-		 * padding = 8 - ((strlen(dircleaf[i].name) + 6) % 8);
-		 */
-		padding = (0x7 & ~(strlen(dircleaf[i].name) - 2)) + 1;
+		/* NUL-pad the entry to a multiple of 8 bytes, at least one NUL */
+		padding = 8 - (((dircleaf[i].isextended ? DIRCEXTENTRYSIZE :
+		    DIRCENTRYSIZE) - 8 + namelen) % 8);
 
 		for(int z=0;z<padding;z++)
 			write_sha(&indexctx, indexfd, &null, 1);
@@ -595,6 +719,7 @@ index_write(struct indextree *indextree, int indexfd)
 
 	/* Write the trailing SHA */
 	SHA1_Final((unsigned char *)sha, &indexctx);
+	index_write_flush(indexfd);
 	index_write_all(indexfd, sha, HASH_BIN_SIZE);
 }
 

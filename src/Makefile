@@ -25,3 +25,6 @@ SUBDIR.yes+=	tests
 .endif
 
 .include <bsd.prog.mk>
+
+# Relink when the library changes
+${PROG_FULL}: ${.OBJDIR}/../lib/libogit.a
