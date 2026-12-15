@@ -4,6 +4,6 @@ ATF_TESTS_C+=
 CFLAGS+=	-I${.CURDIR}/../..
 # Static link against the library, as src/Makefile does
 LDADD+=		${.OBJDIR}/../libogit.a
-LDFLAGS+=	-lmd -lz -lfetch
+LDFLAGS+=	-lmd -lz -lfetch -lpthread
 
 .include <bsd.test.mk>

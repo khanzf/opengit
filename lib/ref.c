@@ -32,6 +32,7 @@
  */
 
 #include <sys/stat.h>
+#include <dirent.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -376,26 +377,27 @@ ref_abbrev_len(const unsigned char *sha, int min)
 	return (len);
 }
 
-static int
-ref_object_type(char *hex)
+/* The type of object hex, OBJ_UNKNOWN if it cannot be read */
+int
+ref_object_type(const char *hex)
 {
 	uint8_t type = OBJ_UNKNOWN;
 
-	CONTENT_HANDLER(hex, get_type_loose_cb, get_type_pack_cb, &type);
+	CONTENT_HANDLER((char *)hex, get_type_loose_cb, get_type_pack_cb, &type);
 	return (type);
 }
 
 /* Read an object without a loose object's header, NUL-terminated */
-static char *
-ref_object_content(char *hex, size_t *size)
+char *
+ref_object_content(const char *hex, size_t *size)
 {
 	struct decompressed_object dobj = { NULL, 0, 0 };
 	struct loosearg loosearg;
 	size_t hdr = 0;
 	char *s;
 
-	if (loose_content_handler(hex, buffer_cb, &dobj))
-		pack_content_handler(hex, pack_buffer_cb, &dobj);
+	if (loose_content_handler((char *)hex, buffer_cb, &dobj))
+		pack_content_handler((char *)hex, pack_buffer_cb, &dobj);
 	else
 		hdr = loose_get_headers(dobj.data, dobj.size, &loosearg);
 	*size = dobj.size - hdr;
@@ -616,11 +618,7 @@ ref_short(const char *name, char *sha, bool verbose)
 bool
 ref_object_exists(const char *sha)
 {
-	struct ref_matches m = { NULL, 0, 0 };
-
-	ref_find_prefix(sha, HASH_SIZE, &m);
-	free(m.shas);
-	return (m.n > 0);
+	return (loose_object_exists(sha) || pack_object_exists(sha));
 }
 
 /*
@@ -652,4 +650,217 @@ ref_resolve(const char *name, char *sha)
 	}
 
 	return (ref_short(name, sha, true));
+}
+
+/* Resolve the ref name, following symbolic refs, to sha */
+bool
+ref_read(const char *name, char *sha)
+{
+	int flags;
+
+	return (ref_read_ref(name, sha, &flags));
+}
+
+/* If the ref name is symbolic, "ref: <target>", copy its target */
+bool
+ref_read_symref(const char *name, char *target, size_t size)
+{
+	char path[PATH_MAX], buf[4096];
+	const char *p;
+	ssize_t r;
+	size_t len;
+	int fd;
+
+	if (!ref_refname_valid(name) || snprintf(path, sizeof(path), "%s/%s",
+	    dotgitpath, name) >= (int)sizeof(path))
+		return (false);
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd == -1)
+		return (false);
+	r = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (r < 4 || strncmp(buf, "ref:", 4) != 0)
+		return (false);
+	buf[r] = '\0';
+	for (p = buf + 4; isspace((unsigned char)*p); p++)
+		;
+	len = strlen(p);
+	while (len > 0 && isspace((unsigned char)p[len - 1]))
+		len--;
+	if (len == 0 || len >= size)
+		return (false);
+	memcpy(target, p, len);
+	target[len] = '\0';
+	return (true);
+}
+
+/*
+ * Write content as the ref name, as git does: to <name>.lock, then renamed
+ * into place. Print git's error and return false if it cannot be written.
+ */
+static bool
+ref_write_file(const char *name, const char *content)
+{
+	char path[PATH_MAX], lock[PATH_MAX];
+	size_t base, len = strlen(content);
+	struct stat sb;
+	char *slash;
+	int fd;
+
+	if (strncmp(name, "refs/", 5) != 0 || !common_ref_name_valid(name) ||
+	    snprintf(path, sizeof(path), "%s/%s", dotgitpath, name) >=
+	    (int)sizeof(path) ||
+	    snprintf(lock, sizeof(lock), "%s.lock", path) >= (int)sizeof(lock)) {
+		fprintf(stderr, "error: cannot lock ref '%s': invalid name\n",
+		    name);
+		return (false);
+	}
+
+	/* Names may contain '/': each directory under .git must be a real one */
+	base = strlen(dotgitpath) + 1;
+	for (slash = strchr(path + base, '/'); slash != NULL;
+	    slash = strchr(slash + 1, '/')) {
+		*slash = '\0';
+		if (mkdir(path, 0777) != 0 && (errno != EEXIST ||
+		    lstat(path, &sb) != 0 || !S_ISDIR(sb.st_mode))) {
+			fprintf(stderr, "error: cannot lock ref '%s': unable to "
+			    "create directory for '%s'\n", name, lock);
+			return (false);
+		}
+		*slash = '/';
+	}
+
+	fd = open(lock, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+	    0666);
+	if (fd == -1) {
+		if (errno == EEXIST)
+			fprintf(stderr, "error: cannot lock ref '%s': Unable to "
+			    "create '%s': File exists.\n\nAnother git process "
+			    "seems to be running in this repository, or the lock "
+			    "file may be stale\n", name, lock);
+		else
+			fprintf(stderr, "error: cannot lock ref '%s': Unable to "
+			    "create '%s': %s\n", name, lock, strerror(errno));
+		return (false);
+	}
+	if (write(fd, content, len) != (ssize_t)len || close(fd) != 0) {
+		fprintf(stderr, "error: cannot update ref '%s': %s\n", name,
+		    strerror(errno));
+		unlink(lock);
+		return (false);
+	}
+	if (rename(lock, path) != 0) {
+		fprintf(stderr, "error: cannot update ref '%s': %s\n", name,
+		    strerror(errno));
+		unlink(lock);
+		return (false);
+	}
+	return (true);
+}
+
+/* Set the ref name, under refs/, to sha */
+bool
+ref_write(const char *name, const char *sha)
+{
+	char content[HASH_SIZE + 2];
+
+	if (!common_sha_hex_valid(sha))
+		return (false);
+	snprintf(content, sizeof(content), "%s\n", sha);
+	return (ref_write_file(name, content));
+}
+
+/* Make the ref name, under refs/, a symbolic ref to target */
+bool
+ref_write_symref(const char *name, const char *target)
+{
+	char content[PATH_MAX];
+
+	if (strncmp(target, "refs/", 5) != 0 || !common_ref_name_valid(target) ||
+	    snprintf(content, sizeof(content), "ref: %s\n", target) >=
+	    (int)sizeof(content))
+		return (false);
+	return (ref_write_file(name, content));
+}
+
+/* Pass each loose ref under the directory path, named name, to cb */
+static void
+ref_foreach_loose(char *path, size_t plen, char *name, size_t nlen,
+    ref_foreach_cb cb, void *arg)
+{
+	char sha[HASH_SIZE + 1];
+	struct dirent *de;
+	struct stat sb;
+	size_t len;
+	DIR *d;
+
+	d = opendir(path);
+	if (d == NULL)
+		return;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		len = strlen(de->d_name);
+		if (plen + 1 + len >= PATH_MAX || nlen + 1 + len >= PATH_MAX)
+			continue;
+		snprintf(path + plen, PATH_MAX - plen, "/%s", de->d_name);
+		snprintf(name + nlen, PATH_MAX - nlen, "/%s", de->d_name);
+		if (lstat(path, &sb) == 0 && S_ISDIR(sb.st_mode))
+			ref_foreach_loose(path, plen + 1 + len, name,
+			    nlen + 1 + len, cb, arg);
+		else if (ref_refname_valid(name) && ref_read(name, sha))
+			cb(name, sha, arg);
+	}
+	path[plen] = '\0';
+	name[nlen] = '\0';
+	closedir(d);
+}
+
+/* Pass every ref under refs/ to cb: loose ones, then packed ones */
+void
+ref_foreach(ref_foreach_cb cb, void *arg)
+{
+	char path[PATH_MAX], name[PATH_MAX], sha[HASH_SIZE + 1];
+	const char *line, *end;
+	struct stat sb;
+	size_t len;
+
+	snprintf(path, sizeof(path), "%s/refs", dotgitpath);
+	strlcpy(name, "refs", sizeof(name));
+	ref_foreach_loose(path, strlen(path), name, strlen(name), cb, arg);
+
+	if (!ref_packed_read)
+		ref_read_packed();
+	if (ref_packed == NULL)
+		return;
+	/* Lines are "<sha> <name>". A loose ref hides a packed one */
+	for (line = ref_packed; *line != '\0'; line = *end ? end + 1 : end) {
+		end = strchr(line, '\n');
+		if (end == NULL)
+			end = line + strlen(line);
+		len = end - line;
+		if (len <= HASH_SIZE + 1 || len - HASH_SIZE - 1 >= sizeof(name) ||
+		    line[HASH_SIZE] != ' ' || !ref_parse_hex(line, sha))
+			continue;
+		memcpy(name, line + HASH_SIZE + 1, len - HASH_SIZE - 1);
+		name[len - HASH_SIZE - 1] = '\0';
+		if (!ref_refname_valid(name) ||
+		    snprintf(path, sizeof(path), "%s/%s", dotgitpath, name) >=
+		    (int)sizeof(path) || lstat(path, &sb) == 0)
+			continue;
+		cb(name, sha, arg);
+	}
+}
+
+/* Length of git's unique abbreviation of the object ID sha */
+int
+ref_abbrev(const char *sha)
+{
+	static int min = 0;
+	uint8_t bin[20];
+
+	if (min == 0)
+		min = ref_default_abbrev();
+	sha_str_to_bin_network((char *)sha, bin);
+	return (ref_abbrev_len(bin, min));
 }

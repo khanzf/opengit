@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <zlib.h>
 #include <unistd.h>
+#include <stdint.h>
 #include <string.h>
 #include "common.h"
 #include "zlib-handler.h"
@@ -206,22 +207,84 @@ end_inflation:
 	return (ret == Z_STREAM_END ? Z_OK : Z_DATA_ERROR);
 }
 
+/*
+ * Inflates the stream at the start of src, which must be exactly expected
+ * bytes, or dies. Returns how many bytes of src the stream took. When it
+ * reaches srclen, more, if set, waits for more of src and gives its new
+ * length.
+ */
+unsigned long
+zlib_inflate_buf(const unsigned char *src, size_t srclen, zlib_more *more,
+    void *marg, deflated_handler deflated_handler, void *darg,
+    inflated_handler inflated_handler, void *arg, unsigned long expected)
+{
+	unsigned long total = 0;
+	Bytef out[CHUNK];
+	const unsigned char *in;
+	z_stream strm;
+	unsigned have, use, avail;
+	int ret = Z_BUF_ERROR;
+
+	memset(&strm, 0, sizeof(strm));
+	if (inflateInit(&strm) != Z_OK)
+		zlib_inflate_corrupt("inflateInit failed");
+
+	in = src;
+	do {
+		/* Fed in CHUNK pieces, so the handlers see what they saw before */
+		if ((size_t)(in - src) == srclen && more != NULL)
+			srclen = more(srclen, marg);
+		avail = srclen - (in - src) < CHUNK ? srclen - (in - src) : CHUNK;
+		if (avail == 0)
+			break;
+		strm.next_in = (Bytef *)(uintptr_t)in;
+		strm.avail_in = avail;
+
+		do {
+			strm.avail_out = CHUNK;
+			strm.next_out = out;
+			ret = inflate(&strm, Z_NO_FLUSH);
+
+			switch (ret) {
+			case Z_NEED_DICT:
+			case Z_DATA_ERROR:
+			case Z_MEM_ERROR:
+				(void)inflateEnd(&strm);
+				zlib_inflate_corrupt("inflate failed");
+			}
+			have = CHUNK - strm.avail_out;
+			if (have > expected - total)
+				zlib_inflate_corrupt(
+				    "larger than its declared size");
+			total += have;
+
+			use = (const unsigned char *)strm.next_in - in;
+			if (deflated_handler)
+				deflated_handler((unsigned char *)(uintptr_t)in,
+				    use, darg);
+			in += use;
+			if (inflated_handler(out, have, use, arg) == NULL) {
+				/* The handler has what it needs: no checks on the rest */
+				(void)inflateEnd(&strm);
+				return (in - src);
+			}
+		} while (strm.avail_out == 0 && ret != Z_STREAM_END);
+	} while (ret != Z_STREAM_END);
+
+	(void)inflateEnd(&strm);
+	if (ret != Z_STREAM_END)
+		zlib_inflate_corrupt("truncated");
+	if (total != expected)
+		zlib_inflate_corrupt("smaller than its declared size");
+	return (in - src);
+}
+
 int
 deflate_caller(int sourcefd, deflated_handler deflated_handler, void *darg,
     inflated_handler inflated_handler, void *arg)
 {
 	return (zlib_inflate_stream(sourcefd, deflated_handler, darg,
 	    inflated_handler, arg, 0, false));
-}
-
-/* Inflates an object that must be exactly expected bytes */
-int
-zlib_deflate_caller_sized(int sourcefd, deflated_handler deflated_handler,
-    void *darg, inflated_handler inflated_handler, void *arg,
-    unsigned long expected)
-{
-	return (zlib_inflate_stream(sourcefd, deflated_handler, darg,
-	    inflated_handler, arg, expected, true));
 }
 
 int

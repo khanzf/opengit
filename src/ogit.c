@@ -37,6 +37,7 @@
 #include "index-pack.h"
 #include "cat-file.h"
 #include "clone.h"
+#include "fetch.h"
 #include "ogit.h"
 #include "init.h"
 
@@ -51,6 +52,7 @@ static struct cmd cmds[] = {
 	{"cat-file",		cat_file_main},
 	{"log",			log_main},
 	{"clone",		clone_main},
+	{"fetch",		fetch_main},
 	{"index-pack",		index_pack_main}
 };
 
@@ -90,6 +92,7 @@ usage()
 	printf("   init          Create an empty Git repository or reinitialize an existing one\n");
 	printf("\n");
 	printf("Repository management\n");
+	printf("   fetch         Download objects and refs from another repository\n");
 	printf("   remote        Manage set of tracked repositories\n");
 	printf("\n");
 	printf("plumming commands\n");

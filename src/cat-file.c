@@ -132,7 +132,7 @@ print_tree(char *mode, uint8_t type, char *sha, char *filename, void *args)
 
 /* Print out content of pack objects */
 static void
-print_content(int packfd, struct objectinfo *objectinfo, char *sha)
+print_content(struct objectinfo *objectinfo, char *sha)
 {
 	if (objectinfo->ftype == OBJ_TREE) {
 		ITERATE_TREE(sha, print_tree, NULL);
@@ -141,12 +141,10 @@ print_content(int packfd, struct objectinfo *objectinfo, char *sha)
 		struct writer_args writer_args;
 		writer_args.fd = STDOUT_FILENO;
 		writer_args.sent = 0;
-		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		zlib_deflate_caller_sized(packfd, NULL, NULL, write_cb,
-		    &writer_args, objectinfo->psize);
+		pack_inflate_object(objectinfo, write_cb, &writer_args);
 	}
 	else {
-		pack_delta_content(packfd, objectinfo, NULL);
+		pack_delta_content(objectinfo, NULL);
 		write(STDOUT_FILENO, objectinfo->data, objectinfo->isize);
 		free(objectinfo->data);
 		free(objectinfo->deltas);
@@ -155,21 +153,20 @@ print_content(int packfd, struct objectinfo *objectinfo, char *sha)
 
 /* Print out the size of pack objects */
 static void
-print_size(int packfd, struct objectinfo *objectinfo)
+print_size(struct objectinfo *objectinfo)
 {
 	if (!pack_is_delta(objectinfo->ptype)) {
 		struct decompressed_object decompressed_object;
 		decompressed_object.size = 0;
 		decompressed_object.data = NULL;
 		decompressed_object.deflated_size = 0;
-		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		zlib_deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
-		    &decompressed_object, objectinfo->psize);
+		pack_inflate_object(objectinfo, buffer_cb,
+		    &decompressed_object);
 		printf("%lu\n", decompressed_object.size);
 		free(decompressed_object.data);
 	}
 	else {
-		pack_delta_content(packfd, objectinfo, NULL);
+		pack_delta_content(objectinfo, NULL);
 		printf("%lu\n", objectinfo->isize);
 		free(objectinfo->data);
 		free(objectinfo->deltas);
@@ -178,16 +175,16 @@ print_size(int packfd, struct objectinfo *objectinfo)
 
 /* Used by pack_content_handler to output packfile by flags */
 static void
-cat_file_pack_handler(int packfd, struct objectinfo *objectinfo, void *pargs)
+cat_file_pack_handler(struct objectinfo *objectinfo, void *pargs)
 {
 	struct loosearg *loosearg = pargs;
 
 	switch(loosearg->cmd) {
 		case CAT_FILE_PRINT:
-			print_content(packfd, objectinfo, loosearg->sha);
+			print_content(objectinfo, loosearg->sha);
 			break;
 		case CAT_FILE_SIZE:
-			print_size(packfd, objectinfo);
+			print_size(objectinfo);
 			break;
 		case CAT_FILE_TYPE:
 			cat_file_print_type_by_id(objectinfo->ftype);

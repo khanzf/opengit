@@ -74,8 +74,10 @@ struct transport_handler	*transport_find_handler(char *uri);
 int				 transport_read_refs(
 				     struct transport_handler *chandler,
 				     struct smart_head *smart_head);
-void				 transport_receive_pack(
+int				 transport_receive_pack(
 				     struct transport_handler *chandler,
-				     const char **want, int nwant);
+				     const char **want, int nwant,
+				     const char **have, int nhave,
+				     unsigned char **objects);
 
 #endif

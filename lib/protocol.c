@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include "common.h"
+#include "pack.h"
 #include "protocol.h"
 
 
@@ -167,8 +168,9 @@ proto_line_end(struct proto_line *line)
 	line->midline = false;
 }
 
+/* Write the pack data in stream to packfd, reporting each write to ps */
 size_t
-proto_process_pack(int packfd, FILE *stream)
+proto_process_pack(int packfd, FILE *stream, struct pack_stream *ps)
 {
 	char lenbuf[PKTSIZELEN + 1];
 	char *endptr;
@@ -228,6 +230,9 @@ proto_process_pack(int packfd, FILE *stream)
 #endif
 			continue;
 		}
+		/* Answers to our haves, never band data, which starts at 1 to 3 */
+		if (sz >= 4 && memcmp(buf, "ACK ", 4) == 0)
+			continue;
 
 		/* side-band-64k: the first byte says which band the data is on */
 		switch (buf[0]) {
@@ -238,6 +243,8 @@ proto_process_pack(int packfd, FILE *stream)
 				    strerror(errno));
 				exit(128);
 			}
+			if (ps != NULL)
+				pack_stream_wrote(ps, w);
 			break;
 		case 0x02:	/* Progress messages */
 			proto_print_progress(&line, buf + 1, sz - 1, suffix);
@@ -469,10 +476,17 @@ proto_parse_response(const char *response, size_t len,
 				continue;
 		}
 
-		/* Peeled tags ("refs/tags/v1^{}") are not cloned */
+		/* "refs/tags/v1^{}" is what the tag before it points at */
 		dlen = strlen(name);
-		if (dlen > 3 && strcmp(name + dlen - 3, "^{}") == 0)
+		if (dlen > 3 && strcmp(name + dlen - 3, "^{}") == 0) {
+			if (count > 0 &&
+			    strlen(smart_head->refs[count - 1].path) == dlen - 3 &&
+			    strncmp(smart_head->refs[count - 1].path, name,
+			    dlen - 3) == 0)
+				strlcpy(smart_head->refs[count - 1].peeled, line,
+				    HASH_SIZE + 1);
 			continue;
+		}
 		if (!common_ref_name_valid(name)) {
 			invalid++;
 			continue;
@@ -494,6 +508,7 @@ proto_parse_response(const char *response, size_t len,
 			smart_head->refs = newrefs;
 		}
 		strlcpy(smart_head->refs[count].sha, line, HASH_SIZE+1);
+		smart_head->refs[count].peeled[0] = '\0';
 		smart_head->refs[count].path = strdup(name);
 		if (smart_head->refs[count].path == NULL) {
 			smart_head->refcount = count;

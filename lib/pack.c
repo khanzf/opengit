@@ -48,47 +48,304 @@
 #include "common.h"
 #include "ini.h"
 
-static int	pack_parse_header(int packfd, struct packfileinfo *packfileinfo,
-		    SHA1_CTX *packctx);
-static void	pack_object_header(int packfd, unsigned long offset,
-		    struct objectinfo *objectinfo, SHA1_CTX *packctx,
-		    pack_ref_lookup *lookup, void *larg);
+/* Which pack an object came from, for the caches */
+struct dcache_pack {
+	dev_t		 dev;
+	ino_t		 ino;
+	off_t		 size;
+	struct timespec	 mtime;
+};
+
+/*
+ * A pack mapped into memory. Every read is from here, by offset, after
+ * pack_map_need() says the bytes are there.
+ */
+struct pack_map {
+	const unsigned char	*data;
+	size_t			 size;		/* Bytes mapped */
+	struct dcache_pack	 id;
+	struct pack_stream	*stream;	/* Set while it downloads */
+};
+
+/* Address space for a pack that is still downloading: its largest size */
+#define PACK_STREAM_RESERVE	(1UL << 40)
+
+static int	pack_parse_header(const struct pack_map *pm,
+		    struct packfileinfo *packfileinfo, SHA1_CTX *packctx);
+static void	pack_object_header(const struct pack_map *pm,
+		    unsigned long offset, struct objectinfo *objectinfo,
+		    SHA1_CTX *packctx, pack_ref_lookup *lookup, void *larg);
+static _Noreturn void pack_corrupt(const char *what);
 static off_t	pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap,
 		    size_t idxsize);
 static unsigned char	*pack_get_index_bytes_cb(unsigned char *buf, int size,
 		    int deflated_bytes, void *arg);
 
-/* Set by a short sha_write(), checked by pack_write_index_files() */
-static int pack_write_errno;
+/* Map the pack open on fd, read-only, or die */
+static void
+pack_map_open(int fd, const char *name, struct pack_map *pm)
+{
+	struct stat sb;
+	void *data;
+
+	if (fstat(fd, &sb) != 0) {
+		fprintf(stderr, "fatal: cannot stat %s: %s\n", name,
+		    strerror(errno));
+		exit(128);
+	}
+	pm->id.dev = sb.st_dev;
+	pm->id.ino = sb.st_ino;
+	pm->id.size = sb.st_size;
+	pm->id.mtime = sb.st_mtim;
+	pm->size = sb.st_size;
+	pm->data = NULL;
+	pm->stream = NULL;
+	/* An empty file cannot be mapped, and holds no pack anyway */
+	if (pm->size == 0)
+		return;
+	data = mmap(NULL, pm->size, PROT_READ, MAP_SHARED, fd, 0);
+	if (data == MAP_FAILED) {
+		fprintf(stderr, "fatal: unable to map %s: %s\n", name,
+		    strerror(errno));
+		exit(128);
+	}
+	pm->data = data;
+}
+
+static void
+pack_map_close(struct pack_map *pm)
+{
+	if (pm->data != NULL)
+		munmap((void *)pm->data, pm->size);
+	pm->data = NULL;
+	pm->size = 0;
+}
 
 /*
- * This function is a wrapper for write(1) and also updates
- * a SHA context the data
+ * Map the pack that another thread writes to fd, reporting to ps. The
+ * mapping is larger than the file will be: only what is written is read.
+ * Returns false if the address space is not there.
  */
-static ssize_t
-sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx)
+static bool
+pack_map_open_stream(int fd, struct pack_stream *ps, struct pack_map *pm)
 {
-	ssize_t w;
+	struct stat sb;
+	void *data;
 
-	SHA1_Update(idxctx, buf, nbytes);
-	w = write(fd, buf, nbytes);
-	/* Noted for pack_write_index_files(), which checks it */
-	if (w != (ssize_t)nbytes && pack_write_errno == 0)
-		pack_write_errno = (w == -1) ? errno : EIO;
-	return (w);
+	if (fstat(fd, &sb) != 0)
+		return (false);
+	pm->id.dev = sb.st_dev;
+	pm->id.ino = sb.st_ino;
+	pm->id.size = sb.st_size;
+	pm->id.mtime = sb.st_mtim;
+	for (pm->size = PACK_STREAM_RESERVE; pm->size >= (1UL << 30);
+	    pm->size >>= 1) {
+		data = mmap(NULL, pm->size, PROT_READ, MAP_SHARED, fd, 0);
+		if (data != MAP_FAILED) {
+			pm->data = data;
+			pm->stream = ps;
+			return (true);
+		}
+	}
+	return (false);
+}
+
+/* Wait for the writer to finish, and return the file's size */
+static size_t
+pack_stream_wait(struct pack_stream *ps)
+{
+	size_t written;
+
+	pthread_mutex_lock(&ps->lock);
+	while (!ps->done)
+		pthread_cond_wait(&ps->cond, &ps->lock);
+	written = ps->written;
+	pthread_mutex_unlock(&ps->lock);
+	return (written);
+}
+
+/*
+ * Wait until the first end bytes of the pack can be read. Returns false
+ * if they never will be: the pack is shorter.
+ */
+static bool
+pack_map_need(const struct pack_map *pm, size_t end)
+{
+	struct pack_stream *ps = pm->stream;
+	size_t written;
+
+	/* An empty file has no mapping */
+	if (pm->data == NULL)
+		return (false);
+	if (ps == NULL)
+		return (end <= pm->size);
+	if (end <= ps->seen)
+		return (true);
+
+	pthread_mutex_lock(&ps->lock);
+	while (ps->written < end && !ps->done)
+		pthread_cond_wait(&ps->cond, &ps->lock);
+	written = ps->written;
+	pthread_mutex_unlock(&ps->lock);
+
+	/* Past the mapping, the pack cannot be read */
+	if (end > pm->size && written >= end) {
+		fprintf(stderr, "fatal: pack larger than %zu bytes, which ogit "
+		    "does not support\n", pm->size);
+		exit(128);
+	}
+	ps->seen = written < pm->size ? written : pm->size;
+	return (end <= ps->seen);
+}
+
+/* Bytes of the pack that can be read now */
+static size_t
+pack_map_avail(const struct pack_map *pm)
+{
+	return (pm->stream != NULL ? pm->stream->seen : pm->size);
+}
+
+struct pack_more_arg {
+	const struct pack_map	*pm;
+	unsigned long		 offset;
+};
+
+/* zlib_more for pack_inflate_at: waits for more of the pack */
+static size_t
+pack_inflate_more(size_t have, void *arg)
+{
+	struct pack_more_arg *m = arg;
+
+	(void)pack_map_need(m->pm, m->offset + have + 1);
+	return (pack_map_avail(m->pm) - m->offset);
+}
+
+/* Inflate the zlib stream at offset, exactly expected bytes, or die */
+static unsigned long
+pack_inflate_at(const struct pack_map *pm, unsigned long offset,
+    deflated_handler deflated_handler, void *darg,
+    inflated_handler inflated_handler, void *iarg, unsigned long expected)
+{
+	struct pack_more_arg more = { pm, offset };
+
+	if (!pack_map_need(pm, offset + 1))
+		pack_corrupt("bad object offset");
+	return (zlib_inflate_buf(pm->data + offset,
+	    pack_map_avail(pm) - offset, pack_inflate_more, &more,
+	    deflated_handler, darg, inflated_handler, iarg, expected));
 }
 
 void
-write_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
+pack_stream_init(struct pack_stream *ps)
+{
+	pthread_mutex_init(&ps->lock, NULL);
+	pthread_cond_init(&ps->cond, NULL);
+	ps->written = 0;
+	ps->done = false;
+	ps->seen = 0;
+}
+
+/* The writer added n bytes to the file */
+void
+pack_stream_wrote(struct pack_stream *ps, size_t n)
+{
+	pthread_mutex_lock(&ps->lock);
+	ps->written += n;
+	pthread_cond_broadcast(&ps->cond);
+	pthread_mutex_unlock(&ps->lock);
+}
+
+/* The writer will add nothing more */
+void
+pack_stream_done(struct pack_stream *ps)
+{
+	pthread_mutex_lock(&ps->lock);
+	ps->done = true;
+	pthread_cond_broadcast(&ps->cond);
+	pthread_mutex_unlock(&ps->lock);
+}
+
+void
+pack_stream_destroy(struct pack_stream *ps)
+{
+	pthread_cond_destroy(&ps->cond);
+	pthread_mutex_destroy(&ps->lock);
+}
+
+/* Inflate a non-delta object's data, as pack_object_header found it */
+void
+pack_inflate_object(struct objectinfo *objectinfo,
+    inflated_handler inflated_handler, void *arg)
+{
+	pack_inflate_at(objectinfo->pack, objectinfo->offset + objectinfo->used,
+	    NULL, NULL, inflated_handler, arg, objectinfo->psize);
+}
+
+/* Set by a short sha_write(), checked by pack_write_index_files() */
+static int pack_write_errno;
+
+/* The .idx or .rev being written, gathered into large writes */
+static struct {
+	int		 fd;
+	size_t		 len;
+	unsigned char	 buf[64 * 1024];
+} pack_wbuf = { -1, 0, { 0 } };
+
+/* Write all of buf, noting a failure for pack_finish_tmp() to report */
+static void
+pack_write_all(int fd, const void *buf, size_t nbytes)
+{
+	size_t done = 0;
+	ssize_t w;
+
+	while (done < nbytes) {
+		w = write(fd, (const char *)buf + done, nbytes - done);
+		if (w <= 0) {
+			if (pack_write_errno == 0)
+				pack_write_errno = (w == -1) ? errno : EIO;
+			return;
+		}
+		done += w;
+	}
+}
+
+/* Write out what sha_write() gathered */
+static void
+pack_write_flush(void)
+{
+	if (pack_wbuf.len > 0)
+		pack_write_all(pack_wbuf.fd, pack_wbuf.buf, pack_wbuf.len);
+	pack_wbuf.len = 0;
+}
+
+/* Write buf to fd through pack_wbuf, adding it to the SHA context */
+static void
+sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx)
+{
+	SHA1_Update(idxctx, buf, nbytes);
+	if (fd != pack_wbuf.fd) {
+		pack_write_flush();
+		pack_wbuf.fd = fd;
+	}
+	if (pack_wbuf.len + nbytes > sizeof(pack_wbuf.buf))
+		pack_write_flush();
+	/* A large table goes straight out */
+	if (nbytes >= sizeof(pack_wbuf.buf)) {
+		pack_write_all(fd, buf, nbytes);
+		return;
+	}
+	memcpy(pack_wbuf.buf + pack_wbuf.len, buf, nbytes);
+	pack_wbuf.len += nbytes;
+}
+
+void
+write_pack_cb(struct objectinfo *objectinfo, void *pargs)
 {
 	struct writer_args *writer_args = pargs;
-	if (!pack_is_delta(objectinfo->ptype)) {
-		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		zlib_deflate_caller_sized(packfd, NULL, NULL, write_cb,
-		    writer_args, objectinfo->psize);
-	}
+	if (!pack_is_delta(objectinfo->ptype))
+		pack_inflate_object(objectinfo, write_cb, writer_args);
 	else {
-		pack_delta_content(packfd, objectinfo, NULL);
+		pack_delta_content(objectinfo, NULL);
 		write(writer_args->fd, objectinfo->data, objectinfo->isize);
 
 		free(objectinfo->data);
@@ -97,23 +354,12 @@ write_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
 }
 
 void
-get_type_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
+get_type_pack_cb(struct objectinfo *objectinfo, void *pargs)
 {
 	uint8_t *type = pargs;
 	*type = objectinfo->ftype;
 }
 
-
-static int
-read_sha_update(void *buf, size_t count, void *arg)
-{
-	if (!arg)
-		return (1);
-	SHA1_CTX *context = arg;
-	SHA1_Update(context, buf, count);
-
-	return (0);
-}
 
 int
 sortindexentry(const void *a, const void *b)
@@ -140,8 +386,6 @@ readvint(unsigned char **datap, unsigned char *top)
 	*datap = data;
 	return (size);
 }
-
-static _Noreturn void pack_corrupt(const char *what);
 
 static void
 pack_applypatch_corrupt(const char *what)
@@ -241,7 +485,7 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
  */
 struct pack_known {
 	RB_ENTRY(pack_known)	 entry;
-	const unsigned char	*sha;		/* Its index_entry's digest */
+	unsigned char		 sha[20];	/* Its index_entry's digest */
 	off_t			 offset;
 };
 
@@ -261,12 +505,19 @@ struct pack_deferred {
 	bool		 done;
 };
 
+/* Tree nodes are allocated this many at a time, and never move */
+#define PACK_KNOWN_CHUNK	4096
+
 struct pack_resolver {
+	/* Grown as objects arrive, up to the count in the pack's header */
 	struct index_entry	*entries;
+	int			 capentries;
 	int			 nobjects;
 	int			 cur;	/* Entries before it are known */
-	/* One per object, made at the first REF_DELTA lookup */
-	struct pack_known	*nodes;
+	/* One node per object, from the first REF_DELTA lookup on */
+	bool			 built;
+	struct pack_known	**chunks;
+	int			 nchunks;
 	struct pack_known_tree	 tree;
 	struct pack_deferred	*deferred;
 	int			 ndeferred;
@@ -277,12 +528,66 @@ struct pack_resolver {
 static void
 pack_known_add(struct pack_resolver *r, int x)
 {
-	if (r->nodes == NULL)
+	struct pack_known **grown, *k;
+	int c = x / PACK_KNOWN_CHUNK;
+
+	if (!r->built)
 		return;
-	r->nodes[x].sha = r->entries[x].digest;
-	r->nodes[x].offset = r->entries[x].offset;
+	if (c >= r->nchunks) {
+		grown = reallocarray(r->chunks, c + 1, sizeof(*r->chunks));
+		if (grown == NULL)
+			goto nomem;
+		memset(grown + r->nchunks, 0,
+		    (c + 1 - r->nchunks) * sizeof(*grown));
+		r->chunks = grown;
+		r->nchunks = c + 1;
+	}
+	if (r->chunks[c] == NULL &&
+	    (r->chunks[c] = calloc(PACK_KNOWN_CHUNK, sizeof(**r->chunks))) == NULL)
+		goto nomem;
+	k = &r->chunks[c][x % PACK_KNOWN_CHUNK];
+	memcpy(k->sha, r->entries[x].digest, 20);
+	k->offset = r->entries[x].offset;
 	/* A duplicate object keeps the first copy, which is as good */
-	(void)RB_INSERT(pack_known_tree, &r->tree, &r->nodes[x]);
+	(void)RB_INSERT(pack_known_tree, &r->tree, k);
+	return;
+nomem:
+	fprintf(stderr, "Unable to allocate memory\n");
+	exit(ENOMEM);
+}
+
+/* Make room for entry x, zeroed, without going past the header's count */
+static void
+pack_entries_grow(struct pack_resolver *r, int x)
+{
+	struct index_entry *grown;
+	int cap;
+
+	if (x < r->capentries)
+		return;
+	cap = r->capentries < 1024 ? 1024 : r->capentries;
+	cap = cap > r->nobjects / 2 ? r->nobjects : cap * 2;
+	if (cap <= x)
+		cap = x + 1;
+	grown = reallocarray(r->entries, cap, sizeof(*r->entries));
+	if (grown == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	memset(grown + r->capentries, 0,
+	    (cap - r->capentries) * sizeof(*grown));
+	r->entries = grown;
+	r->capentries = cap;
+}
+
+static void
+pack_known_free(struct pack_resolver *r)
+{
+	for (int c = 0; c < r->nchunks; c++)
+		free(r->chunks[c]);
+	free(r->chunks);
+	r->chunks = NULL;
+	r->nchunks = 0;
 }
 
 /* pack_ref_lookup for index-pack: the objects whose SHA is known so far */
@@ -293,18 +598,13 @@ pack_known_lookup(const unsigned char *sha, void *arg)
 	struct pack_known key, *k;
 
 	/* Packs without REF_DELTAs, the usual case, never build the tree */
-	if (r->nodes == NULL) {
-		r->nodes = calloc(r->nobjects > 0 ? r->nobjects : 1,
-		    sizeof(*r->nodes));
-		if (r->nodes == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+	if (!r->built) {
+		r->built = true;
 		RB_INIT(&r->tree);
 		for (int i = 0; i < r->cur; i++)
 			pack_known_add(r, i);
 	}
-	key.sha = sha;
+	memcpy(key.sha, sha, 20);
 	k = RB_FIND(pack_known_tree, &r->tree, &key);
 	return (k != NULL ? k->offset : -1);
 }
@@ -384,18 +684,17 @@ pack_count_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 
 /* Read past a delta's data for the pack's SHA and crc, return its end */
 static off_t
-pack_skip_delta(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
+pack_skip_delta(const struct pack_map *pm, struct objectinfo *objectinfo,
+    SHA1_CTX *packctx)
 {
 	struct two_darg two_darg;
 	unsigned long consumed = 0;
 	off_t start;
 
 	start = objectinfo->offset + objectinfo->used + objectinfo->ofshdrsize;
-	if (lseek(packfd, start, SEEK_SET) == -1)
-		pack_corrupt("bad object offset");
 	two_darg.crc = &objectinfo->crc;
 	two_darg.sha = packctx;
-	zlib_deflate_caller_sized(packfd, zlib_update_crc_sha, &two_darg,
+	pack_inflate_at(pm, start, zlib_update_crc_sha, &two_darg,
 	    pack_count_cb, &consumed, objectinfo->psize);
 	return (start + consumed);
 }
@@ -405,7 +704,7 @@ pack_skip_delta(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
  * becomes known releases the deltas that wait for it, as in git.
  */
 static void
-pack_resolve_deferred(int packfd, struct pack_resolver *r)
+pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *r)
 {
 	struct objectinfo objectinfo;
 	struct pack_deferred *d = r->deferred;
@@ -434,12 +733,12 @@ pack_resolve_deferred(int packfd, struct pack_resolver *r)
 			d[i].done = true;
 			x = d[i].x;
 			bzero(&objectinfo, sizeof(objectinfo));
-			pack_object_header(packfd, r->entries[x].offset,
+			pack_object_header(pm, r->entries[x].offset,
 			    &objectinfo, NULL, pack_known_lookup, r);
 			/* Its base is known, so is everything behind that */
 			if (objectinfo.missing_base)
 				pack_corrupt("delta base not resolved");
-			pack_delta_content(packfd, &objectinfo, NULL);
+			pack_delta_content(&objectinfo, NULL);
 			digest = r->entries[x].digest;
 			pack_delta_digest(&objectinfo, digest);
 			pack_known_add(r, x);
@@ -467,11 +766,13 @@ pack_resolve_deferred(int packfd, struct pack_resolver *r)
  * pack's SHA and its crc32, then built by pack_resolve_deferred.
  */
 static off_t
-pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo,
-    struct index_entry *index_entry,
+pack_get_object_meta(const struct pack_map *pm, off_t offset,
+    struct packfileinfo *packfileinfo,
+    struct index_entry **entriesp,
     SHA1_CTX *packctx, SHA1_CTX *idxctx)
 {
 	int x;
+	struct index_entry *index_entry;
 	struct objectinfo objectinfo;
 	struct index_generate_arg index_generate_arg;
 	struct pack_resolver r;
@@ -480,28 +781,30 @@ pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo
 	struct two_darg two_darg;
 
 	bzero(&r, sizeof(r));
-	r.entries = index_entry;
 	r.nobjects = packfileinfo->nobjects;
+	/* Even an empty pack gets an array, which the caller frees */
+	pack_entries_grow(&r, 0);
 
 	for (x = 0; x < packfileinfo->nobjects; x++) {
+		pack_entries_grow(&r, x);
+		index_entry = r.entries;
 		r.cur = x;
 		objectinfo.crc = 0x00;
-		pack_object_header(packfd, offset, &objectinfo, packctx,
+		pack_object_header(pm, offset, &objectinfo, packctx,
 		    pack_known_lookup, &r);
 		index_entry[x].offset = objectinfo.offset;
 
 		if (objectinfo.missing_base) {
-			offset = pack_skip_delta(packfd, &objectinfo, packctx);
+			offset = pack_skip_delta(pm, &objectinfo, packctx);
 			pack_defer(&r, x, objectinfo.missing_sha);
 		} else if (pack_is_delta(objectinfo.ptype)) {
-			pack_delta_content(packfd, &objectinfo, packctx);
+			pack_delta_content(&objectinfo, packctx);
 			offset = objectinfo.offset + objectinfo.used +
 			    objectinfo.ofshdrsize + objectinfo.deflated_size;
 			pack_delta_digest(&objectinfo, index_entry[x].digest);
 			pack_known_add(&r, x);
 		} else {
 			offset += objectinfo.used;
-			lseek(packfd, offset, SEEK_SET);
 			index_generate_arg.bytes = 0;
 			SHA1_Init(&index_generate_arg.shactx);
 
@@ -511,7 +814,7 @@ pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo
 			SHA1_Update(&index_generate_arg.shactx, hdr, hdrlen);
 			two_darg.crc = &objectinfo.crc;
 			two_darg.sha = packctx;
-			zlib_deflate_caller_sized(packfd, zlib_update_crc_sha,
+			pack_inflate_at(pm, offset, zlib_update_crc_sha,
 			    &two_darg, pack_get_index_bytes_cb,
 			    &index_generate_arg, objectinfo.psize);
 
@@ -525,10 +828,11 @@ pack_get_object_meta(int packfd, off_t offset, struct packfileinfo *packfileinfo
 	}
 
 	if (r.ndeferred > 0)
-		pack_resolve_deferred(packfd, &r);
+		pack_resolve_deferred(pm, &r);
 
-	free(r.nodes);
+	pack_known_free(&r);
 	free(r.deferred);
+	*entriesp = r.entries;
 	return (offset);
 }
 
@@ -760,6 +1064,10 @@ pack_write_rev(int fd, struct packfileinfo *packfileinfo,
 static void
 pack_finish_tmp(int fd, const char *tmp)
 {
+	if (pack_wbuf.fd == fd) {
+		pack_write_flush();
+		pack_wbuf.fd = -1;
+	}
 	if (pack_write_errno == 0 && fsync(fd) == -1)
 		pack_write_errno = errno;
 	if (close(fd) == -1 && pack_write_errno == 0)
@@ -811,13 +1119,6 @@ pack_write_index_files(struct packfileinfo *packfileinfo,
 #endif
 #define DCACHE_BUCKETS	4096
 
-struct dcache_pack {
-	dev_t		 dev;
-	ino_t		 ino;
-	off_t		 size;
-	struct timespec	 mtime;
-};
-
 struct dcache_entry {
 	struct dcache_pack		 pack;
 	unsigned long			 offset;
@@ -831,20 +1132,6 @@ struct dcache_entry {
 static struct dcache_entry *dcache[DCACHE_BUCKETS];
 static TAILQ_HEAD(dcache_lru_head, dcache_entry) dcache_lru = TAILQ_HEAD_INITIALIZER(dcache_lru);
 static unsigned long dcache_bytes;
-
-static bool
-pack_dcache_pack_id(int packfd, struct dcache_pack *pack)
-{
-	struct stat sb;
-
-	if (fstat(packfd, &sb) != 0)
-		return (false);
-	pack->dev = sb.st_dev;
-	pack->ino = sb.st_ino;
-	pack->size = sb.st_size;
-	pack->mtime = sb.st_mtim;
-	return (true);
-}
 
 static bool
 pack_dcache_same_pack(const struct dcache_pack *a, const struct dcache_pack *b)
@@ -963,11 +1250,10 @@ pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
  * variable, which is GPL git's approach.
  */
 void
-pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
+pack_delta_content(struct objectinfo *objectinfo, SHA1_CTX *packctx)
 {
 	struct decompressed_object base_object, delta_object;
-	struct dcache_pack pack;
-	bool cacheable;
+	const struct pack_map *pm = objectinfo->pack;
 	int q, start = -1;
 
 	base_object.data = NULL;
@@ -984,9 +1270,8 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 	 * Start from the cached object nearest the chain's end. index-pack
 	 * still reads the object's own delta, for its crc32 and SHA.
 	 */
-	cacheable = pack_dcache_pack_id(packfd, &pack);
-	for (q = (packctx ? 1 : 0); cacheable && q < objectinfo->ndeltas; q++) {
-		if (pack_dcache_get(&pack, objectinfo->deltas[q],
+	for (q = (packctx ? 1 : 0); q < objectinfo->ndeltas; q++) {
+		if (pack_dcache_get(&pm->id, objectinfo->deltas[q],
 		    &base_object)) {
 			start = q;
 			break;
@@ -1000,14 +1285,12 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 	}
 
 	if (start == -1) {
-		if (!cacheable || !pack_dcache_get(&pack, objectinfo->ofsbase,
+		if (!pack_dcache_get(&pm->id, objectinfo->ofsbase,
 		    &base_object)) {
-			lseek(packfd, objectinfo->ofsbase, SEEK_SET);
-			zlib_deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
-			    &base_object, objectinfo->basesize);
-			if (cacheable)
-				pack_dcache_put(&pack, objectinfo->ofsbase,
-				    &base_object);
+			pack_inflate_at(pm, objectinfo->ofsbase, NULL, NULL,
+			    buffer_cb, &base_object, objectinfo->basesize);
+			pack_dcache_put(&pm->id, objectinfo->ofsbase,
+			    &base_object);
 		}
 		q = objectinfo->ndeltas - 1;
 	} else
@@ -1015,8 +1298,6 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 	objectinfo->deflated_size = base_object.deflated_size;
 
 	for (;q>=0;q--) {
-		lseek(packfd, objectinfo->deltas[q], SEEK_SET);
-
 		delta_object.data = NULL;
 		delta_object.size = 0;
 		delta_object.deflated_size = 0;
@@ -1025,13 +1306,13 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 			struct two_darg two_darg;
 			two_darg.crc =  &objectinfo->crc;
 			two_darg.sha = packctx;
-			zlib_deflate_caller_sized(packfd, zlib_update_crc_sha,
-			    &two_darg, buffer_cb, &delta_object,
-			    objectinfo->deltasizes[q]);
+			pack_inflate_at(pm, objectinfo->deltas[q],
+			    zlib_update_crc_sha, &two_darg, buffer_cb,
+			    &delta_object, objectinfo->deltasizes[q]);
 		}
 		else
-			zlib_deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
-			    &delta_object, objectinfo->deltasizes[q]);
+			pack_inflate_at(pm, objectinfo->deltas[q], NULL, NULL,
+			    buffer_cb, &delta_object, objectinfo->deltasizes[q]);
 
 
 		applypatch(&base_object, &delta_object, objectinfo);
@@ -1042,9 +1323,7 @@ pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx)
 		base_object.data = objectinfo->data;
 		base_object.size = objectinfo->isize;
 		base_object.deflated_size = delta_object.deflated_size;
-		if (cacheable)
-			pack_dcache_put(&pack, objectinfo->deltas[q],
-			    &base_object);
+		pack_dcache_put(&pm->id, objectinfo->deltas[q], &base_object);
 	}
 
 	/*
@@ -1071,8 +1350,7 @@ struct pack_cache {
 	char		 idxpath[PATH_MAX];
 	unsigned char	*idxmap;
 	size_t		 idxsize;
-	int		 packfd;
-	off_t		 packsize;
+	struct pack_map	*map;		/* Its own allocation: never moves */
 };
 
 static struct pack_cache *pack_cache;
@@ -1124,19 +1402,21 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 	/* A .idx without its .pack is ignored, as git does */
 	strlcpy(packpath, idxpath, sizeof(packpath));
 	strlcpy(packpath + strlen(packpath) - 4, ".pack", 6);
-	pc->packfd = open(packpath, O_RDONLY | O_CLOEXEC);
-	if (pc->packfd == -1) {
+	fd = open(packpath, O_RDONLY | O_CLOEXEC);
+	if (fd == -1) {
 		munmap(pc->idxmap, pc->idxsize);
 		return (false);
 	}
+	pc->map = malloc(sizeof(*pc->map));
+	if (pc->map == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	/* Mapped once: every read after this is from memory */
+	pack_map_open(fd, packpath, pc->map);
+	close(fd);
 	/* Checks the header once, not on every read */
-	pack_parse_header(pc->packfd, &packfileinfo, NULL);
-	if (fstat(pc->packfd, &sb) != 0) {
-		close(pc->packfd);
-		munmap(pc->idxmap, pc->idxsize);
-		return (false);
-	}
-	pc->packsize = sb.st_size;
+	pack_parse_header(pc->map, &packfileinfo, NULL);
 
 	strlcpy(pc->idxpath, idxpath, sizeof(pc->idxpath));
 	return (true);
@@ -1147,7 +1427,8 @@ pack_cache_flush(void)
 {
 	for (int i = 0; i < pack_cache_count; i++) {
 		munmap(pack_cache[i].idxmap, pack_cache[i].idxsize);
-		close(pack_cache[i].packfd);
+		pack_map_close(pack_cache[i].map);
+		free(pack_cache[i].map);
 	}
 	free(pack_cache);
 	pack_cache = NULL;
@@ -1208,7 +1489,7 @@ pack_cache_scan(void)
 static void
 pack_cache_check_offset(const struct pack_cache *pc, off_t offset)
 {
-	if (offset < 12 || offset > pc->packsize - 20 - 2) {
+	if (offset < 12 || (size_t)offset + 20 + 2 > pc->map->size) {
 		fprintf(stderr, "fatal: index points outside its pack: %s\n",
 		    pc->idxpath);
 		exit(128);
@@ -1311,6 +1592,15 @@ pack_lookup(const char *sha_str, struct pack_cache **found)
 	return (offset);
 }
 
+/* Whether sha, 40 hexadecimal digits, is in one of the packs */
+bool
+pack_object_exists(const char *sha)
+{
+	struct pack_cache *pc;
+
+	return (pack_lookup(sha, &pc) != -1);
+}
+
 /* Gets the offset and the .idx path of the pack holding the SHA */
 off_t
 pack_get_packfile_offset(char *sha_str, char *filename)
@@ -1325,23 +1615,24 @@ pack_get_packfile_offset(char *sha_str, char *filename)
 }
 
 static int
-pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packctx)
+pack_parse_header(const struct pack_map *pm, struct packfileinfo *packfileinfo,
+    SHA1_CTX *packctx)
 {
 	uint32_t version;
 	uint32_t nobjects;
-	unsigned char buf[4];
-	struct stat sb;
 
-	if (buf_read(packfd, buf, 4, read_sha_update, packctx) != 4 ||
-	    memcmp(buf, "PACK", 4)) {
+	if (!pack_map_need(pm, 4) || memcmp(pm->data, "PACK", 4)) {
 		fprintf(stderr, "error: bad object header. Git repository may be corrupt.\n");
 		exit(128);
 	}
-
-	if (buf_read(packfd, &version, 4, read_sha_update, packctx) != 4) {
+	if (!pack_map_need(pm, 12)) {
 		fprintf(stderr, "fatal: pack file truncated\n");
 		exit(128);
 	}
+	if (packctx != NULL)
+		SHA1_Update(packctx, pm->data, 12);
+	memcpy(&version, pm->data + 4, 4);
+	memcpy(&nobjects, pm->data + 8, 4);
 	packfileinfo->version = ntohl(version);
 	if (packfileinfo->version != 2) {
 		fprintf(stderr, "error: unsupported version: %d\n",
@@ -1349,14 +1640,14 @@ pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packc
 		exit(128);
 	}
 
-	if (buf_read(packfd, &nobjects, 4, read_sha_update, packctx) != 4) {
-		fprintf(stderr, "fatal: pack file truncated\n");
-		exit(128);
-	}
 	nobjects = ntohl(nobjects);
-	/* Each object takes at least 9 bytes, which bounds the count */
-	if (fstat(packfd, &sb) != 0 || nobjects > INT_MAX ||
-	    (off_t)nobjects > (sb.st_size >= 32 ? (sb.st_size - 32) / 9 : 0)) {
+	/*
+	 * Each object takes at least 9 bytes, which bounds the count. A pack
+	 * that is still downloading has no size yet: index-pack allocates as
+	 * objects arrive instead.
+	 */
+	if (nobjects > INT_MAX || (pm->stream == NULL &&
+	    nobjects > (pm->size >= 32 ? (pm->size - 32) / 9 : 0))) {
 		fprintf(stderr, "fatal: pack claims more objects than it can hold\n");
 		exit(128);
 	}
@@ -1368,42 +1659,41 @@ pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packc
 
 /* Reads all objects for index entries and checks the trailing SHA-1 */
 struct index_entry *
-pack_index_objects(int packfd, struct packfileinfo *packfileinfo,
-    SHA1_CTX *packctx, SHA1_CTX *idxctx)
+pack_index_objects(int packfd, struct pack_stream *ps,
+    struct packfileinfo *packfileinfo, SHA1_CTX *packctx, SHA1_CTX *idxctx)
 {
 	struct index_entry *index_entry;
-	unsigned char trailer[20];
-	struct stat sb;
+	struct pack_map pm;
+	size_t end;
 	off_t offset;
 
-	if (fstat(packfd, &sb) != 0) {
-		fprintf(stderr, "fatal: cannot stat pack file: %s\n",
-		    strerror(errno));
-		exit(128);
+	/*
+	 * With ps, another thread writes the pack: index it as it arrives.
+	 * Without the address space for that, index it once it is all there.
+	 */
+	if (ps == NULL || !pack_map_open_stream(packfd, ps, &pm)) {
+		if (ps != NULL)
+			(void)pack_stream_wait(ps);
+		pack_map_open(packfd, "pack file", &pm);
 	}
-	if (sb.st_size < 32) {
+	if (!pack_map_need(&pm, 32)) {
 		fprintf(stderr, "fatal: pack file truncated\n");
 		exit(128);
 	}
 
-	offset = pack_parse_header(packfd, packfileinfo, packctx);
-	index_entry = calloc(packfileinfo->nobjects > 0 ?
-	    packfileinfo->nobjects : 1, sizeof(struct index_entry));
-	if (index_entry == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
-	offset = pack_get_object_meta(packfd, offset, packfileinfo, index_entry,
+	offset = pack_parse_header(&pm, packfileinfo, packctx);
+	offset = pack_get_object_meta(&pm, offset, packfileinfo, &index_entry,
 	    packctx, idxctx);
 	SHA1_Final(packfileinfo->sha, packctx);
 
 	/* The objects end where the trailer starts, and nothing follows it */
-	if (offset + 20 != sb.st_size ||
-	    pread(packfd, trailer, 20, offset) != 20 ||
-	    memcmp(trailer, packfileinfo->sha, 20) != 0) {
+	end = (pm.stream != NULL) ? pack_stream_wait(pm.stream) : pm.size;
+	if ((size_t)offset + 20 != end || !pack_map_need(&pm, end) ||
+	    memcmp(pm.data + offset, packfileinfo->sha, 20) != 0) {
 		fprintf(stderr, "fatal: pack is corrupted (SHA1 mismatch)\n");
 		exit(128);
 	}
+	pack_map_close(&pm);
 	return (index_entry);
 }
 
@@ -1440,14 +1730,18 @@ pack_corrupt(const char *what)
 	exit(128);
 }
 
-/* Read one byte of an object header or die if the pack is cut short */
+/* Read the object header byte at *pos, or die if the pack is cut short */
 static uint8_t
-pack_header_byte(int packfd, SHA1_CTX *packctx, uLong *crc)
+pack_header_byte(const struct pack_map *pm, unsigned long *pos,
+    SHA1_CTX *packctx, uLong *crc)
 {
 	uint8_t c;
 
-	if (buf_read(packfd, &c, 1, read_sha_update, packctx) != 1)
+	if (!pack_map_need(pm, *pos + 1))
 		pack_corrupt("truncated object header");
+	c = pm->data[(*pos)++];
+	if (packctx != NULL)
+		SHA1_Update(packctx, &c, 1);
 	if (crc != NULL)
 		*crc = crc32(*crc, &c, 1);
 	return (c);
@@ -1455,21 +1749,21 @@ pack_header_byte(int packfd, SHA1_CTX *packctx, uLong *crc)
 
 /* Read a type and size header and return its length. Bad types are fatal */
 static unsigned long
-pack_read_type_size(int packfd, unsigned *type, unsigned long *size,
-    SHA1_CTX *packctx, uLong *crc)
+pack_read_type_size(const struct pack_map *pm, unsigned long *pos,
+    unsigned *type, unsigned long *size, SHA1_CTX *packctx, uLong *crc)
 {
 	unsigned long used = 1;
 	unsigned shift = 4;
 	uint8_t c;
 
-	c = pack_header_byte(packfd, packctx, crc);
+	c = pack_header_byte(pm, pos, packctx, crc);
 	*type = (c >> 4) & 7;
 	*size = c & 15;
 	while (c & 0x80) {
 		/* 60 bits of size is plenty: more would overflow the shift */
 		if (shift > 56)
 			pack_corrupt("object size too large");
-		c = pack_header_byte(packfd, packctx, crc);
+		c = pack_header_byte(pm, pos, packctx, crc);
 		*size += (unsigned long)(c & 0x7f) << shift;
 		shift += 7;
 		used++;
@@ -1494,20 +1788,21 @@ pack_read_type_size(int packfd, unsigned *type, unsigned long *size,
 
 /* Reads an OFS_DELTA's base offset, which must fall within the pack */
 static unsigned long
-pack_read_ofs_base(int packfd, unsigned long offset, unsigned long *hdrsize,
-    SHA1_CTX *packctx, uLong *crc)
+pack_read_ofs_base(const struct pack_map *pm, unsigned long *pos,
+    unsigned long offset, unsigned long *hdrsize, SHA1_CTX *packctx,
+    uLong *crc)
 {
 	unsigned long delta;
 	uint8_t c;
 
 	*hdrsize = 1;
-	c = pack_header_byte(packfd, packctx, crc);
+	c = pack_header_byte(pm, pos, packctx, crc);
 	delta = c & 0x7f;
 	while (c & 0x80) {
 		if (delta >= (ULONG_MAX >> 7) - 1)
 			pack_corrupt("delta base offset too large");
 		delta += 1;
-		c = pack_header_byte(packfd, packctx, crc);
+		c = pack_header_byte(pm, pos, packctx, crc);
 		delta = (delta << 7) + (c & 0x7f);
 		(*hdrsize)++;
 	}
@@ -1518,11 +1813,15 @@ pack_read_ofs_base(int packfd, unsigned long offset, unsigned long *hdrsize,
 
 /* Reads a REF_DELTA's base: the 20-byte SHA after its header */
 static void
-pack_read_ref_base(int packfd, unsigned char *sha, SHA1_CTX *packctx,
-    uLong *crc)
+pack_read_ref_base(const struct pack_map *pm, unsigned long *pos,
+    unsigned char *sha, SHA1_CTX *packctx, uLong *crc)
 {
-	if (buf_read(packfd, sha, 20, read_sha_update, packctx) != 20)
+	if (!pack_map_need(pm, *pos + 20))
 		pack_corrupt("truncated object header");
+	memcpy(sha, pm->data + *pos, 20);
+	*pos += 20;
+	if (packctx != NULL)
+		SHA1_Update(packctx, sha, 20);
 	if (crc != NULL)
 		*crc = crc32(*crc, sha, 20);
 }
@@ -1602,46 +1901,43 @@ pack_hmemo_flush(void)
 
 /* Reads, checks and remembers the header at offset */
 static struct hmemo *
-pack_hmemo_read(int packfd, const struct dcache_pack *pack, bool have_pack,
-    unsigned long offset)
+pack_hmemo_read(const struct pack_map *pm, unsigned long offset)
 {
-	static struct hmemo scratch;
 	struct hmemo *m;
-	unsigned long used, ofshdr = 0;
+	unsigned long used, ofshdr = 0, pos = offset;
+	unsigned h;
 
-	if (have_pack && (m = pack_hmemo_find(pack, offset)) != NULL)
+	if ((m = pack_hmemo_find(&pm->id, offset)) != NULL)
 		return (m);
 
-	if (have_pack && hmemo_count >= HMEMO_LIMIT)
+	if (hmemo_count >= HMEMO_LIMIT)
 		pack_hmemo_flush();
-	m = have_pack ? malloc(sizeof(*m)) : &scratch;
+	m = malloc(sizeof(*m));
 	if (m == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
 
-	if (lseek(packfd, offset, SEEK_SET) == -1)
+	if (!pack_map_need(pm, offset + 1))
 		pack_corrupt("bad delta base offset");
-	used = pack_read_type_size(packfd, &m->type, &m->size, NULL, NULL);
+	used = pack_read_type_size(pm, &pos, &m->type, &m->size, NULL, NULL);
 	m->base = 0;
 	if (m->type == OBJ_OFS_DELTA)
-		m->base = pack_read_ofs_base(packfd, offset, &ofshdr, NULL, NULL);
+		m->base = pack_read_ofs_base(pm, &pos, offset, &ofshdr, NULL,
+		    NULL);
 	else if (m->type == OBJ_REF_DELTA) {
 		/* Kept as a SHA: index-pack learns more SHAs as it goes */
-		pack_read_ref_base(packfd, m->refsha, NULL, NULL);
+		pack_read_ref_base(pm, &pos, m->refsha, NULL, NULL);
 		ofshdr = 20;
 	}
 	m->data = offset + used + ofshdr;
 	m->offset = offset;
 
-	if (have_pack) {
-		unsigned h = pack_hmemo_hash(pack, offset);
-
-		m->pack = *pack;
-		m->next = hmemo[h];
-		hmemo[h] = m;
-		hmemo_count++;
-	}
+	h = pack_hmemo_hash(&pm->id, offset);
+	m->pack = pm->id;
+	m->next = hmemo[h];
+	hmemo[h] = m;
+	hmemo_count++;
 	return (m);
 }
 
@@ -1651,17 +1947,14 @@ pack_hmemo_read(int packfd, const struct dcache_pack *pack, bool have_pack,
  * objectinfo->missing_base set.
  */
 static void
-pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
+pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
+    unsigned long first_delta,
     unsigned long first_size, pack_ref_lookup *lookup, void *larg,
     struct objectinfo *objectinfo)
 {
 	unsigned long *offsets = NULL, *sizes = NULL, *grown;
-	struct dcache_pack pack;
 	struct hmemo *m;
-	bool have_pack;
 	int n = 0, cap = 0;
-
-	have_pack = pack_dcache_pack_id(packfd, &pack);
 
 	for (;;) {
 		if (n == cap) {
@@ -1680,7 +1973,7 @@ pack_walk_delta_chain(int packfd, unsigned long base, unsigned long first_delta,
 			continue;
 		}
 
-		m = pack_hmemo_read(packfd, &pack, have_pack, base);
+		m = pack_hmemo_read(pm, base);
 		if (!pack_is_delta(m->type)) {
 			objectinfo->ftype = m->type;
 			objectinfo->ofsbase = m->data;
@@ -1725,24 +2018,25 @@ nomem:
  * walked. index-pack resolves such an object once it knows the base.
  */
 static void
-pack_object_header(int packfd, unsigned long offset,
+pack_object_header(const struct pack_map *pm, unsigned long offset,
     struct objectinfo *objectinfo, SHA1_CTX *packctx,
     pack_ref_lookup *lookup, void *larg)
 {
 	unsigned char refsha[20];
-	unsigned long base = 0, hdrsize = 0;
+	unsigned long base = 0, hdrsize = 0, pos = offset;
 	unsigned type;
 
-	if (lseek(packfd, offset, SEEK_SET) == -1)
+	if (!pack_map_need(pm, offset + 1))
 		pack_corrupt("bad object offset");
 
+	objectinfo->pack = pm;
 	objectinfo->offset = offset;
 	objectinfo->deltas = NULL;
 	objectinfo->deltasizes = NULL;
 	objectinfo->ndeltas = 0;
 	objectinfo->missing_base = 0;
-	objectinfo->used = pack_read_type_size(packfd, &type, &objectinfo->psize,
-	    packctx, &objectinfo->crc);
+	objectinfo->used = pack_read_type_size(pm, &pos, &type,
+	    &objectinfo->psize, packctx, &objectinfo->crc);
 	objectinfo->ptype = type;
 
 	if (!pack_is_delta(type)) {
@@ -1751,17 +2045,17 @@ pack_object_header(int packfd, unsigned long offset,
 	}
 
 	if (type == OBJ_OFS_DELTA)
-		base = pack_read_ofs_base(packfd, offset, &hdrsize, packctx,
+		base = pack_read_ofs_base(pm, &pos, offset, &hdrsize, packctx,
 		    &objectinfo->crc);
 	else {
-		pack_read_ref_base(packfd, refsha, packctx, &objectinfo->crc);
+		pack_read_ref_base(pm, &pos, refsha, packctx, &objectinfo->crc);
 		hdrsize = 20;
 	}
 	objectinfo->ofshdrsize = hdrsize;
 	if (type == OBJ_REF_DELTA &&
 	    !pack_ref_base(refsha, lookup, larg, &base, objectinfo))
 		return;
-	pack_walk_delta_chain(packfd, base, offset + objectinfo->used + hdrsize,
+	pack_walk_delta_chain(pm, base, offset + objectinfo->used + hdrsize,
 	    objectinfo->psize, lookup, larg, objectinfo);
 }
 
@@ -1862,7 +2156,6 @@ pack_content_handler(char *sha, packhandler packhandler, void *parg)
 {
 	struct pack_cache *pc;
 	off_t offset;
-	int packfd;
 	struct objectinfo objectinfo;
 
 	// Not strictly required, but needed to suppress a warning
@@ -1874,10 +2167,8 @@ pack_content_handler(char *sha, packhandler packhandler, void *parg)
 		fprintf(stderr, "fatal: ogit: Cannot retrieve %s\n", sha);
 		exit(128);
 	}
-	packfd = pc->packfd;
-
 	/* Also resolves the delta chain, see pack_object_header */
-	pack_object_header(packfd, offset, &objectinfo, NULL,
+	pack_object_header(pc->map, offset, &objectinfo, NULL,
 	    pack_cache_ref_lookup, pc);
 	if (objectinfo.missing_base) {
 		char base[41];
@@ -1889,7 +2180,7 @@ pack_content_handler(char *sha, packhandler packhandler, void *parg)
 		exit(128);
 	}
 
-	packhandler(packfd, &objectinfo, parg);
+	packhandler(&objectinfo, parg);
 }
 
 /*
@@ -1898,7 +2189,7 @@ pack_content_handler(char *sha, packhandler packhandler, void *parg)
  * Arguments: pargs is a pointer to a decompressed_object
  */
 void
-pack_buffer_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
+pack_buffer_cb(struct objectinfo *objectinfo, void *pargs)
 {
 	struct decompressed_object *decompressed_object = pargs;
 
@@ -1906,12 +2197,10 @@ pack_buffer_cb(int packfd, struct objectinfo *objectinfo, void *pargs)
 		decompressed_object->size = 0;
 		decompressed_object->data = NULL;
 		decompressed_object->deflated_size = 0;
-		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		zlib_deflate_caller_sized(packfd, NULL, NULL, buffer_cb,
-		    decompressed_object, objectinfo->psize);
+		pack_inflate_object(objectinfo, buffer_cb, decompressed_object);
 	}
 	else {
-		pack_delta_content(packfd, objectinfo, NULL);
+		pack_delta_content(objectinfo, NULL);
 		free(objectinfo->deltas);
 		decompressed_object->data = objectinfo->data;
 		decompressed_object->size = objectinfo->isize;

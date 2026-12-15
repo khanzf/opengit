@@ -468,7 +468,7 @@ clone_get_pack(struct transport_handler *chandler, struct smart_head *smart_head
 	for (int x = 0; x < smart_head->refcount; x++)
 		if (clone_wanted_ref(&smart_head->refs[x]))
 			want[nwant++] = smart_head->refs[x].sha;
-	transport_receive_pack(chandler, want, nwant);
+	transport_receive_pack(chandler, want, nwant, NULL, 0, NULL);
 	free(want);
 }
 

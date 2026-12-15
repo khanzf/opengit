@@ -29,10 +29,12 @@
 #define PACK_H
 
 #include <sys/types.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <zlib.h>
 #include "common.h"
+#include "zlib-handler.h"
 
 
 /*
@@ -69,7 +71,10 @@ struct packfileinfo {
 	unsigned char	ctx[20];
 };
 
+struct pack_map;
+
 struct objectinfo {
+	const struct pack_map *pack;	// The mapped pack it is read from
 	unsigned long	offset;		// The object header from the file's start
 	uLong		crc;
 
@@ -110,7 +115,19 @@ struct index_generate_arg {
 	SHA1_CTX	shactx;
 };
 
-typedef void 	 packhandler(int, struct objectinfo *, void *);
+/*
+ * A pack file that is still being written, by another thread. The writer
+ * reports each write, so that it can be indexed as it arrives.
+ */
+struct pack_stream {
+	pthread_mutex_t	 lock;
+	pthread_cond_t	 cond;
+	size_t		 written;	/* Bytes in the file so far */
+	bool		 done;		/* Nothing more will be written */
+	size_t		 seen;		/* What the reader last saw, its own */
+};
+
+typedef void 	 packhandler(struct objectinfo *, void *);
 /* Gives the offset of a REF_DELTA base in the same pack, or -1 */
 typedef off_t	 pack_ref_lookup(const unsigned char *sha, void *arg);
 
@@ -122,9 +139,16 @@ pack_is_delta(unsigned int ptype)
 }
 
 off_t		 pack_get_packfile_offset(char *sha_str, char *filename);
-struct index_entry *pack_index_objects(int packfd, struct packfileinfo *packfileinfo,
-		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
-void		 pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx);
+struct index_entry *pack_index_objects(int packfd, struct pack_stream *ps,
+		     struct packfileinfo *packfileinfo, SHA1_CTX *packctx,
+		     SHA1_CTX *idxctx);
+void		 pack_stream_init(struct pack_stream *ps);
+void		 pack_stream_wrote(struct pack_stream *ps, size_t n);
+void		 pack_stream_done(struct pack_stream *ps);
+void		 pack_stream_destroy(struct pack_stream *ps);
+void		 pack_delta_content(struct objectinfo *objectinfo, SHA1_CTX *packctx);
+void		 pack_inflate_object(struct objectinfo *objectinfo,
+		     inflated_handler inflated_handler, void *arg);
 int		 pack_mkstemp(const char *path, const char *template, char *tmp,
 		     size_t len, bool umasked);
 void		 pack_rename(const char *from, const char *to);
@@ -136,8 +160,9 @@ void		 pack_content_handler(char *sha, packhandler packhandler, void *args);
 void		 pack_find_prefix(const char *hex, size_t len,
 		     void (*cb)(const unsigned char *, void *), void *arg);
 unsigned long	 pack_count_objects(void);
-void		 pack_buffer_cb(int packfd, struct objectinfo *objectinfo, void *pargs);
-void		 get_type_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs);
-void		 write_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs);
+bool		 pack_object_exists(const char *sha);
+void		 pack_buffer_cb(struct objectinfo *objectinfo, void *pargs);
+void		 get_type_pack_cb(struct objectinfo *objectinfo, void *pargs);
+void		 write_pack_cb(struct objectinfo *objectinfo, void *pargs);
 
 #endif

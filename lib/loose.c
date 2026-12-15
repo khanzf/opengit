@@ -26,6 +26,7 @@
  */
 
 
+#include <sys/stat.h>
 #include <dirent.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -153,6 +154,20 @@ loose_find_prefix(const char *hex, size_t len,
 		cb(bin, arg);
 	}
 	closedir(d);
+}
+
+/* Whether sha, 40 lowercase hexadecimal digits, is a loose object */
+bool
+loose_object_exists(const char *sha)
+{
+	char path[PATH_MAX];
+	struct stat sb;
+
+	if (!common_sha_hex_valid(sha))
+		return (false);
+	snprintf(path, sizeof(path), "%s/objects/%.2s/%s", dotgitpath, sha,
+	    sha + 2);
+	return (lstat(path, &sb) == 0 && S_ISREG(sb.st_mode));
 }
 
 /*

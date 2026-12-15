@@ -44,6 +44,7 @@ static void	ini_init_regex();
 
 static regex_t re_core_header;
 static regex_t re_remote_header;
+static regex_t re_branch_header;
 static regex_t re_variable;
 
 struct section *sections = NULL;
@@ -79,7 +80,8 @@ config_parser()
 		line[strcspn(line, "\n")] = '\0'; // chomp()
 
 		if (regexec(&re_core_header, line, 2, pmatch, 0) != REG_NOMATCH ||
-		    regexec(&re_remote_header, line, 4, pmatch, 0) != REG_NOMATCH) {
+		    regexec(&re_remote_header, line, 4, pmatch, 0) != REG_NOMATCH ||
+		    regexec(&re_branch_header, line, 4, pmatch, 0) != REG_NOMATCH) {
 			new_section = calloc(1, sizeof(struct section));
 			if (new_section == NULL) {
 				fprintf(stderr, "Unable to allocate memory\n");
@@ -100,6 +102,16 @@ config_parser()
 				new_section->repo_name = malloc(sz + 1);
 				strlcpy(new_section->repo_name, line + pmatch[2].rm_so,
 				   sz + 1);
+			}
+			else if (strncmp(tmp, "branch", 6) == 0) {
+				new_section->type = BRANCH;
+				sz = pmatch[2].rm_eo - pmatch[2].rm_so;
+				new_section->repo_name = strndup(line +
+				    pmatch[2].rm_so, sz);
+				if (new_section->repo_name == NULL) {
+					fprintf(stderr, "Unable to allocate memory\n");
+					exit(ENOMEM);
+				}
 			}
 
 			new_section->next = NULL;
@@ -175,6 +187,11 @@ config_parser()
 				current_section->url = tmpval;
 			else if (!strcmp(tmpvar, "fetch"))
 				current_section->fetch = tmpval;
+			/* Matches for Branch */
+			else if (!strcmp(tmpvar, "remote"))
+				current_section->remote = tmpval;
+			else if (!strcmp(tmpvar, "merge"))
+				current_section->merge = tmpval;
 			else
 				free(tmpval);
 			continue;
@@ -267,5 +284,6 @@ ini_init_regex()
 {
 	regcomp(&re_core_header, "^\\[(core)\\]", REG_EXTENDED);
 	regcomp(&re_remote_header, "^\\[(remote) \"([a-zA-Z0-9_.-]+)\"\\]", REG_EXTENDED);
+	regcomp(&re_branch_header, "^\\[(branch) \"([^\"]+)\"\\]", REG_EXTENDED);
 	regcomp(&re_variable, "([A-Za-z0-9_]+)[\\s ]*=[\\s ]*([A-Za-z0-9_$&+,:;=?@#|'<>.^*()%!-/]+)", REG_EXTENDED);
 }

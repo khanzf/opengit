@@ -75,6 +75,7 @@ struct symref {
 
 struct ref {
 	char			 sha[HASH_SIZE+1];
+	char			 peeled[HASH_SIZE+1];	/* a tag's object, or "" */
 	char			*path;
 };
 
@@ -90,7 +91,8 @@ struct smart_head {
 
 int	proto_parse_response(const char *response, size_t len,
 	    struct smart_head *smart_head);
-size_t	proto_process_pack(int packfd, FILE *stream);
+struct pack_stream;
+size_t	proto_process_pack(int packfd, FILE *stream, struct pack_stream *ps);
 
 
 #endif

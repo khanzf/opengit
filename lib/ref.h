@@ -29,8 +29,19 @@
 #define REF_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
-bool	ref_object_exists(const char *sha);
-bool	ref_resolve(const char *name, char *sha);
+typedef void (*ref_foreach_cb)(const char *name, const char *sha, void *arg);
+
+bool	 ref_object_exists(const char *sha);
+int	 ref_object_type(const char *hex);
+char	*ref_object_content(const char *hex, size_t *size);
+bool	 ref_resolve(const char *name, char *sha);
+bool	 ref_read(const char *name, char *sha);
+bool	 ref_read_symref(const char *name, char *target, size_t size);
+bool	 ref_write(const char *name, const char *sha);
+bool	 ref_write_symref(const char *name, const char *target);
+void	 ref_foreach(ref_foreach_cb cb, void *arg);
+int	 ref_abbrev(const char *sha);
 
 #endif

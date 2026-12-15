@@ -34,6 +34,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -118,35 +119,18 @@ transport_grow(char **buf, size_t *cap, size_t need)
 	*cap = newcap;
 }
 
+/* Append text as a pkt-line, or a flush packet if text is NULL */
 static int
-transport_build_done(char **content, size_t *cap, int content_length)
+transport_build_pkt(char **content, size_t *cap, int content_length,
+    const char *text)
 {
-	transport_grow(content, cap, content_length + 14);
-	strlcpy(*content+content_length, "00000009done\n\0", 14);
-	return (13); // Always the same length
-}
-
-/* Only the capabilities argument is optional: they go on the first want */
-static int
-transport_build_want(char **content, size_t *cap, int content_length,
-    const char *capabilities, const char *sha)
-{
-	char line[3000]; // XXX Bad approach
 	int len;
 
-	if (capabilities != NULL) {
-		/* size + want + space + SHA(40) + space + capabilities + newline */
-		len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1 + strlen(capabilities) + 1;
-		snprintf(line, sizeof(line), "%04xwant %s %s\n", len, sha,
-		    capabilities);
-	} else {
-		/* size + want + space + SHA(40) + newline */
-		len = PKTSIZELEN + 4 + 1 + HASH_SIZE + 1;
-		snprintf(line, sizeof(line), "%04xwant %s\n", len, sha);
-	}
+	/* A flush packet is a length of 0000 */
+	len = PKTSIZELEN + (text != NULL ? strlen(text) : 0);
 	transport_grow(content, cap, content_length + len + 1);
-	strlcpy(*content+content_length, line, len+1);
-
+	snprintf(*content + content_length, len + 1, "%04x%s",
+	    text != NULL ? len : 0, text != NULL ? text : "");
 	return (len);
 }
 
@@ -157,21 +141,25 @@ transport_sha_cmp(const void *a, const void *b)
 }
 
 /*
- * Build the request for the nwant objects in want. The first carries the
+ * Build the request for the nwant objects in want, telling the remote
+ * about the nhave commits in have. The first want carries the
  * capabilities, the rest are sorted so each SHA is sent once.
  */
 static int
-transport_build_request(const char **want, int nwant, char **content)
+transport_build_request(const char **want, int nwant, const char **have,
+    int nhave, char **content)
 {
+	char line[256];
 	int content_length;
 	int x;
 	size_t cap = 0;
-	char *capabilities = "multi_ack_detailed no-done side-band-64k ofs-delta deepen-since deepen-not agent=opengit/0.0.1-pre";
+	char *capabilities = "multi_ack_detailed no-done side-band-64k ofs-delta deepen-since deepen-not include-tag agent=opengit/0.0.1-pre";
 
 	content_length = 0;
 
-	content_length += transport_build_want(content, &cap,
-	    content_length, capabilities, want[0]);
+	snprintf(line, sizeof(line), "want %s %s\n", want[0], capabilities);
+	content_length += transport_build_pkt(content, &cap, content_length,
+	    line);
 
 	/* A duplicate is next to it once sorted */
 	qsort(want + 1, nwant - 1, sizeof(*want), transport_sha_cmp);
@@ -179,12 +167,21 @@ transport_build_request(const char **want, int nwant, char **content)
 		if (strcmp(want[x], want[0]) == 0 ||
 		    (x > 1 && strcmp(want[x], want[x - 1]) == 0))
 			continue;
-		content_length += transport_build_want(content, &cap,
-		    content_length, NULL, want[x]);
+		snprintf(line, sizeof(line), "want %s\n", want[x]);
+		content_length += transport_build_pkt(content, &cap,
+		    content_length, line);
 	}
+	content_length += transport_build_pkt(content, &cap, content_length,
+	    NULL);
 
-	content_length += transport_build_done(content, &cap,
-	    content_length);
+	/* Then the commits we have, all at once, then done */
+	for (x = 0; x < nhave; x++) {
+		snprintf(line, sizeof(line), "have %s\n", have[x]);
+		content_length += transport_build_pkt(content, &cap,
+		    content_length, line);
+	}
+	content_length += transport_build_pkt(content, &cap, content_length,
+	    "done\n");
 
 	return (content_length);
 }
@@ -297,44 +294,74 @@ again:
 	return (ret);
 }
 
+struct transport_download {
+	int			 packfd;
+	FILE			*stream;
+	struct pack_stream	*ps;
+};
+
+/* Thread: write the pack the remote sends, telling the indexer as it goes */
+static void *
+transport_download(void *arg)
+{
+	struct transport_download *td = arg;
+
+	proto_process_pack(td->packfd, td->stream, td->ps);
+	pack_stream_done(td->ps);
+	return (NULL);
+}
+
 /*
- * Ask for the nwant objects in want and store the pack the remote sends,
- * indexed, as pack-<checksum>.pack, .rev and .idx in objects/pack.
+ * Ask for the nwant objects in want, telling the remote about the nhave
+ * commits in have, and store the pack it sends, indexed, as
+ * pack-<checksum>.pack, .rev and .idx in objects/pack. If objects is not
+ * NULL, set it to the pack's object IDs, 20 bytes each. Return how many.
  */
-void
+int
 transport_receive_pack(struct transport_handler *chandler, const char **want,
-    int nwant)
+    int nwant, const char **have, int nhave, unsigned char **objects)
 {
 	struct packfileinfo packfileinfo;
 	struct index_entry *index_entry;
 	char path[PATH_MAX], packtmp[PATH_MAX];
 	char packpath[PATH_MAX], idxpath[PATH_MAX], revpath[PATH_MAX];
 	char *content = NULL;
+	struct transport_download td;
+	struct pack_stream ps;
+	pthread_t downloader;
 	SHA1_CTX packctx;
 	SHA1_CTX idxctx;
-	FILE *stream;
-	int packfd, len;
+	int packfd, len, error;
 
 	/* Downloaded under a temporary name, as git does, then named */
 	snprintf(path, PATH_MAX, "%s/objects/pack/", dotgitpath);
 	packfd = pack_mkstemp(path, "tmp_pack_XXXXXX", packtmp,
 	    sizeof(packtmp), true);
 
-	transport_build_request(want, nwant, &content);
-	stream = chandler->get_pack_stream(chandler, content);
-	proto_process_pack(packfd, stream);
-	fclose(stream);
-	free(content);
+	transport_build_request(want, nwant, have, nhave, &content);
+	td.stream = chandler->get_pack_stream(chandler, content);
+	td.packfd = packfd;
+	td.ps = &ps;
+	pack_stream_init(&ps);
 
-	/* Jump to the beginning of the file */
-	lseek(packfd, 0, SEEK_SET);
+	/* One thread downloads, this one resolves deltas as the pack arrives */
+	error = pthread_create(&downloader, NULL, transport_download, &td);
+	if (error != 0) {
+		fprintf(stderr, "fatal: unable to create thread: %s\n",
+		    strerror(error));
+		exit(128);
+	}
 
 	SHA1_Init(&packctx);
 	SHA1_Init(&idxctx);
 
 	/* Index every object, checking the pack against its checksum */
-	index_entry = pack_index_objects(packfd, &packfileinfo, &packctx,
+	index_entry = pack_index_objects(packfd, &ps, &packfileinfo, &packctx,
 	    &idxctx);
+	pthread_join(downloader, NULL);
+	pack_stream_destroy(&ps);
+	fclose(td.stream);
+	free(content);
 	if (fsync(packfd) == -1 || close(packfd) == -1) {
 		fprintf(stderr, "fatal: unable to write %s: %s\n", packtmp,
 		    strerror(errno));
@@ -360,5 +387,15 @@ transport_receive_pack(struct transport_handler *chandler, const char **want,
 	pack_rename(packtmp, packpath);
 	pack_write_index_files(&packfileinfo, index_entry, &idxctx, idxpath,
 	    revpath, true);
+	if (objects != NULL) {
+		*objects = reallocarray(NULL, packfileinfo.nobjects + 1, 20);
+		if (*objects == NULL) {
+			fprintf(stderr, "Unable to allocate memory.\n");
+			exit(ENOMEM);
+		}
+		for (int x = 0; x < packfileinfo.nobjects; x++)
+			memcpy(*objects + x * 20, index_entry[x].digest, 20);
+	}
 	free(index_entry);
+	return (packfileinfo.nobjects);
 }
