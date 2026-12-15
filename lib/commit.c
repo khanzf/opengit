@@ -47,14 +47,14 @@
 
 /* Resize an array, or exit */
 void *
-commit_alloc(void *p, size_t n, size_t size)
+commit_alloc(void *ptr, size_t count, size_t size)
 {
-	p = reallocarray(p, n, size);
-	if (p == NULL) {
+	ptr = reallocarray(ptr, count, size);
+	if (ptr == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	return (p);
+	return (ptr);
 }
 
 static size_t
@@ -107,28 +107,28 @@ commit_set_slot(struct commit_set *s, const char *sha, bool add, bool *added)
 
 /* Add sha to the set. Return false if it was already there */
 bool
-commit_set_add(struct commit_set *s, const char *sha)
+commit_set_add(struct commit_set *set, const char *sha)
 {
 	bool added;
 
-	commit_set_slot(s, sha, true, &added);
+	commit_set_slot(set, sha, true, &added);
 	return (added);
 }
 
 /* Whether sha is in the set */
 bool
-commit_set_has(const struct commit_set *s, const char *sha)
+commit_set_has(const struct commit_set *set, const char *sha)
 {
-	return (commit_set_slot((struct commit_set *)s, sha, false,
+	return (commit_set_slot((struct commit_set *)set, sha, false,
 	    NULL) != NULL);
 }
 
 void
-commit_set_free(struct commit_set *s)
+commit_set_free(struct commit_set *set)
 {
-	free(s->slot);
-	s->slot = NULL;
-	s->n = s->cap = 0;
+	free(set->slot);
+	set->slot = NULL;
+	set->n = set->cap = 0;
 }
 
 /* Read the commit sha. Return false if it is missing or not a commit */
@@ -170,22 +170,23 @@ commit_peel_tag(const char *sha, char *target)
 
 /* Read the commit sha with its date and parents, and queue it */
 static bool
-commit_queue_append(struct commit_queue *q, const char *sha)
+commit_queue_append(struct commit_queue *queue, const char *sha)
 {
 	struct commitcontent cc;
-	struct commit_entry *c;
+	struct commit_entry *entry;
 
 	if (!commit_read(sha, &cc))
 		return (false);
-	if (q->n == q->cap) {
-		q->cap = q->cap > 0 ? q->cap * 2 : 64;
-		q->c = commit_alloc(q->c, q->cap, sizeof(*q->c));
+	if (queue->n == queue->cap) {
+		queue->cap = queue->cap > 0 ? queue->cap * 2 : 64;
+		queue->c = commit_alloc(queue->c, queue->cap,
+		    sizeof(*queue->c));
 	}
-	c = &q->c[q->n++];
-	strlcpy(c->sha, sha, sizeof(c->sha));
-	c->when = cc.committer_time;
-	c->parent = cc.parent;
-	c->nparent = cc.numparent;
+	entry = &queue->c[queue->n++];
+	strlcpy(entry->sha, sha, sizeof(entry->sha));
+	entry->when = cc.committer_time;
+	entry->parent = cc.parent;
+	entry->nparent = cc.numparent;
 	cc.parent = NULL;
 	cc.numparent = 0;
 	free_commitcontent(&cc);
@@ -194,69 +195,69 @@ commit_queue_append(struct commit_queue *q, const char *sha)
 
 /* Queue the commit sha, once, with its date and parents */
 void
-commit_queue_push(struct commit_queue *q, const char *sha)
+commit_queue_push(struct commit_queue *queue, const char *sha)
 {
-	if (!common_sha_hex_valid(sha) || !commit_set_add(&q->seen, sha))
+	if (!common_sha_hex_valid(sha) || !commit_set_add(&queue->seen, sha))
 		return;
-	commit_queue_append(q, sha);
+	commit_queue_append(queue, sha);
 }
 
 /* Take the newest commit off the queue */
 bool
-commit_queue_pop(struct commit_queue *q, struct commit_entry *out)
+commit_queue_pop(struct commit_queue *queue, struct commit_entry *out)
 {
 	size_t best = 0;
 
-	if (q->n == 0)
+	if (queue->n == 0)
 		return (false);
-	for (size_t i = 1; i < q->n; i++)
-		if (q->c[i].when > q->c[best].when)
+	for (size_t i = 1; i < queue->n; i++)
+		if (queue->c[i].when > queue->c[best].when)
 			best = i;
-	*out = q->c[best];
-	q->c[best] = q->c[--q->n];
+	*out = queue->c[best];
+	queue->c[best] = queue->c[--queue->n];
 	return (true);
 }
 
 void
-commit_entry_free(struct commit_entry *c)
+commit_entry_free(struct commit_entry *entry)
 {
-	for (int i = 0; i < c->nparent; i++)
-		free(c->parent[i]);
-	free(c->parent);
+	for (int i = 0; i < entry->nparent; i++)
+		free(entry->parent[i]);
+	free(entry->parent);
 }
 
 void
-commit_queue_free(struct commit_queue *q)
+commit_queue_free(struct commit_queue *queue)
 {
-	for (size_t i = 0; i < q->n; i++)
-		commit_entry_free(&q->c[i]);
-	free(q->c);
-	commit_set_free(&q->seen);
+	for (size_t i = 0; i < queue->n; i++)
+		commit_entry_free(&queue->c[i]);
+	free(queue->c);
+	commit_set_free(&queue->seen);
 }
 
 /* Mark sha as reached with flags, and queue it if that is news */
 static void
-commit_paint(struct commit_queue *q, const char *sha, unsigned flags)
+commit_paint(struct commit_queue *queue, const char *sha, unsigned flags)
 {
 	struct commit_slot *slot;
 
 	if (!common_sha_hex_valid(sha))
 		return;
-	slot = commit_set_slot(&q->seen, sha, true, NULL);
+	slot = commit_set_slot(&queue->seen, sha, true, NULL);
 	if ((slot->flags & flags) == flags)
 		return;
 	/* A missing commit stays unreached */
-	if (commit_queue_append(q, sha))
+	if (commit_queue_append(queue, sha))
 		slot->flags |= flags;
 }
 
 /* The flags sha was reached with */
 static unsigned
-commit_flags(struct commit_queue *q, const char *sha)
+commit_flags(struct commit_queue *queue, const char *sha)
 {
 	struct commit_slot *slot;
 
-	slot = commit_set_slot(&q->seen, sha, false, NULL);
+	slot = commit_set_slot(&queue->seen, sha, false, NULL);
 	return (slot != NULL ? slot->flags : 0);
 }
 
@@ -268,27 +269,27 @@ commit_flags(struct commit_queue *q, const char *sha)
 bool
 commit_is_ancestor(const char *old, const char *new)
 {
-	struct commit_queue q = { 0 };
-	struct commit_entry c;
+	struct commit_queue queue = { 0 };
+	struct commit_entry entry;
 	unsigned flags;
 	bool found, live;
 
-	commit_paint(&q, new, COMMIT_FROM_NEW);
-	commit_paint(&q, old, COMMIT_FROM_OLD);
-	found = (commit_flags(&q, old) & COMMIT_FROM_NEW) != 0;
+	commit_paint(&queue, new, COMMIT_FROM_NEW);
+	commit_paint(&queue, old, COMMIT_FROM_OLD);
+	found = (commit_flags(&queue, old) & COMMIT_FROM_NEW) != 0;
 	while (!found) {
 		live = false;
-		for (size_t i = 0; i < q.n && !live; i++)
-			live = commit_flags(&q, q.c[i].sha) !=
+		for (size_t i = 0; i < queue.n && !live; i++)
+			live = commit_flags(&queue, queue.c[i].sha) !=
 			    COMMIT_FROM_BOTH;
-		if (!live || !commit_queue_pop(&q, &c))
+		if (!live || !commit_queue_pop(&queue, &entry))
 			break;
-		flags = commit_flags(&q, c.sha);
-		for (int i = 0; i < c.nparent; i++)
-			commit_paint(&q, c.parent[i], flags);
-		commit_entry_free(&c);
-		found = (commit_flags(&q, old) & COMMIT_FROM_NEW) != 0;
+		flags = commit_flags(&queue, entry.sha);
+		for (int i = 0; i < entry.nparent; i++)
+			commit_paint(&queue, entry.parent[i], flags);
+		commit_entry_free(&entry);
+		found = (commit_flags(&queue, old) & COMMIT_FROM_NEW) != 0;
 	}
-	commit_queue_free(&q);
+	commit_queue_free(&queue);
 	return (found);
 }

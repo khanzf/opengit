@@ -130,32 +130,32 @@ int
 git_repository_path()
 {
 	char cwd[PATH_MAX];
-	char *d;
-	int s;
+	char *dir;
+	int statret;
 	char path[PATH_MAX];
 	struct stat sb;
 	int ret = 1;
 
-	d = getcwd(cwd, sizeof(cwd));
-	if (d == NULL) {
+	dir = getcwd(cwd, sizeof(cwd));
+	if (dir == NULL) {
 		fprintf(stderr, "Unable to get current directory: %s\n", strerror(errno));
 		exit(errno);
 	}
 
 	/* XXX Is there a better way to do this? */
 
-	while (strncmp(d, "/\0", 2) != 0) {
-		snprintf(path, sizeof(path), "%s/.git", d);
-		s = stat(path, &sb);
-		if (s == -1) {
-			d = dirname(d);
-			if (d == NULL) {
+	while (strncmp(dir, "/\0", 2) != 0) {
+		snprintf(path, sizeof(path), "%s/.git", dir);
+		statret = stat(path, &sb);
+		if (statret == -1) {
+			dir = dirname(dir);
+			if (dir == NULL) {
 				ret = -1;
 				break;
 			}
 			continue;
 		}
-		else if (s == 0) {
+		else if (statret == 0) {
 			ret = 0;
 			strlcpy(dotgitpath, path, sizeof(dotgitpath));
 			break;
@@ -226,12 +226,12 @@ sha_str_to_bin_network(char *str, uint8_t *bin)
  *
  */
 static bool
-common_parse_ident(const char *s, char **name, char **email, time_t *when,
+common_parse_ident(const char *ident, char **name, char **email, time_t *when,
     char **tz)
 {
 	const char *lt, *gt, *last_gt, *end, *p, *q;
 
-	lt = strchr(s, '<');
+	lt = strchr(ident, '<');
 	if (lt == NULL)
 		return (false);
 	gt = strchr(lt + 1, '>');
@@ -239,7 +239,7 @@ common_parse_ident(const char *s, char **name, char **email, time_t *when,
 		return (false);
 	last_gt = strrchr(gt, '>');
 
-	p = s;
+	p = ident;
 	for (end = lt; end > p && isspace((unsigned char)end[-1]); end--)
 		;
 	*name = strndup(p, end - p);
@@ -253,7 +253,7 @@ common_parse_ident(const char *s, char **name, char **email, time_t *when,
 	for (q = p; *q >= '0' && *q <= '9'; q++)
 		;
 	if (q > p) {
-		time_t t = strtoll(p, NULL, 10);
+		time_t stamp = strtoll(p, NULL, 10);
 		for (p = q; isspace((unsigned char)*p); p++)
 			;
 		for (q = p + 1; *p != '\0' && (*p == '+' || *p == '-') &&
@@ -261,7 +261,7 @@ common_parse_ident(const char *s, char **name, char **email, time_t *when,
 			;
 		/* Without a valid zone the date counts as missing */
 		if (q > p + 1 && (*p == '+' || *p == '-')) {
-			*when = t;
+			*when = stamp;
 			*tz = strndup(p, q - p);
 		}
 	}
@@ -500,7 +500,7 @@ char *
 common_quote_path(const char *name)
 {
 	const unsigned char *p;
-	char *out, *o;
+	char *out, *cursor;
 	bool need = false;
 
 	for (p = (const unsigned char *)name; *p != '\0'; p++)
@@ -514,8 +514,8 @@ common_quote_path(const char *name)
 	if (!need)
 		return (strcpy(out, name));
 
-	o = out;
-	*o++ = '"';
+	cursor = out;
+	*cursor++ = '"';
 	for (p = (const unsigned char *)name; *p != '\0'; p++) {
 		const char *esc = NULL;
 
@@ -531,14 +531,14 @@ common_quote_path(const char *name)
 		case '\\': esc = "\\\\"; break;
 		}
 		if (esc != NULL) {
-			memcpy(o, esc, 2);
-			o += 2;
+			memcpy(cursor, esc, 2);
+			cursor += 2;
 		} else if (*p < 0x20 || *p >= 0x7f) {
-			o += sprintf(o, "\\%03o", *p);
+			cursor += sprintf(cursor, "\\%03o", *p);
 		} else
-			*o++ = *p;
+			*cursor++ = *p;
 	}
-	*o++ = '"';
-	*o = '\0';
+	*cursor++ = '"';
+	*cursor = '\0';
 	return (out);
 }

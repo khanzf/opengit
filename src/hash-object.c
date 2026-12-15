@@ -96,7 +96,7 @@ add_zlib_content(z_stream *strm, FILE *dest, int flush)
 static int
 hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype)
 {
-	int r;
+	int ret;
 	int flush;
 	int destfd;
 	int used = 0;
@@ -120,10 +120,10 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 		strm.zalloc = Z_NULL;
 		strm.zfree = Z_NULL;
 		strm.opaque = Z_NULL;
-		r = deflateInit(&strm, Z_BEST_SPEED);
-		if (r != Z_OK) {
+		ret = deflateInit(&strm, Z_BEST_SPEED);
+		if (ret != Z_OK) {
 			fprintf(stderr, "Unable to initiate zlib object, exiting.\n");
-			exit(r);
+			exit(ret);
 		}
 
 		destfd = mkstemp(tpath);
@@ -153,13 +153,13 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 		used = used + CHUNK;
 
 		if (flags & CMD_HASH_OBJECT_WRITE)
-			r = add_zlib_content(&strm, dest, flush);
+			ret = add_zlib_content(&strm, dest, flush);
 	} while(flush != Z_FINISH);
 
 	SHA1_End(&context, checksum);
 
 	if (flags & CMD_HASH_OBJECT_WRITE) {
-		assert(r == Z_STREAM_END);
+		assert(ret == Z_STREAM_END);
 		(void)deflateEnd(&strm);
 		/* Flush and close the object before it is renamed into place */
 		if (fclose(dest) != 0) {
@@ -187,7 +187,7 @@ hash_object_main(int argc, char *argv[])
 {
 	int ret = 0;
 	int ch;
-	int q = 0;
+	int nopts = 0;
 	int8_t flags = 0;
 	struct decompressed_object dobject;
 
@@ -197,19 +197,19 @@ hash_object_main(int argc, char *argv[])
 		switch(ch) {
 		case 'w':
 			flags |= CMD_HASH_OBJECT_WRITE; 
-			q++;
+			nopts++;
 			break;
 		case 1:
 			flags |= CMD_HASH_OBJECT_STDIN;
-			q++;
+			nopts++;
 			break;
 		default:
 			printf("Currently not implemented\n");
 			hash_object_usage(0);
 			return (-1);
 		}
-	argc = argc - q;
-	argv = argv + q;
+	argc = argc - nopts;
+	argv = argv + nopts;
 
 	/* Only writing an object needs a repository */
 	if (git_repository_path() != 0 && (flags & CMD_HASH_OBJECT_WRITE)) {

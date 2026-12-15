@@ -156,11 +156,11 @@ static void
 worktree_hash_start(SHA1_CTX *ctx, uintmax_t size)
 {
 	char hdr[32];
-	int n;
+	int hdrlen;
 
-	n = snprintf(hdr, sizeof(hdr), "blob %ju", size);
+	hdrlen = snprintf(hdr, sizeof(hdr), "blob %ju", size);
 	SHA1_Init(ctx);
-	SHA1_Update(ctx, hdr, n + 1);
+	SHA1_Update(ctx, hdr, hdrlen + 1);
 }
 
 /* Whether the regular file base in fd hashes to sha */
@@ -172,7 +172,7 @@ worktree_file_matches(int dirfd, const char *base, const struct stat *st,
 	struct stat now;
 	SHA1_CTX ctx;
 	uintmax_t total = 0;
-	ssize_t r;
+	ssize_t nread;
 	int fd;
 
 	fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
@@ -186,11 +186,11 @@ worktree_file_matches(int dirfd, const char *base, const struct stat *st,
 		return (false);
 	}
 	worktree_hash_start(&ctx, (uintmax_t)now.st_size);
-	while ((r = read(fd, buf, sizeof(buf))) > 0) {
-		SHA1_Update(&ctx, buf, r);
-		total += r;
+	while ((nread = read(fd, buf, sizeof(buf))) > 0) {
+		SHA1_Update(&ctx, buf, nread);
+		total += nread;
 	}
-	if (r == -1)
+	if (nread == -1)
 		worktree_fail(path);
 	close(fd);
 	SHA1_Final(digest, &ctx);
@@ -226,18 +226,18 @@ worktree_read_all(int fd, char *buf, size_t len, SHA1_CTX *ctx,
     const char *path)
 {
 	size_t total = 0;
-	ssize_t r;
+	ssize_t nread;
 
 	while (total < len) {
-		r = read(fd, buf + total, len - total);
-		if (r == -1 && errno == EINTR)
+		nread = read(fd, buf + total, len - total);
+		if (nread == -1 && errno == EINTR)
 			continue;
-		if (r == -1)
+		if (nread == -1)
 			worktree_fail(path);
-		if (r == 0)
+		if (nread == 0)
 			break;
-		SHA1_Update(ctx, buf + total, r);
-		total += r;
+		SHA1_Update(ctx, buf + total, nread);
+		total += nread;
 	}
 	return (total);
 }
@@ -251,7 +251,7 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 	struct stat now;
 	SHA1_CTX ctx;
 	uintmax_t total = 0;
-	size_t n;
+	size_t nread;
 	int fd;
 
 	fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
@@ -279,9 +279,10 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 		    path);
 	} else {
 		/* Too big to keep: only hash it */
-		while ((n = worktree_read_all(fd, chunk, sizeof(chunk), &ctx,
+		while ((nread = worktree_read_all(fd, chunk, sizeof(chunk),
+		    &ctx,
 		    path)) > 0)
-			total += n;
+			total += nread;
 	}
 	close(fd);
 	if (total != (uintmax_t)now.st_size) {
@@ -395,7 +396,7 @@ worktree_scan(int fd, char *path, size_t len, worktree_tracked *tracked,
 	struct stat st;
 	DIR *dir;
 	bool found = false;
-	int sub, n;
+	int sub, added;
 
 	dir = fdopendir(fd);
 	if (dir == NULL)
@@ -404,8 +405,8 @@ worktree_scan(int fd, char *path, size_t len, worktree_tracked *tracked,
 		if (strcmp(de->d_name, ".") == 0 ||
 		    strcmp(de->d_name, "..") == 0)
 			continue;
-		n = snprintf(path + len, PATH_MAX - len, "/%s", de->d_name);
-		if (n < 0 || (size_t)n >= PATH_MAX - len) {
+		added = snprintf(path + len, PATH_MAX - len, "/%s", de->d_name);
+		if (added < 0 || (size_t)added >= PATH_MAX - len) {
 			/* Too deep to be tracked */
 			found = true;
 			break;
@@ -419,7 +420,8 @@ worktree_scan(int fd, char *path, size_t len, worktree_tracked *tracked,
 			    O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 			if (sub == -1)
 				worktree_fail(path);
-			found = worktree_scan(sub, path, len + n, tracked, arg);
+			found = worktree_scan(sub, path, len + added, tracked,
+			    arg);
 		} else
 			found = !tracked(path, arg);
 		path[len] = '\0';
@@ -460,7 +462,7 @@ worktree_prune(const char *path)
 	const char *base;
 	char *slash;
 	size_t blocked;
-	int fd, r;
+	int fd, ret;
 
 	strlcpy(dir, path, sizeof(dir));
 	while ((slash = strrchr(dir, '/')) != NULL) {
@@ -468,9 +470,9 @@ worktree_prune(const char *path)
 		if (worktree_open_parent(dir, &fd, &base, &blocked) !=
 		    WORKTREE_PRESENT)
 			break;
-		r = unlinkat(fd, base, AT_REMOVEDIR);
+		ret = unlinkat(fd, base, AT_REMOVEDIR);
 		close(fd);
-		if (r != 0)
+		if (ret != 0)
 			break;
 	}
 }
@@ -504,20 +506,20 @@ worktree_remove(const char *path, unsigned mode)
 static void
 worktree_write_all(int fd, const char *data, size_t len, const char *path)
 {
-	ssize_t w;
+	ssize_t nwritten;
 
 	while (len > 0) {
-		w = write(fd, data, len);
-		if (w == -1 && errno == EINTR)
+		nwritten = write(fd, data, len);
+		if (nwritten == -1 && errno == EINTR)
 			continue;
-		if (w <= 0) {
+		if (nwritten <= 0) {
 			fprintf(stderr, "fatal: unable to write %s: %s\n",
 			    common_quote_path(path),
-			    w == -1 ? strerror(errno) : "short write");
+			    nwritten == -1 ? strerror(errno) : "short write");
 			exit(128);
 		}
-		data += w;
-		len -= w;
+		data += nwritten;
+		len -= nwritten;
 	}
 }
 

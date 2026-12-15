@@ -57,8 +57,8 @@ typedef void	tree_diff_cb(const char *path, const struct tree_entry *old,
 		    const struct tree_entry *new, void *arg);
 
 bool	tree_name_valid(const char *name);
-void	tree_read(const uint8_t *sha, struct tree *t);
-void	tree_free(struct tree *t);
+void	tree_read(const uint8_t *sha, struct tree *tree);
+void	tree_free(struct tree *tree);
 void	tree_diff(const uint8_t *old, const uint8_t *new, tree_diff_cb *cb,
 	    void *arg);
 

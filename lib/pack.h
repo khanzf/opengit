@@ -143,7 +143,7 @@ struct index_entry *pack_index_objects(int packfd, struct pack_stream *ps,
 		     struct packfileinfo *packfileinfo, SHA1_CTX *packctx,
 		     SHA1_CTX *idxctx);
 void		 pack_stream_init(struct pack_stream *ps);
-void		 pack_stream_wrote(struct pack_stream *ps, size_t n);
+void		 pack_stream_wrote(struct pack_stream *ps, size_t nbytes);
 void		 pack_stream_done(struct pack_stream *ps);
 void		 pack_stream_destroy(struct pack_stream *ps);
 void		 pack_delta_content(struct objectinfo *objectinfo, SHA1_CTX *packctx);
@@ -155,7 +155,7 @@ void		 pack_rename(const char *from, const char *to);
 void		 pack_write_index_files(struct packfileinfo *packfileinfo,
 		     struct index_entry *index_entry, SHA1_CTX *idxctx,
 		     const char *idxpath, const char *revpath, bool umasked);
-int		 sortindexentry(const void *a, const void *b);
+int		 sortindexentry(const void *first, const void *second);
 void		 pack_content_handler(char *sha, packhandler packhandler, void *args);
 void		 pack_find_prefix(const char *hex, size_t len,
 		     void (*cb)(const unsigned char *, void *), void *arg);

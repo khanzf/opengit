@@ -87,25 +87,25 @@ fetch_usage(FILE *fp)
 }
 
 static void *
-fetch_alloc(void *p, size_t n, size_t size)
+fetch_alloc(void *ptr, size_t count, size_t size)
 {
-	p = reallocarray(p, n, size);
-	if (p == NULL) {
+	ptr = reallocarray(ptr, count, size);
+	if (ptr == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	return (p);
+	return (ptr);
 }
 
 /* FNV-1a, for ref names */
 static size_t
 fetch_refmap_hash(const char *name, size_t cap)
 {
-	uint64_t h = 14695981039346656037ULL;
+	uint64_t hash = 14695981039346656037ULL;
 
 	for (; *name != '\0'; name++)
-		h = (h ^ (unsigned char)*name) * 1099511628211ULL;
-	return (h % cap);
+		hash = (hash ^ (unsigned char)*name) * 1099511628211ULL;
+	return (hash % cap);
 }
 
 /* ref_foreach_cb: add a ref to the map, the first one seen winning */
@@ -164,11 +164,11 @@ fetch_refmap_get(const struct fetch_refmap *m, const char *name)
 }
 
 static void
-fetch_refmap_free(struct fetch_refmap *m)
+fetch_refmap_free(struct fetch_refmap *map)
 {
-	for (size_t i = 0; i < m->cap; i++)
-		free(m->slot[i].name);
-	free(m->slot);
+	for (size_t i = 0; i < map->cap; i++)
+		free(map->slot[i].name);
+	free(map->slot);
 }
 
 /* ref_foreach_cb: queue the commit a ref names, through a tag */
@@ -187,27 +187,27 @@ fetch_queue_ref(const char *name, const char *sha, void *arg)
 static int
 fetch_collect_haves(char ***have)
 {
-	struct commit_queue q = { 0 };
-	struct commit_entry c;
+	struct commit_queue queue = { 0 };
+	struct commit_entry entry;
 	char sha[HASH_SIZE + 1];
 	int nhave = 0;
 
 	*have = fetch_alloc(NULL, FETCH_MAX_HAVES, sizeof(**have));
-	ref_foreach(fetch_queue_ref, &q);
+	ref_foreach(fetch_queue_ref, &queue);
 	if (ref_read("HEAD", sha))
-		commit_queue_push(&q, sha);
-	while (nhave < FETCH_MAX_HAVES && commit_queue_pop(&q, &c)) {
-		(*have)[nhave] = strdup(c.sha);
+		commit_queue_push(&queue, sha);
+	while (nhave < FETCH_MAX_HAVES && commit_queue_pop(&queue, &entry)) {
+		(*have)[nhave] = strdup(entry.sha);
 		if ((*have)[nhave] == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
 		nhave++;
-		for (int i = 0; i < c.nparent; i++)
-			commit_queue_push(&q, c.parent[i]);
-		commit_entry_free(&c);
+		for (int i = 0; i < entry.nparent; i++)
+			commit_queue_push(&queue, entry.parent[i]);
+		commit_entry_free(&entry);
 	}
-	commit_queue_free(&q);
+	commit_queue_free(&queue);
 	return (nhave);
 }
 
@@ -223,11 +223,11 @@ fetch_check_tree_entry(char *mode, uint8_t type, char *sha, char *filename,
 }
 
 /*
- * Whether everything the n objects of the new pack point to exists. The
+ * Whether everything the nobjects objects of the new pack point to exists. The
  * repository had all it needed before, so then it still does.
  */
 static bool
-fetch_check_objects(const unsigned char *objects, int n)
+fetch_check_objects(const unsigned char *objects, int nobjects)
 {
 	struct decompressed_object dobj;
 	struct commitcontent cc;
@@ -237,7 +237,7 @@ fetch_check_objects(const unsigned char *objects, int n)
 	bool ok = true;
 	int type;
 
-	for (int x = 0; ok && x < n; x++) {
+	for (int x = 0; ok && x < nobjects; x++) {
 		sha_bin_to_str((uint8_t *)objects + x * HASH_BIN_SIZE, sha);
 		sha[HASH_SIZE] = '\0';
 		type = ref_object_type(sha);
@@ -303,15 +303,15 @@ fetch_map_ref(const char *name, const char *src, const char *dst)
 static bool
 fetch_refspec_valid(const char *src, const char *dst)
 {
-	const char *s = strchr(src, '*'), *d;
+	const char *srcstar = strchr(src, '*'), *dststar;
 
 	if (dst == NULL)
-		return (s == NULL);
-	d = strchr(dst, '*');
-	if ((s == NULL) != (d == NULL))
+		return (srcstar == NULL);
+	dststar = strchr(dst, '*');
+	if ((srcstar == NULL) != (dststar == NULL))
 		return (false);
-	return (s == NULL || (strchr(s + 1, '*') == NULL &&
-	    strchr(d + 1, '*') == NULL));
+	return (srcstar == NULL || (strchr(srcstar + 1, '*') == NULL &&
+	    strchr(dststar + 1, '*') == NULL));
 }
 
 /*
@@ -325,27 +325,27 @@ fetch_follow_tags(struct smart_head *sh, struct fetch_ref *refs, int *nrefs,
     bool *followed, const char *src, const char *dst, bool after)
 {
 	const char *peeled;
-	struct ref *r;
+	struct ref *ref;
 	char *mapped;
 	bool follow;
 
 	for (int x = 0; x < sh->refcount; x++) {
-		r = &sh->refs[x];
-		if (followed[x] || strncmp(r->path, "refs/tags/", 10) != 0 ||
-		    !common_ref_name_valid(r->path) ||
-		    !common_sha_hex_valid(r->sha) ||
-		    fetch_refmap_get(local, r->path) != NULL)
+		ref = &sh->refs[x];
+		if (followed[x] || strncmp(ref->path, "refs/tags/", 10) != 0 ||
+		    !common_ref_name_valid(ref->path) ||
+		    !common_sha_hex_valid(ref->sha) ||
+		    fetch_refmap_get(local, ref->path) != NULL)
 			continue;
 		/* A tag the refspec maps is fetched already */
-		mapped = fetch_map_ref(r->path, src, dst);
+		mapped = fetch_map_ref(ref->path, src, dst);
 		if (mapped != NULL) {
 			free(mapped);
 			continue;
 		}
 			/* An annotated tag points at another object */
-		peeled = r->peeled[0] != '\0' ? r->peeled : r->sha;
+		peeled = ref->peeled[0] != '\0' ? ref->peeled : ref->sha;
 		if (after)
-			follow = ref_object_exists(r->sha) &&
+			follow = ref_object_exists(ref->sha) &&
 			    ref_object_exists(peeled);
 		else
 			follow = ref_object_exists(peeled) ||
@@ -355,9 +355,9 @@ fetch_follow_tags(struct smart_head *sh, struct fetch_ref *refs, int *nrefs,
 
 		followed[x] = true;
 		memset(&refs[*nrefs], 0, sizeof(refs[*nrefs]));
-		refs[*nrefs].remote = r->path;
-		strlcpy(refs[*nrefs].sha, r->sha, sizeof(refs[*nrefs].sha));
-		refs[*nrefs].local = strdup(r->path);
+		refs[*nrefs].remote = ref->path;
+		strlcpy(refs[*nrefs].sha, ref->sha, sizeof(refs[*nrefs].sha));
+		refs[*nrefs].local = strdup(ref->path);
 		if (refs[*nrefs].local == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
@@ -403,10 +403,10 @@ static int
 fetch_term_columns(void)
 {
 	struct winsize ws;
-	const char *s = getenv("COLUMNS");
+	const char *columns = getenv("COLUMNS");
 
-	if (s != NULL && atoi(s) > 0)
-		return (atoi(s));
+	if (columns != NULL && atoi(columns) > 0)
+		return (atoi(columns));
 	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
 		return (ws.ws_col);
 	return (80);
@@ -602,14 +602,14 @@ fetch_run(const char *remote)
 	/* Every ref the refspec maps, in the remote's order */
 	refs = fetch_alloc(NULL, smart_head.refcount + 1, sizeof(*refs));
 	for (int x = 0; x < smart_head.refcount && src != NULL; x++) {
-		struct ref *r = &smart_head.refs[x];
+		struct ref *ref = &smart_head.refs[x];
 		char *local;
 
 		/* A server's names are checked like any other */
-		if (!common_ref_name_valid(r->path) ||
-		    !common_sha_hex_valid(r->sha))
+		if (!common_ref_name_valid(ref->path) ||
+		    !common_sha_hex_valid(ref->sha))
 			continue;
-		local = fetch_map_ref(r->path, src, dst != NULL ? dst : src);
+		local = fetch_map_ref(ref->path, src, dst != NULL ? dst : src);
 		if (local == NULL)
 			continue;
 		/* Without a destination, only to FETCH_HEAD */
@@ -622,8 +622,8 @@ fetch_run(const char *remote)
 			continue;
 		}
 		memset(&refs[nrefs], 0, sizeof(refs[nrefs]));
-		refs[nrefs].remote = r->path;
-		strlcpy(refs[nrefs].sha, r->sha, sizeof(refs[nrefs].sha));
+		refs[nrefs].remote = ref->path;
+		strlcpy(refs[nrefs].sha, ref->sha, sizeof(refs[nrefs].sha));
 		refs[nrefs].local = local;
 		refs[nrefs].force = force;
 		nrefs++;
@@ -717,50 +717,55 @@ fetch_run(const char *remote)
 
 	/* What happens to each ref, and git's summary of it */
 	for (int x = 0; x < nrefs; x++) {
-		struct fetch_ref *r = &refs[x];
+		struct fetch_ref *entry = &refs[x];
 
-		if (r->local == NULL || (r->has_old &&
-		    strcmp(r->old, r->sha) == 0))
+		if (entry->local == NULL || (entry->has_old &&
+		    strcmp(entry->old, entry->sha) == 0))
 			continue;
-		if (!r->has_old) {
-			r->code = '*';
-			snprintf(r->summary, sizeof(r->summary), "%s",
-			    strncmp(r->remote, "refs/tags/", 10) == 0 ?
-			    "[new tag]" : strncmp(r->remote, "refs/heads/",
+		if (!entry->has_old) {
+			entry->code = '*';
+			snprintf(entry->summary, sizeof(entry->summary), "%s",
+			    strncmp(entry->remote, "refs/tags/", 10) == 0 ?
+			    "[new tag]" : strncmp(entry->remote, "refs/heads/",
 			    11) == 0 ? "[new branch]" : "[new ref]");
-		} else if (strncmp(r->local, "refs/tags/", 10) == 0) {
-			r->code = r->force ? 't' : '!';
-			snprintf(r->summary, sizeof(r->summary), "%s",
-			    r->force ? "[tag update]" : "[rejected]");
-			if (!r->force)
-				r->error = "would clobber existing tag";
-		} else if (commit_is_ancestor(r->old, r->sha)) {
-			r->code = ' ';
-			snprintf(r->summary, sizeof(r->summary), "%.*s..%.*s",
-			    ref_abbrev(r->old), r->old, ref_abbrev(r->sha),
-			    r->sha);
-		} else if (r->force) {
-			r->code = '+';
-			snprintf(r->summary, sizeof(r->summary), "%.*s...%.*s",
-			    ref_abbrev(r->old), r->old, ref_abbrev(r->sha),
-			    r->sha);
-			r->error = "forced update";
+		} else if (strncmp(entry->local, "refs/tags/", 10) == 0) {
+			entry->code = entry->force ? 't' : '!';
+			snprintf(entry->summary, sizeof(entry->summary), "%s",
+			    entry->force ? "[tag update]" : "[rejected]");
+			if (!entry->force)
+				entry->error = "would clobber existing tag";
+		} else if (commit_is_ancestor(entry->old, entry->sha)) {
+			entry->code = ' ';
+			snprintf(entry->summary, sizeof(entry->summary),
+			    "%.*s..%.*s",
+			    ref_abbrev(entry->old), entry->old,
+			    ref_abbrev(entry->sha),
+			    entry->sha);
+		} else if (entry->force) {
+			entry->code = '+';
+			snprintf(entry->summary, sizeof(entry->summary),
+			    "%.*s...%.*s",
+			    ref_abbrev(entry->old), entry->old,
+			    ref_abbrev(entry->sha),
+			    entry->sha);
+			entry->error = "forced update";
 		} else {
-			r->code = '!';
-			snprintf(r->summary, sizeof(r->summary), "[rejected]");
-			r->error = "non-fast-forward";
+			entry->code = '!';
+			snprintf(entry->summary, sizeof(entry->summary),
+			    "[rejected]");
+			entry->error = "non-fast-forward";
 		}
-		if (r->code == '!')
+		if (entry->code == '!')
 			rejected = true;
 	}
 
 	/* Column widths, as git works them out */
 	width = 7;
 	for (int x = 0; x < nrefs; x++) {
-		int a = ref_abbrev(refs[x].sha);
+		int abbrev = ref_abbrev(refs[x].sha);
 
-		if (a > width)
-			width = a;
+		if (abbrev > width)
+			width = abbrev;
 	}
 	width = 2 * width + 3;
 	/* git pads nothing when a fetch rejects a ref */
@@ -784,35 +789,38 @@ fetch_run(const char *remote)
 	/* The ref to merge first, then the others, as git writes them */
 	for (pass = 0; pass < 2; pass++)
 	for (int x = 0; x < nrefs; x++) {
-		struct fetch_ref *r = &refs[x];
+		struct fetch_ref *entry = &refs[x];
 
-		if (r->for_merge != (pass == 0))
+		if (entry->for_merge != (pass == 0))
 			continue;
-		kind = fetch_kind(r->remote, &what);
-		fprintf(fetch_head, "%s\t%s\t", r->sha,
-		    r->for_merge ? "" : "not-for-merge");
+		kind = fetch_kind(entry->remote, &what);
+		fprintf(fetch_head, "%s\t%s\t", entry->sha,
+		    entry->for_merge ? "" : "not-for-merge");
 		if (*kind != '\0')
 			fprintf(fetch_head, "%s '%s' of ", kind, what);
 		else if (*what != '\0')
 			fprintf(fetch_head, "'%s' of ", what);
 		fprintf(fetch_head, "%s\n", display_url);
 
-		if (r->local == NULL) {
+		if (entry->local == NULL) {
 			fetch_display(display_url, &shown_url, '*', width,
 			    refcol, *kind != '\0' ? kind : "branch",
 			    *kind != '\0' ? what : "HEAD", "FETCH_HEAD", NULL);
 			continue;
 		}
-		if (r->code == '\0')
+		if (entry->code == '\0')
 			continue;
-		if (r->code != '!' && !ref_write(r->local, r->sha)) {
-			r->code = '!';
-			r->error = "unable to update local ref";
+		if (entry->code != '!' && !ref_write(entry->local,
+		    entry->sha)) {
+			entry->code = '!';
+			entry->error = "unable to update local ref";
 			lock_failed = true;
 		}
-		fetch_display(display_url, &shown_url, r->code, width, refcol,
-		    r->summary, fetch_pretty(r->remote), fetch_pretty(r->local),
-		    r->error);
+		fetch_display(display_url, &shown_url, entry->code, width,
+		    refcol,
+		    entry->summary, fetch_pretty(entry->remote),
+		    fetch_pretty(entry->local),
+		    entry->error);
 	}
 	if (fclose(fetch_head) != 0) {
 		fprintf(stderr, "error: cannot write '%s'\n", path);

@@ -108,24 +108,24 @@ diff_bug(const char *what)
 	exit(128);
 }
 
-/* Make room for n elements of size in *pp, keeping what is there */
+/* Make room for count elements of size in *pp, keeping what is there */
 static void
-diff_reserve(void **pp, size_t *cap, size_t n, size_t size)
+diff_reserve(void **pp, size_t *cap, size_t count, size_t size)
 {
 	size_t newcap;
-	void *p;
+	void *grown;
 
-	if (n <= *cap)
+	if (count <= *cap)
 		return;
-	newcap = *cap * 2 > n ? *cap * 2 : n;
+	newcap = *cap * 2 > count ? *cap * 2 : count;
 	if (newcap < 16)
 		newcap = 16;
-	p = reallocarray(*pp, newcap, size);
-	if (p == NULL) {
+	grown = reallocarray(*pp, newcap, size);
+	if (grown == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	*pp = p;
+	*pp = grown;
 	*cap = newcap;
 }
 
@@ -141,33 +141,33 @@ diff_reserve(void **pp, size_t *cap, size_t n, size_t size)
 } while (0)
 
 /*
- * SipHash-1-3 of p, keyed with a secret chosen per run, so no text can be
+ * SipHash-1-3 of data, keyed with a secret chosen per run, so no text can be
  * made to collide on purpose
  */
 static uint64_t
-diff_hash(const uint64_t *key, const char *p, size_t len)
+diff_hash(const uint64_t *key, const char *data, size_t len)
 {
 	uint64_t v0 = 0x736f6d6570736575ULL ^ key[0];
 	uint64_t v1 = 0x646f72616e646f6dULL ^ key[1];
 	uint64_t v2 = 0x6c7967656e657261ULL ^ key[0];
 	uint64_t v3 = 0x7465646279746573ULL ^ key[1];
-	uint64_t m;
+	uint64_t word;
 	uint8_t last[8];
 	size_t left = len;
 
-	for (; left >= 8; p += 8, left -= 8) {
-		m = le64dec(p);
-		v3 ^= m;
+	for (; left >= 8; data += 8, left -= 8) {
+		word = le64dec(data);
+		v3 ^= word;
 		DIFF_SIPROUND;
-		v0 ^= m;
+		v0 ^= word;
 	}
 	memset(last, 0, sizeof(last));
-	memcpy(last, p, left);
+	memcpy(last, data, left);
 	last[7] = (uint8_t)len;
-	m = le64dec(last);
-	v3 ^= m;
+	word = le64dec(last);
+	v3 ^= word;
 	DIFF_SIPROUND;
-	v0 ^= m;
+	v0 ^= word;
 	v2 ^= 0xff;
 	DIFF_SIPROUND;
 	DIFF_SIPROUND;
@@ -182,13 +182,15 @@ diff_len(const struct diff_side *side, long line)
 }
 
 static bool
-diff_lines_equal(const struct diff_side *a, long i, const struct diff_side *b,
-    long j)
+diff_lines_equal(const struct diff_side *side1, long line1,
+    const struct diff_side *side2,
+    long line2)
 {
-	size_t len = diff_len(a, i);
+	size_t len = diff_len(side1, line1);
 
-	return (len == diff_len(b, j) &&
-	    memcmp(a->data + a->off[i], b->data + b->off[j], len) == 0);
+	return (len == diff_len(side2, line2) &&
+	    memcmp(side1->data + side1->off[line1],
+	    side2->data + side2->off[line2], len) == 0);
 }
 
 /* Note where each line of data starts, all marked unchanged */
@@ -196,22 +198,22 @@ static void
 diff_index(struct diff_side *side, const char *data, size_t size)
 {
 	const char *cur = data, *end = data + size, *nl;
-	long n = 0;
+	long nlines = 0;
 
 	side->data = data;
 	while (cur < end) {
-		DIFF_RESERVE(side->off, side->offcap, (size_t)n + 2);
-		side->off[n++] = cur - data;
+		DIFF_RESERVE(side->off, side->offcap, (size_t)nlines + 2);
+		side->off[nlines++] = cur - data;
 		nl = memchr(cur, '\n', end - cur);
 		cur = nl != NULL ? nl + 1 : end;
 	}
-	DIFF_RESERVE(side->off, side->offcap, (size_t)n + 1);
-	side->off[n] = size;
-	side->nlines = n;
+	DIFF_RESERVE(side->off, side->offcap, (size_t)nlines + 1);
+	side->off[nlines] = size;
+	side->nlines = nlines;
 
-	/* changed[-1] and changed[n] stay false, for walks that look past */
-	DIFF_RESERVE(side->chgbase, side->chgcap, (size_t)n + 2);
-	memset(side->chgbase, 0, n + 2);
+	/* changed[-1] and changed[nlines] stay false for walks past the ends */
+	DIFF_RESERVE(side->chgbase, side->chgcap, (size_t)nlines + 2);
+	memset(side->chgbase, 0, nlines + 2);
 	side->changed = side->chgbase + 1;
 }
 
@@ -220,39 +222,40 @@ diff_index(struct diff_side *side, const char *data, size_t size)
  * two runs not overlapping
  */
 static void
-diff_trim(const struct diff_side *a, const struct diff_side *b, long *pre,
+diff_trim(const struct diff_side *old, const struct diff_side *new, long *pre,
     long *suf)
 {
-	size_t alen = a->off[a->nlines], blen = b->off[b->nlines];
-	size_t n = MIN(alen, blen), same = 0;
-	long lines = MIN(a->nlines, b->nlines), p = 0, s = 0;
+	size_t alen = old->off[old->nlines], blen = new->off[new->nlines];
+	size_t shorter = MIN(alen, blen), same = 0;
+	long lines = MIN(old->nlines, new->nlines), prefix = 0, suffix = 0;
 
-	while (same + 64 <= n && memcmp(a->data + same, b->data + same,
+	while (same + 64 <= shorter && memcmp(old->data + same,
+	    new->data + same,
 	    64) == 0)
 		same += 64;
-	while (same < n && a->data[same] == b->data[same])
+	while (same < shorter && old->data[same] == new->data[same])
 		same++;
 	/* Whole lines inside the common bytes, ending at the same place */
-	while (p < lines && a->off[p + 1] <= same &&
-	    a->off[p + 1] == b->off[p + 1])
-		p++;
+	while (prefix < lines && old->off[prefix + 1] <= same &&
+	    old->off[prefix + 1] == new->off[prefix + 1])
+		prefix++;
 
 	/* The same from the end, stopping short of the lines kept above */
-	n = MIN(alen - a->off[p], blen - b->off[p]);
+	shorter = MIN(alen - old->off[prefix], blen - new->off[prefix]);
 	same = 0;
-	while (same + 64 <= n && memcmp(a->data + alen - same - 64,
-	    b->data + blen - same - 64, 64) == 0)
+	while (same + 64 <= shorter && memcmp(old->data + alen - same - 64,
+	    new->data + blen - same - 64, 64) == 0)
 		same += 64;
-	while (same < n && a->data[alen - same - 1] ==
-	    b->data[blen - same - 1])
+	while (same < shorter && old->data[alen - same - 1] ==
+	    new->data[blen - same - 1])
 		same++;
-	while (s < lines - p &&
-	    alen - a->off[a->nlines - s - 1] <= same &&
-	    alen - a->off[a->nlines - s - 1] ==
-	    blen - b->off[b->nlines - s - 1])
-		s++;
-	*pre = p;
-	*suf = s;
+	while (suffix < lines - prefix &&
+	    alen - old->off[old->nlines - suffix - 1] <= same &&
+	    alen - old->off[old->nlines - suffix - 1] ==
+	    blen - new->off[new->nlines - suffix - 1])
+		suffix++;
+	*pre = prefix;
+	*suf = suffix;
 }
 
 /*
@@ -323,49 +326,49 @@ diff_classify(struct diff_result *res, long pre, long suf)
 static void
 diff_candidates(struct diff_result *res, long pre, long suf, size_t *ncand)
 {
-	struct diff_work *w = res->work;
+	struct diff_work *work = res->work;
 	struct diff_side *sides[2] = { &res->old, &res->new };
 	long mid;
-	uint32_t c;
+	uint32_t cls;
 
 	for (int s = 0; s < 2; s++) {
 		mid = sides[s]->nlines - pre - suf;
-		DIFF_RESERVE(w->cls[s], w->clscap[s], (size_t)mid);
-		DIFF_RESERVE(w->line[s], w->linecap[s], (size_t)mid);
+		DIFF_RESERVE(work->cls[s], work->clscap[s], (size_t)mid);
+		DIFF_RESERVE(work->line[s], work->linecap[s], (size_t)mid);
 		ncand[s] = 0;
 		for (long x = 0; x < mid; x++) {
-			c = w->mcls[s][x];
-			if (w->classes[c].count[1 - s] == 0) {
+			cls = work->mcls[s][x];
+			if (work->classes[cls].count[1 - s] == 0) {
 				sides[s]->changed[pre + x] = true;
 				continue;
 			}
-			w->cls[s][ncand[s]] = c;
-			w->line[s][ncand[s]] = pre + x;
+			work->cls[s][ncand[s]] = cls;
+			work->line[s][ncand[s]] = pre + x;
 			ncand[s]++;
 		}
 	}
 }
 
 static void
-diff_push(struct diff_work *w, size_t *n, uint32_t lo1, uint32_t hi1,
+diff_push(struct diff_work *work, size_t *depth, uint32_t lo1, uint32_t hi1,
     uint32_t lo2, uint32_t hi2)
 {
 	if (lo1 == hi1 && lo2 == hi2)
 		return;
-	DIFF_RESERVE(w->stack, w->stackcap, *n + 1);
-	w->stack[(*n)++] = (struct diff_box){ lo1, hi1, lo2, hi2 };
+	DIFF_RESERVE(work->stack, work->stackcap, *depth + 1);
+	work->stack[(*depth)++] = (struct diff_box){ lo1, hi1, lo2, hi2 };
 }
 
 /* Mark every searched line in the region changed */
 static void
 diff_mark(struct diff_result *res, const struct diff_box *box)
 {
-	struct diff_work *w = res->work;
+	struct diff_work *work = res->work;
 
 	for (uint32_t i = box->lo1; i < box->hi1; i++)
-		res->old.changed[w->line[0][i]] = true;
+		res->old.changed[work->line[0][i]] = true;
 	for (uint32_t j = box->lo2; j < box->hi2; j++)
-		res->new.changed[w->line[1][j]] = true;
+		res->new.changed[work->line[1][j]] = true;
 }
 
 /*
@@ -376,40 +379,42 @@ diff_mark(struct diff_result *res, const struct diff_box *box)
 static bool
 diff_anchor(struct diff_work *w, const struct diff_box *box, size_t *nstack)
 {
-	const uint32_t *a = w->cls[0], *b = w->cls[1];
+	const uint32_t *oldcls = w->cls[0], *newcls = w->cls[1];
 	struct diff_boxcount *bc;
 	struct diff_anchor *an;
-	uint32_t c, lo1, lo2;
-	size_t k = 0, len = 0, lo, hi, mid;
+	uint32_t cls, lo1, lo2;
+	size_t nanchors = 0, len = 0, lo, hi, mid;
 	int32_t t;
 
 	DIFF_RESERVE(w->boxcount, w->boxcap, w->nclasses);
 	bc = w->boxcount;
 	for (uint32_t i = box->lo1; i < box->hi1; i++)
-		bc[a[i]].count[0] = bc[a[i]].count[1] = 0;
+		bc[oldcls[i]].count[0] = bc[oldcls[i]].count[1] = 0;
 	for (uint32_t j = box->lo2; j < box->hi2; j++)
-		bc[b[j]].count[0] = bc[b[j]].count[1] = 0;
+		bc[newcls[j]].count[0] = bc[newcls[j]].count[1] = 0;
 	for (uint32_t i = box->lo1; i < box->hi1; i++)
-		bc[a[i]].count[0]++;
+		bc[oldcls[i]].count[0]++;
 	for (uint32_t j = box->lo2; j < box->hi2; j++) {
-		bc[b[j]].count[1]++;
-		bc[b[j]].pos = j;
+		bc[newcls[j]].count[1]++;
+		bc[newcls[j]].pos = j;
 	}
 
 	DIFF_RESERVE(w->anchors, w->anchorcap, box->hi1 - box->lo1);
 	for (uint32_t i = box->lo1; i < box->hi1; i++) {
-		c = a[i];
-		if (bc[c].count[0] == 1 && bc[c].count[1] == 1)
-			w->anchors[k++] = (struct diff_anchor){ i, bc[c].pos,
+		cls = oldcls[i];
+		if (bc[cls].count[0] == 1 && bc[cls].count[1] == 1)
+			w->anchors[nanchors++] = (struct diff_anchor){ i,
+			    bc[cls].pos,
 			    -1 };
 	}
 	/* Unique lines must be common, as in source code, to be worth it */
-	if (k == 0 || k * 4 < MIN(box->hi1 - box->lo1, box->hi2 - box->lo2))
+	if (nanchors == 0 || nanchors * 4 < MIN(box->hi1 - box->lo1,
+	    box->hi2 - box->lo2))
 		return (false);
 
 	/* Longest increasing run of j, by patience sorting */
-	DIFF_RESERVE(w->tails, w->tailcap, k);
-	for (size_t x = 0; x < k; x++) {
+	DIFF_RESERVE(w->tails, w->tailcap, nanchors);
+	for (size_t x = 0; x < nanchors; x++) {
 		lo = 0;
 		hi = len;
 		while (lo < hi) {
@@ -449,12 +454,12 @@ diff_anchor(struct diff_work *w, const struct diff_box *box, size_t *nstack)
  * https://github.com/git/git/blob/master/xdiff/xdiffi.c
  */
 static void
-diff_bisect(struct diff_work *w, const uint32_t *text1, long text1_length,
+diff_bisect(struct diff_work *work, const uint32_t *text1, long text1_length,
     const uint32_t *text2, long text2_length, long *px, long *py)
 {
 	long max_d = (text1_length + text2_length + 1) / 2;
 	long v_offset = max_d + 1, v_length = 2 * max_d + 3;
-	long delta = text1_length - text2_length, work = 0;
+	long delta = text1_length - text2_length, cost = 0;
 	long k1start = 0, k1end = 0, k2start = 0, k2end = 0;
 	long k1_offset, k2_offset, x1, y1, x2, y2, start;
 	long best1 = -1, best2 = -1, bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
@@ -462,10 +467,10 @@ diff_bisect(struct diff_work *w, const uint32_t *text1, long text1_length,
 	bool front = (delta & 1) != 0;
 	int32_t *v1, *v2;
 
-	DIFF_RESERVE(w->v1, w->v1cap, (size_t)v_length);
-	DIFF_RESERVE(w->v2, w->v2cap, (size_t)v_length);
-	v1 = w->v1;
-	v2 = w->v2;
+	DIFF_RESERVE(work->v1, work->v1cap, (size_t)v_length);
+	DIFF_RESERVE(work->v2, work->v2cap, (size_t)v_length);
+	v1 = work->v1;
+	v2 = work->v2;
 	/* Unset, as far as step 0 reads, with the start of both searches */
 	v1[v_offset - 1] = v1[v_offset] = -1;
 	v2[v_offset - 1] = v2[v_offset] = -1;
@@ -494,7 +499,7 @@ diff_bisect(struct diff_work *w, const uint32_t *text1, long text1_length,
 				x1++;
 				y1++;
 			}
-			work += 1 + x1 - start;
+			cost += 1 + x1 - start;
 			v1[k1_offset] = x1;
 			if (x1 > text1_length)
 				k1end += 2;
@@ -540,7 +545,7 @@ diff_bisect(struct diff_work *w, const uint32_t *text1, long text1_length,
 				x2++;
 				y2++;
 			}
-			work += 1 + x2 - start;
+			cost += 1 + x2 - start;
 			v2[k2_offset] = x2;
 			if (x2 > text1_length)
 				k2end += 2;
@@ -569,7 +574,7 @@ diff_bisect(struct diff_work *w, const uint32_t *text1, long text1_length,
 				return;
 			}
 		}
-		if (work > DIFF_WORK)
+		if (cost > DIFF_WORK)
 			break;
 	}
 
@@ -587,49 +592,53 @@ diff_bisect(struct diff_work *w, const uint32_t *text1, long text1_length,
 static void
 diff_search(struct diff_result *res, const size_t *ncand)
 {
-	struct diff_work *w = res->work;
-	const uint32_t *a = w->cls[0], *b = w->cls[1];
+	struct diff_work *work = res->work;
+	const uint32_t *oldcls = work->cls[0], *newcls = work->cls[1];
 	struct diff_box box;
 	size_t nstack = 0;
-	uint32_t n, m;
-	long x, y;
+	uint32_t oldlen, newlen;
+	long splitold, splitnew;
 
 	/* A stack, not recursion: a hostile text cannot exhaust the C stack */
-	diff_push(w, &nstack, 0, ncand[0], 0, ncand[1]);
+	diff_push(work, &nstack, 0, ncand[0], 0, ncand[1]);
 	while (nstack > 0) {
-		box = w->stack[--nstack];
+		box = work->stack[--nstack];
 
 		/* Lines equal at either end match */
 		while (box.lo1 < box.hi1 && box.lo2 < box.hi2 &&
-		    a[box.lo1] == b[box.lo2]) {
+		    oldcls[box.lo1] == newcls[box.lo2]) {
 			box.lo1++;
 			box.lo2++;
 		}
 		while (box.lo1 < box.hi1 && box.lo2 < box.hi2 &&
-		    a[box.hi1 - 1] == b[box.hi2 - 1]) {
+		    oldcls[box.hi1 - 1] == newcls[box.hi2 - 1]) {
 			box.hi1--;
 			box.hi2--;
 		}
-		n = box.hi1 - box.lo1;
-		m = box.hi2 - box.lo2;
-		if (n == 0 || m == 0) {
+		oldlen = box.hi1 - box.lo1;
+		newlen = box.hi2 - box.lo2;
+		if (oldlen == 0 || newlen == 0) {
 			diff_mark(res, &box);
 			continue;
 		}
-		if (n + m >= DIFF_ANCHOR_MIN && diff_anchor(w, &box, &nstack))
+		if (oldlen + newlen >= DIFF_ANCHOR_MIN && diff_anchor(work,
+		    &box, &nstack))
 			continue;
-		diff_bisect(w, a + box.lo1, n, b + box.lo2, m, &x, &y);
-		if (!(x == 0 && y == 0) && !(x == n && y == m)) {
-			diff_push(w, &nstack, box.lo1 + x, box.hi1,
-			    box.lo2 + y, box.hi2);
-			diff_push(w, &nstack, box.lo1, box.lo1 + x, box.lo2,
-			    box.lo2 + y);
-		} else if (n >= 2 && m >= 2) {
+		diff_bisect(work, oldcls + box.lo1, oldlen, newcls + box.lo2,
+		    newlen, &splitold, &splitnew);
+		if (!(splitold == 0 && splitnew == 0) && !(splitold == oldlen &&
+		    splitnew == newlen)) {
+			diff_push(work, &nstack, box.lo1 + splitold, box.hi1,
+			    box.lo2 + splitnew, box.hi2);
+			diff_push(work, &nstack, box.lo1, box.lo1 + splitold,
+			    box.lo2,
+			    box.lo2 + splitnew);
+		} else if (oldlen >= 2 && newlen >= 2) {
 			/* No progress either way: split it down the middle */
-			diff_push(w, &nstack, box.lo1 + n / 2, box.hi1,
-			    box.lo2 + m / 2, box.hi2);
-			diff_push(w, &nstack, box.lo1, box.lo1 + n / 2,
-			    box.lo2, box.lo2 + m / 2);
+			diff_push(work, &nstack, box.lo1 + oldlen / 2, box.hi1,
+			    box.lo2 + newlen / 2, box.hi2);
+			diff_push(work, &nstack, box.lo1, box.lo1 + oldlen / 2,
+			    box.lo2, box.lo2 + newlen / 2);
 		} else
 			diff_mark(res, &box);
 	}
@@ -638,54 +647,56 @@ diff_search(struct diff_result *res, const size_t *ncand)
 static bool
 diff_blank(const struct diff_side *side, long line)
 {
-	const char *p = side->data + side->off[line];
+	const char *text = side->data + side->off[line];
 	size_t len = diff_len(side, line);
 
 	for (size_t i = 0; i < len; i++)
-		if (p[i] != ' ' && p[i] != '\t' && p[i] != '\r' &&
-		    p[i] != '\n' && p[i] != '\f' && p[i] != '\v')
+		if (text[i] != ' ' && text[i] != '\t' && text[i] != '\r' &&
+		    text[i] != '\n' && text[i] != '\f' && text[i] != '\v')
 			return (false);
 	return (true);
 }
 
 /*
- * Move a run of changed lines [*s, *e) of side x, facing the gap at *g of
- * side y, to the lowest place it can equally go, or the lowest that ends on
- * a blank line
+ * Move a run of changed lines [*start, *end) of side, facing the gap at
+ * *gap of other, to the lowest place it can equally go, or the lowest that
+ * ends on a blank line
  * Inspired by GNU git, xdl_change_compact() in xdiff/xdiffi.c:
  * https://github.com/git/git/blob/master/xdiff/xdiffi.c
  */
 static void
-diff_slide_run(struct diff_side *x, struct diff_side *y, long *s, long *e,
-    long *g)
+diff_slide_run(struct diff_side *side, struct diff_side *other, long *start,
+    long *end,
+    long *gap)
 {
 	long down = 0, best;
 
 	/* Up as far as it goes */
-	while (*s > 0 && !x->changed[*s - 1] && *g > 0 &&
-	    !y->changed[*g - 1] && diff_lines_equal(x, *s - 1, x, *e - 1)) {
-		x->changed[--*s] = true;
-		x->changed[--*e] = false;
-		(*g)--;
+	while (*start > 0 && !side->changed[*start - 1] && *gap > 0 &&
+	    !other->changed[*gap - 1] && diff_lines_equal(side, *start - 1,
+	    side, *end - 1)) {
+		side->changed[--*start] = true;
+		side->changed[--*end] = false;
+		(*gap)--;
 	}
 
 	/* How far down it could go from there */
-	while (*e + down < x->nlines && !x->changed[*e + down] &&
-	    *g + down < y->nlines && !y->changed[*g + down] &&
-	    diff_lines_equal(x, *s + down, x, *e + down))
+	while (*end + down < side->nlines && !side->changed[*end + down] &&
+	    *gap + down < other->nlines && !other->changed[*gap + down] &&
+	    diff_lines_equal(side, *start + down, side, *end + down))
 		down++;
 
 	best = down;
 	for (long t = down; t >= 0; t--)
-		if (diff_blank(x, *e - 1 + t)) {
+		if (diff_blank(side, *end - 1 + t)) {
 			best = t;
 			break;
 		}
 	for (long t = 0; t < best; t++) {
-		x->changed[(*s)++] = false;
-		x->changed[(*e)++] = true;
+		side->changed[(*start)++] = false;
+		side->changed[(*end)++] = true;
 	}
-	*g += best;
+	*gap += best;
 }
 
 /*
@@ -696,27 +707,27 @@ diff_slide_run(struct diff_side *x, struct diff_side *y, long *s, long *e,
 static void
 diff_slide(struct diff_result *res)
 {
-	struct diff_side *a = &res->old, *b = &res->new;
-	long i = 0, j = 0, i0, j0;
+	struct diff_side *old = &res->old, *new = &res->new;
+	long oldline = 0, newline = 0, i0, j0;
 
-	while (i < a->nlines || j < b->nlines) {
-		if (!a->changed[i] && !b->changed[j]) {
-			if (i >= a->nlines || j >= b->nlines)
+	while (oldline < old->nlines || newline < new->nlines) {
+		if (!old->changed[oldline] && !new->changed[newline]) {
+			if (oldline >= old->nlines || newline >= new->nlines)
 				diff_bug("unchanged lines run out unevenly");
-			i++;
-			j++;
+			oldline++;
+			newline++;
 			continue;
 		}
-		i0 = i;
-		j0 = j;
-		while (i < a->nlines && a->changed[i])
-			i++;
-		while (j < b->nlines && b->changed[j])
-			j++;
-		if (i0 == i)
-			diff_slide_run(b, a, &j0, &j, &i);
-		else if (j0 == j)
-			diff_slide_run(a, b, &i0, &i, &j);
+		i0 = oldline;
+		j0 = newline;
+		while (oldline < old->nlines && old->changed[oldline])
+			oldline++;
+		while (newline < new->nlines && new->changed[newline])
+			newline++;
+		if (i0 == oldline)
+			diff_slide_run(new, old, &j0, &newline, &oldline);
+		else if (j0 == newline)
+			diff_slide_run(old, new, &i0, &oldline, &newline);
 	}
 }
 
@@ -769,25 +780,25 @@ diff_side_free(struct diff_side *side)
 void
 diff_free(struct diff_result *res)
 {
-	struct diff_work *w = res->work;
+	struct diff_work *work = res->work;
 
 	diff_side_free(&res->old);
 	diff_side_free(&res->new);
-	if (w != NULL) {
-		free(w->classes);
-		free(w->slots);
+	if (work != NULL) {
+		free(work->classes);
+		free(work->slots);
 		for (int s = 0; s < 2; s++) {
-			free(w->mcls[s]);
-			free(w->cls[s]);
-			free(w->line[s]);
+			free(work->mcls[s]);
+			free(work->cls[s]);
+			free(work->line[s]);
 		}
-		free(w->boxcount);
-		free(w->anchors);
-		free(w->tails);
-		free(w->v1);
-		free(w->v2);
-		free(w->stack);
-		free(w);
+		free(work->boxcount);
+		free(work->anchors);
+		free(work->tails);
+		free(work->v1);
+		free(work->v2);
+		free(work->stack);
+		free(work);
 	}
 	memset(res, 0, sizeof(*res));
 }
@@ -832,7 +843,7 @@ diff_hunks(const struct diff_result *res, long context,
 	const struct diff_side *old = &res->old, *new = &res->new;
 	struct diff_hunk *out = NULL, *hunk = NULL;
 	size_t nhunks = 0, cap = 0, funclen = 0;
-	long i = 0, j = 0, end1 = 0, end2 = 0, lctx, searched = -1;
+	long oldline = 0, newline = 0, end1 = 0, end2 = 0, lctx, searched = -1;
 	const char *func = NULL;
 
 	/* More context than lines changes nothing, and cannot overflow */
@@ -841,21 +852,23 @@ diff_hunks(const struct diff_result *res, long context,
 	if (context > old->nlines + new->nlines)
 		context = old->nlines + new->nlines;
 
-	while (i < old->nlines || j < new->nlines) {
-		if (!old->changed[i] && !new->changed[j]) {
-			if (i >= old->nlines || j >= new->nlines)
+	while (oldline < old->nlines || newline < new->nlines) {
+		if (!old->changed[oldline] && !new->changed[newline]) {
+			if (oldline >= old->nlines || newline >= new->nlines)
 				diff_bug("unchanged lines run out unevenly");
-			i++;
-			j++;
+			oldline++;
+			newline++;
 			continue;
 		}
 
 		/* Join the open hunk if close enough, else start one */
-		if (hunk == NULL || i - end1 > 2 * context) {
+		if (hunk == NULL || oldline - end1 > 2 * context) {
 			DIFF_RESERVE(out, cap, nhunks + 1);
 			hunk = &out[nhunks++];
-			hunk->old_start = i - context > 0 ? i - context : 0;
-			hunk->new_start = j - context > 0 ? j - context : 0;
+			hunk->old_start = oldline - context > 0 ?
+			    oldline - context : 0;
+			hunk->new_start = newline - context > 0 ?
+			    newline - context : 0;
 
 			/* The nearest line above, past the last search */
 			for (long l = hunk->old_start - 1; l > searched; l--)
@@ -869,12 +882,12 @@ diff_hunks(const struct diff_result *res, long context,
 			hunk->func = func;
 			hunk->funclen = funclen;
 		}
-		while (i < old->nlines && old->changed[i])
-			i++;
-		while (j < new->nlines && new->changed[j])
-			j++;
-		end1 = i;
-		end2 = j;
+		while (oldline < old->nlines && old->changed[oldline])
+			oldline++;
+		while (newline < new->nlines && new->changed[newline])
+			newline++;
+		end1 = oldline;
+		end2 = newline;
 
 		/* Context after, as far as the shorter text allows */
 		lctx = context;

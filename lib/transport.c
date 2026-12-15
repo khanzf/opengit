@@ -135,9 +135,10 @@ transport_build_pkt(char **content, size_t *cap, int content_length,
 }
 
 static int
-transport_sha_cmp(const void *a, const void *b)
+transport_sha_cmp(const void *first, const void *second)
 {
-	return (strcmp(*(const char * const *)a, *(const char * const *)b));
+	return (strcmp(*(const char * const *)first,
+	    *(const char * const *)second));
 }
 
 /*
@@ -222,15 +223,15 @@ again:
 	int pktsize;
 	char out[MAXPKTSIZE + PKTSIZELEN + 1];
 	char *endptr;
-	int r;
+	int nread;
 	bool inservice = false;
 	size_t added = 0, cap = 0;
 
 	/* Read the ref advertisement up to its flush, with a size cap */
 	do {
 		/* Read the packet size: 4 hexadecimal digits */
-		r = fread(out, 1, PKTSIZELEN, stream);
-		if (r != PKTSIZELEN) {
+		nread = fread(out, 1, PKTSIZELEN, stream);
+		if (nread != PKTSIZELEN) {
 			fprintf(stderr, "fatal: could not read from remote repository\n");
 			exit(128);
 		}
@@ -254,10 +255,11 @@ again:
 				    pktsize);
 				exit(128);
 			}
-			r += fread(out + PKTSIZELEN, 1, pktsize - PKTSIZELEN,
+			nread += fread(out + PKTSIZELEN, 1,
+			    pktsize - PKTSIZELEN,
 			    stream);
-			if (r != pktsize) {
-				fprintf(stderr, "fatal: the remote end hung up unexpectedly (expected %d bytes, read %d)\n", pktsize, r);
+			if (nread != pktsize) {
+				fprintf(stderr, "fatal: the remote end hung up unexpectedly (expected %d bytes, read %d)\n", pktsize, nread);
 				exit(128);
 			}
 			if (strncmp(out+PKTSIZELEN, "# service=", 10) == 0)
@@ -272,16 +274,16 @@ again:
 			inservice = false;
 		}
 
-		if (added + r > TRANSPORT_MAX_ADVERTISEMENT) {
+		if (added + nread > TRANSPORT_MAX_ADVERTISEMENT) {
 			fprintf(stderr, "fatal: protocol error: ref advertisement "
 			    "larger than %d MiB\n", TRANSPORT_MAX_ADVERTISEMENT >> 20);
 			exit(128);
 		}
 		/* Append read bytes to the end */
-		transport_grow(&response, &cap, added + r);
-		memcpy(response + added, out, r);
-		added += r;
-	} while (r >= PKTSIZELEN);
+		transport_grow(&response, &cap, added + nread);
+		memcpy(response + added, out, nread);
+		added += nread;
+	} while (nread >= PKTSIZELEN);
 
 	transport_grow(&response, &cap, added + PKTSIZELEN);
 	memcpy(response + added, PKTFLUSH, PKTSIZELEN);

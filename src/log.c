@@ -87,125 +87,144 @@ log_usage(int type)
 	exit(128);
 }
 
-/* Mailmap entries, applied by default as in git log (see gitmailmap(5)) */
-struct mailmap_entry {
-	char	*old_name;	/* NULL: any name with old_email */
-	char	*old_email;
-	char	*new_name;	/* NULL: keep the commit's name */
-	char	*new_email;	/* NULL: keep the commit's email */
+struct log_alias {
+	char	*match_name;
+	char	*match_email;
+	char	*name;
+	char	*email;
+	size_t	 line;		/* Its place in the file */
 };
 
-static struct mailmap_entry *mailmap;
-static int mailmap_count;
+/* Sorted by match_email, then match_name, one record for each */
+static struct log_alias *aliases;
+static size_t naliases;
+
 
 static char *
-log_trimdup(const char *s, size_t len)
+log_trimdup(const char *str, size_t len)
 {
 	char *out;
 
-	while (len > 0 && isspace((unsigned char)*s)) {
-		s++;
+	while (len > 0 && isspace((unsigned char)*str)) {
+		str++;
 		len--;
 	}
-	while (len > 0 && isspace((unsigned char)s[len - 1]))
+	while (len > 0 && isspace((unsigned char)str[len - 1]))
 		len--;
 	if (len == 0)
 		return (NULL);
-	if ((out = strndup(s, len)) == NULL) {
+	if ((out = strndup(str, len)) == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
 	return (out);
 }
 
-/* Parse "[name] <email>" at *p, return false if there is no <email> */
-static bool
-log_mailmap_ident(const char **p, char **name, char **email, bool allow_empty)
+/* Copy len bytes of str as a string */
+static char *
+log_strndup(const char *str, size_t len)
 {
-	const char *left, *right;
+	char *out;
 
-	left = strchr(*p, '<');
-	if (left == NULL)
-		return (false);
-	right = strchr(left + 1, '>');
-	if (right == NULL)
-		return (false);
-	if (!allow_empty && right == left + 1)
-		return (false);
-	*name = log_trimdup(*p, left - *p);
-	*email = strndup(left + 1, right - left - 1);
-	if (*email == NULL) {
+	if ((out = strndup(str, len)) == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	*p = right + 1;
-	return (true);
+	return (out);
 }
 
-static struct mailmap_entry *
-log_mailmap_find(const char *old_name, const char *old_email)
+/*
+ * Split up to two "[name] <email>" identities off a mailmap line. Only the
+ * second, as found in commits, may have an empty email. Return how many.
+ */
+static int
+log_mailmap_idents(const char *text, char *names[2], char *emails[2])
 {
-	for (int i = 0; i < mailmap_count; i++) {
-		struct mailmap_entry *e = &mailmap[i];
+	const char *lt, *gt;
+	int n;
 
-		if (strcasecmp(e->old_email, old_email) != 0)
-			continue;
-		if (old_name == NULL && e->old_name == NULL)
-			return (e);
-		if (old_name != NULL && e->old_name != NULL &&
-		    strcasecmp(e->old_name, old_name) == 0)
-			return (e);
+	for (n = 0; n < 2; n++) {
+		if ((lt = strchr(text, '<')) == NULL ||
+		    (gt = strchr(lt + 1, '>')) == NULL ||
+		    (n == 0 && gt == lt + 1))
+			break;
+		names[n] = log_trimdup(text, lt - text);
+		emails[n] = log_strndup(lt + 1, gt - lt - 1);
+		text = gt + 1;
 	}
-	return (NULL);
+	return (n);
 }
 
+/* Order by email, then name with no name first, ignoring case */
+static int
+log_alias_cmp(const void *first, const void *second)
+{
+	const struct log_alias *left = first, *right = second;
+	int cmp;
+
+	if ((cmp = strcasecmp(left->match_email, right->match_email)) != 0)
+		return (cmp);
+	if (left->match_name == NULL || right->match_name == NULL)
+		return ((left->match_name != NULL) -
+		    (right->match_name != NULL));
+	return (strcasecmp(left->match_name, right->match_name));
+}
+
+/* The same, keeping lines for one identity in file order */
+static int
+log_alias_line_cmp(const void *first, const void *second)
+{
+	const struct log_alias *left = first, *right = second;
+	int cmp;
+
+	if ((cmp = log_alias_cmp(first, second)) != 0)
+		return (cmp);
+	return ((left->line > right->line) - (left->line < right->line));
+}
+
+/* Replace *field with value if there is one, else free value */
 static void
-log_mailmap_add(char *new_name, char *new_email, char *old_name, char *old_email)
+log_alias_take(char **field, char *value)
 {
-	struct mailmap_entry *e;
+	if (value == NULL)
+		return;
+	free(*field);
+	*field = value;
+}
 
-	/* "Name <email>" alone maps the name of that email */
-	if (old_email == NULL) {
-		old_email = new_email;
-		new_email = NULL;
-	}
+/*
+ * Sort the lines and fold those for one identity into one record, a later
+ * line's name or email replacing an earlier one's
+ */
+static void
+log_mailmap_index(void)
+{
+	struct log_alias *out = aliases, *alias;
+	size_t nkept = 0;
 
-	e = log_mailmap_find(old_name, old_email);
-	if (e == NULL) {
-		mailmap = realloc(mailmap, sizeof(*mailmap) * (mailmap_count + 1));
-		if (mailmap == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
-		e = &mailmap[mailmap_count++];
-		e->old_name = old_name;
-		e->old_email = old_email;
-		e->new_name = NULL;
-		e->new_email = NULL;
-	} else {
-		free(old_name);
-		free(old_email);
+	qsort(aliases, naliases, sizeof(*aliases), log_alias_line_cmp);
+	for (size_t i = 0; i < naliases; i++) {
+		alias = &aliases[i];
+		if (nkept > 0 && log_alias_cmp(&out[nkept - 1], alias) == 0) {
+			log_alias_take(&out[nkept - 1].name, alias->name);
+			log_alias_take(&out[nkept - 1].email, alias->email);
+			free(alias->match_name);
+			free(alias->match_email);
+		} else
+			out[nkept++] = *alias;
 	}
-	/* Later lines for the same identity add to or override earlier ones */
-	if (new_name) {
-		free(e->new_name);
-		e->new_name = new_name;
-	}
-	if (new_email) {
-		free(e->new_email);
-		e->new_email = new_email;
-	}
+	naliases = nkept;
 }
 
 /* Reads the .mailmap at the top of the work tree, if there is one */
 static void
 log_read_mailmap(void)
 {
-	char path[PATH_MAX];
-	char *line = NULL;
-	size_t linecap = 0;
-	size_t len;
+	char path[PATH_MAX], *names[2], *emails[2], *line = NULL;
+	size_t linecap = 0, len, cap = 0, lineno = 0;
+	struct log_alias *alias;
 	FILE *fp;
+	int nidents;
 
 	/* dotgitpath is <work tree>/.git */
 	strlcpy(path, dotgitpath, sizeof(path));
@@ -221,40 +240,70 @@ log_read_mailmap(void)
 	if (fp == NULL)
 		return;
 	while (getline(&line, &linecap, fp) != -1) {
-		char *name1 = NULL, *email1 = NULL, *name2 = NULL, *email2 = NULL;
-		const char *p = line;
-
+		lineno++;
 		line[strcspn(line, "\r\n")] = '\0';
 		if (line[0] == '#')
 			continue;
-		if (!log_mailmap_ident(&p, &name1, &email1, false))
+		if ((nidents = log_mailmap_idents(line, names, emails)) == 0)
 			continue;
-		/* Optional second identity: the one found in commits */
-		if (*p != '\0' && !log_mailmap_ident(&p, &name2, &email2, true)) {
-			free(name2);
-			name2 = NULL;
+		if (naliases == cap) {
+			cap = cap > 0 ? cap * 2 : 64;
+			aliases = reallocarray(aliases, cap, sizeof(*aliases));
+			if (aliases == NULL) {
+				fprintf(stderr, "Unable to allocate memory\n");
+				exit(ENOMEM);
+			}
 		}
-		log_mailmap_add(name1, email1, name2, email2);
+		alias = &aliases[naliases++];
+		alias->line = lineno;
+		if (nidents == 1) {
+			/* "Name <email>": that email's commits get the name */
+			alias->match_name = NULL;
+			alias->match_email = emails[0];
+			alias->name = names[0];
+			alias->email = NULL;
+		} else {
+			alias->match_name = names[1];
+			alias->match_email = emails[1];
+			alias->name = names[0];
+			alias->email = emails[0];
+		}
 	}
 	fclose(fp);
 	free(line);
+	log_mailmap_index();
 }
 
-/* Map *name and *email through the mailmap, do not free the results */
+/* The record for name, or for any name if NULL, with email */
+static const struct log_alias *
+log_mailmap_find(const char *name, const char *email)
+{
+	struct log_alias key;
+
+	key.match_name = (char *)name;
+	key.match_email = (char *)email;
+	return (bsearch(&key, aliases, naliases, sizeof(*aliases),
+	    log_alias_cmp));
+}
+
+/*
+ * Map *name and *email through the mailmap: a record for both first, else
+ * one for the email alone. Do not free the results.
+ */
 static void
 log_map_author(const char **name, const char **email)
 {
-	struct mailmap_entry *e;
+	const struct log_alias *alias;
 
-	e = log_mailmap_find(*name, *email);
-	if (e == NULL)
-		e = log_mailmap_find(NULL, *email);
-	if (e == NULL)
+	if (naliases == 0)
 		return;
-	if (e->new_email)
-		*email = e->new_email;
-	if (e->new_name)
-		*name = e->new_name;
+	if ((alias = log_mailmap_find(*name, *email)) == NULL &&
+	    (alias = log_mailmap_find(NULL, *email)) == NULL)
+		return;
+	if (alias->email != NULL)
+		*email = alias->email;
+	if (alias->name != NULL)
+		*name = alias->name;
 }
 
 /* Abbreviated names, lengthened until unique, at least 7 like git */
@@ -263,9 +312,9 @@ static size_t npacked_shas;
 static int abbrev_min = 7;
 
 static int
-log_sha_cmp(const void *a, const void *b)
+log_sha_cmp(const void *first, const void *second)
 {
-	return (memcmp(a, b, HASH_BIN_SIZE));
+	return (memcmp(first, second, HASH_BIN_SIZE));
 }
 
 static void
@@ -276,15 +325,15 @@ log_load_object_names(void)
 	unsigned long count = 0;
 	uint32_t fan[256];
 	int msb, len;
-	DIR *d;
+	DIR *dirp;
 
 	snprintf(packdir, sizeof(packdir), "%s/objects/pack", dotgitpath);
-	d = opendir(packdir);
-	if (d == NULL)
+	dirp = opendir(packdir);
+	if (dirp == NULL)
 		return;
-	while ((de = readdir(d)) != NULL) {
+	while ((de = readdir(dirp)) != NULL) {
 		const char *ext = strrchr(de->d_name, '.');
-		uint32_t n;
+		uint32_t nobjects;
 		FILE *fp;
 
 		if (ext == NULL || strcmp(ext, ".idx") != 0)
@@ -299,19 +348,19 @@ log_load_object_names(void)
 			fclose(fp);
 			continue;
 		}
-		n = ntohl(fan[255]);
-		packed_shas = realloc(packed_shas, (npacked_shas + n) * HASH_BIN_SIZE);
+		nobjects = ntohl(fan[255]);
+		packed_shas = realloc(packed_shas, (npacked_shas + nobjects) * HASH_BIN_SIZE);
 		if (packed_shas == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		if (fread(packed_shas + npacked_shas * HASH_BIN_SIZE, HASH_BIN_SIZE, n, fp) == n) {
-			npacked_shas += n;
-			count += n;
+		if (fread(packed_shas + npacked_shas * HASH_BIN_SIZE, HASH_BIN_SIZE, nobjects, fp) == nobjects) {
+			npacked_shas += nobjects;
+			count += nobjects;
 		}
 		fclose(fp);
 	}
-	closedir(d);
+	closedir(dirp);
 	qsort(packed_shas, npacked_shas, HASH_BIN_SIZE, log_sha_cmp);
 
 	/* git: about 2^len objects expect a collision at 2^(len/2) */
@@ -323,15 +372,15 @@ log_load_object_names(void)
 
 /* Number of leading hexadecimal digits two names have in common */
 static int
-log_common_hex(const unsigned char *a, const unsigned char *b)
+log_common_hex(const unsigned char *left, const unsigned char *right)
 {
 	int i;
 
-	for (i = 0; i < HASH_BIN_SIZE && a[i] == b[i]; i++)
+	for (i = 0; i < HASH_BIN_SIZE && left[i] == right[i]; i++)
 		;
 	if (i == HASH_BIN_SIZE)
 		return (40);
-	return (i * 2 + ((a[i] >> 4) == (b[i] >> 4) ? 1 : 0));
+	return (i * 2 + ((left[i] >> 4) == (right[i] >> 4) ? 1 : 0));
 }
 
 static int
@@ -342,7 +391,7 @@ log_abbrev_len(const char *sha)
 	struct dirent *de;
 	size_t lo = 0, hi = npacked_shas;
 	int common = 0, c;
-	DIR *d;
+	DIR *dirp;
 
 	sha_str_to_bin_network((char *)sha, bin);
 
@@ -372,9 +421,9 @@ log_abbrev_len(const char *sha)
 
 	/* Loose objects: objects/xx/<38 hex digits> */
 	snprintf(dir, sizeof(dir), "%s/objects/%.2s", dotgitpath, sha);
-	d = opendir(dir);
-	if (d != NULL) {
-		while ((de = readdir(d)) != NULL) {
+	dirp = opendir(dir);
+	if (dirp != NULL) {
+		while ((de = readdir(dirp)) != NULL) {
 			if (strlen(de->d_name) != HASH_SIZE - 2 ||
 			    strcmp(de->d_name, sha + 2) == 0)
 				continue;
@@ -384,7 +433,7 @@ log_abbrev_len(const char *sha)
 			if (c + 2 > common)
 				common = c + 2;
 		}
-		closedir(d);
+		closedir(dirp);
 	}
 
 	c = common + 1;
@@ -395,7 +444,7 @@ log_abbrev_len(const char *sha)
 
 /* Date in git's default format, in the author's time zone */
 static void
-log_format_date(time_t t, const char *tz, char *buf, size_t bufsize)
+log_format_date(time_t when, const char *tz, char *buf, size_t bufsize)
 {
 	static const char *wday[] = { "Sun", "Mon", "Tue", "Wed", "Thu",
 	    "Fri", "Sat" };
@@ -408,7 +457,7 @@ log_format_date(time_t t, const char *tz, char *buf, size_t bufsize)
 	if (tz != NULL)
 		tzval = strtol(tz, NULL, 10);	/* e.g. -0500 or +0530 */
 	off = (labs(tzval) / 100) * 3600 + (labs(tzval) % 100) * 60;
-	local = t + (tzval < 0 ? -off : off);
+	local = when + (tzval < 0 ? -off : off);
 	gmtime_r(&local, &tm);
 
 	snprintf(buf, bufsize, "%s %s %d %02d:%02d:%02d %d %c%04ld",
@@ -419,24 +468,24 @@ log_format_date(time_t t, const char *tz, char *buf, size_t bufsize)
 
 /* Display width of UTF-8 text, or -1 if invalid or with control characters */
 static int
-log_utf8_width(const char *s, size_t len)
+log_utf8_width(const char *str, size_t len)
 {
 	mbstate_t mbs;
-	int width = 0, w;
+	int width = 0, charwidth;
 	wchar_t wc;
-	size_t n;
+	size_t seqlen;
 
 	memset(&mbs, 0, sizeof(mbs));
 	while (len > 0) {
-		n = mbrtowc(&wc, s, len, &mbs);
-		if (n == (size_t)-1 || n == (size_t)-2 || n == 0)
+		seqlen = mbrtowc(&wc, str, len, &mbs);
+		if (seqlen == (size_t)-1 || seqlen == (size_t)-2 || seqlen == 0)
 			return (-1);
-		w = wcwidth(wc);
-		if (w < 0)
+		charwidth = wcwidth(wc);
+		if (charwidth < 0)
 			return (-1);
-		width += w;
-		s += n;
-		len -= n;
+		width += charwidth;
+		str += seqlen;
+		len -= seqlen;
 	}
 	return (width);
 }
@@ -461,11 +510,11 @@ log_print_expanded(const char *line, size_t len)
 }
 
 static size_t
-log_rtrim_len(const char *s)
+log_rtrim_len(const char *str)
 {
-	size_t len = strlen(s);
+	size_t len = strlen(str);
 
-	while (len > 0 && isspace((unsigned char)s[len - 1]))
+	while (len > 0 && isspace((unsigned char)str[len - 1]))
 		len--;
 	return (len);
 }
@@ -538,17 +587,17 @@ log_is_sha(const char *str)
 static bool
 log_read_line(const char *path, char *buf, size_t bufsize)
 {
-	ssize_t r;
+	ssize_t nread;
 	int fd;
 
 	fd = open(path, O_RDONLY);
 	if (fd == -1)
 		return (false);
-	r = read(fd, buf, bufsize - 1);
+	nread = read(fd, buf, bufsize - 1);
 	close(fd);
-	if (r < 0)
+	if (nread < 0)
 		return (false);
-	buf[r] = '\0';
+	buf[nread] = '\0';
 	buf[strcspn(buf, "\r\n")] = '\0';
 	return (true);
 }
@@ -642,9 +691,9 @@ struct log_seen {
 };
 
 static int
-log_seen_cmp(struct log_seen *a, struct log_seen *b)
+log_seen_cmp(struct log_seen *left, struct log_seen *right)
 {
-	return (strcmp(a->sha, b->sha));
+	return (strcmp(left->sha, right->sha));
 }
 
 RB_HEAD(log_seen_tree, log_seen);
@@ -656,16 +705,16 @@ static struct log_seen_tree seen = RB_INITIALIZER(&seen);
 static bool
 log_mark_seen(const char *sha)
 {
-	struct log_seen *s;
+	struct log_seen *node;
 
-	s = malloc(sizeof(*s));
-	if (s == NULL) {
+	node = malloc(sizeof(*node));
+	if (node == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	strlcpy(s->sha, sha, sizeof(s->sha));
-	if (RB_INSERT(log_seen_tree, &seen, s) != NULL) {
-		free(s);
+	strlcpy(node->sha, sha, sizeof(node->sha));
+	if (RB_INSERT(log_seen_tree, &seen, node) != NULL) {
+		free(node);
 		return (false);
 	}
 	return (true);
@@ -770,15 +819,15 @@ static long
 log_parse_count(const char *arg)
 {
 	char *end;
-	long n;
+	long count;
 
 	errno = 0;
-	n = strtol(arg, &end, 10);
+	count = strtol(arg, &end, 10);
 	if (errno != 0 || end == arg || *end != '\0') {
 		fprintf(stderr, "fatal: '%s': not an integer\n", arg);
 		exit(128);
 	}
-	return (n);
+	return (count);
 }
 
 int

@@ -96,17 +96,17 @@ static bool
 clone_dir_is_empty(const char *dir)
 {
 	struct dirent *de;
-	DIR *d;
+	DIR *dirp;
 	bool empty = true;
 
-	d = opendir(dir);
-	if (d == NULL)
+	dirp = opendir(dir);
+	if (dirp == NULL)
 		return (false);
-	while (empty && (de = readdir(d)) != NULL)
+	while (empty && (de = readdir(dirp)) != NULL)
 		if (strcmp(de->d_name, ".") != 0 &&
 		    strcmp(de->d_name, "..") != 0)
 			empty = false;
-	closedir(d);
+	closedir(dirp);
 	return (empty);
 }
 
@@ -174,25 +174,25 @@ static char *
 get_repo_dir(char *path)
 {
 	char *reponame;
-	int x, end;
+	int len, end;
 
-	x = strlen(path);
-	if (x > 0 && path[x-1] == '/')
-		x--;
-	end = x;
+	len = strlen(path);
+	if (len > 0 && path[len-1] == '/')
+		len--;
+	end = len;
 	/* Check if the URL ends in .git or .git/ */
-	if (x >= 4 && !strncmp(path+x-4, ".git", 4))
-		end = x - 4;
+	if (len >= 4 && !strncmp(path+len-4, ".git", 4))
+		end = len - 4;
 
 	/* Find the last '/', or the ':' of an scp-style ssh path */
-	for(;x != 0 && path[x-1] != '/' && path[x-1] != ':';x--);
-	if (x == 0 || end <= x) {
+	for(;len != 0 && path[len-1] != '/' && path[len-1] != ':';len--);
+	if (len == 0 || end <= len) {
 		fprintf(stderr, "fatal: could not guess a directory name from "
 		    "'%s'\n", path);
 		exit(128);
 	}
 
-	reponame = strndup(path+x, end-x);
+	reponame = strndup(path+len, end-len);
 	return (reponame);
 }
 
@@ -361,7 +361,7 @@ generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *ar
 	char *buildpath = prefix;
 	char *fn = prefix + strlen(prefix);
 	long lmode;
-	int n;
+	int added;
 
 	if (!clone_valid_tree_name(filename)) {
 		fprintf(stderr, "fatal: refusing to check out invalid path %s\n",
@@ -369,8 +369,8 @@ generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *ar
 		exit(128);
 	}
 	/* fn points into prefix, a PATH_MAX buffer */
-	n = snprintf(fn, PATH_MAX - (fn - prefix), "/%s", filename);
-	if (n < 0 || n >= PATH_MAX - (fn - prefix)) {
+	added = snprintf(fn, PATH_MAX - (fn - prefix), "/%s", filename);
+	if (added < 0 || added >= PATH_MAX - (fn - prefix)) {
 		*fn = '\0';
 		fprintf(stderr, "fatal: path too long: %s/%s\n",
 		    common_quote_path(prefix), common_quote_path(filename));
@@ -543,7 +543,7 @@ clone_main(int argc, char *argv[])
 	int ret = 0;
 	int packfd;
 	int ch;
-	int e;
+	int rootlen;
 
 	argc--; argv++;
 
@@ -656,9 +656,9 @@ clone_main(int argc, char *argv[])
 	indextree.version = INDEX_VERSION_2;
 	indextree.entries = 0;
 	indexpath.indextree = &indextree;
-	e = snprintf(inodepath, PATH_MAX, "%s/", repodir);
+	rootlen = snprintf(inodepath, PATH_MAX, "%s/", repodir);
 	indexpath.fullpath = inodepath;
-	indexpath.path = (char *)inodepath + e;
+	indexpath.path = (char *)inodepath + rootlen;
 
 	indextree.dircleaf = NULL;
 	indextree.treeleaf = &treeleaf;

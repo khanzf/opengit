@@ -46,20 +46,20 @@ struct proto_line {
 	bool	midline;	/* From "remote: " to the \r or \n */
 };
 
-/* Write all n bytes to stderr, retrying after a signal */
+/* Write all len bytes to stderr, retrying after a signal */
 static void
-proto_write_stderr(const char *s, size_t n)
+proto_write_stderr(const char *data, size_t len)
 {
-	ssize_t w;
+	ssize_t nwritten;
 
-	while (n > 0) {
-		w = write(STDERR_FILENO, s, n);
-		if (w == -1 && errno == EINTR)
+	while (len > 0) {
+		nwritten = write(STDERR_FILENO, data, len);
+		if (nwritten == -1 && errno == EINTR)
 			continue;
-		if (w <= 0)
+		if (nwritten <= 0)
 			break;
-		s += w;
-		n -= w;
+		data += nwritten;
+		len -= nwritten;
 	}
 }
 
@@ -71,49 +71,50 @@ proto_line_flush(struct proto_line *line)
 	line->len = 0;
 }
 
-/* Add n bytes, flushing first if they don't fit, so long lines stay bounded */
+/* Add len bytes, flushing first if they don't fit, to keep lines bounded */
 static void
-proto_line_add(struct proto_line *line, const void *s, size_t n)
+proto_line_add(struct proto_line *line, const void *data, size_t len)
 {
-	if (line->len + n > sizeof(line->buf))
+	if (line->len + len > sizeof(line->buf))
 		proto_line_flush(line);
 	/* Too big to hold, so it goes out by itself */
-	if (n > sizeof(line->buf)) {
-		proto_write_stderr(s, n);
+	if (len > sizeof(line->buf)) {
+		proto_write_stderr(data, len);
 		return;
 	}
-	memcpy(line->buf + line->len, s, n);
-	line->len += n;
+	memcpy(line->buf + line->len, data, len);
+	line->len += len;
 }
 
 /* Add a server message, masking control characters as git does */
 static void
-proto_line_add_remote(struct proto_line *line, const unsigned char *s,
+proto_line_add_remote(struct proto_line *line, const unsigned char *text,
     size_t len)
 {
 	char masked[2];
 
 	for (size_t i = 0; i < len; i++) {
-		unsigned char c = s[i];
+		unsigned char ch = text[i];
 
-		if (c == 0x1b && i + 1 < len && s[i + 1] == '[') {
-			size_t j = i + 2;
+		if (ch == 0x1b && i + 1 < len && text[i + 1] == '[') {
+			size_t end = i + 2;
 
-			while (j < len && (isdigit(s[j]) || s[j] == ';'))
-				j++;
-			if (j < len && s[j] == 'm') {
-				proto_line_add(line, &s[i], j - i + 1);
-				i = j;
+			while (end < len && (isdigit(text[end]) ||
+			    text[end] == ';'))
+				end++;
+			if (end < len && text[end] == 'm') {
+				proto_line_add(line, &text[i], end - i + 1);
+				i = end;
 				continue;
 			}
 		}
-		if ((c < 0x20 && c != '\n' && c != '\t' && c != '\r') ||
-		    c == 0x7f) {
+		if ((ch < 0x20 && ch != '\n' && ch != '\t' && ch != '\r') ||
+		    ch == 0x7f) {
 			masked[0] = '^';
-			masked[1] = c ^ 0x40;
+			masked[1] = ch ^ 0x40;
 			proto_line_add(line, masked, 2);
 		} else
-			proto_line_add(line, &c, 1);
+			proto_line_add(line, &ch, 1);
 	}
 }
 
@@ -122,31 +123,31 @@ proto_line_add_remote(struct proto_line *line, const unsigned char *s,
  * with "remote: " and ends with a suffix that clears what it overwrote.
  */
 static void
-proto_print_progress(struct proto_line *line, const unsigned char *s,
+proto_print_progress(struct proto_line *line, const unsigned char *text,
     size_t len, const char *suffix)
 {
 	const unsigned char *brk;
 	size_t linelen;
 
 	while (len > 0) {
-		brk = s;
-		while (brk < s + len && *brk != '\r' && *brk != '\n')
+		brk = text;
+		while (brk < text + len && *brk != '\r' && *brk != '\n')
 			brk++;
-		linelen = brk - s;
+		linelen = brk - text;
 
 		/* A break that ends a line from the last packet */
-		if (line->midline && linelen == 0 && brk < s + len)
+		if (line->midline && linelen == 0 && brk < text + len)
 			proto_line_add(line, suffix, strlen(suffix));
 		if (!line->midline)
 			proto_line_add(line, "remote: ", 8);
 		line->midline = true;
 		if (linelen > 0) {
-			proto_line_add_remote(line, s, linelen);
-			if (brk < s + len)
+			proto_line_add_remote(line, text, linelen);
+			if (brk < text + len)
 				proto_line_add(line, suffix, strlen(suffix));
 		}
 		/* The rest of the line comes in the next packet */
-		if (brk == s + len)
+		if (brk == text + len)
 			break;
 
 		/* After \r the next update starts over on the same line */
@@ -154,7 +155,7 @@ proto_print_progress(struct proto_line *line, const unsigned char *s,
 		proto_line_flush(line);
 		line->midline = false;
 		len -= linelen + 1;
-		s = brk + 1;
+		text = brk + 1;
 	}
 }
 
@@ -176,7 +177,7 @@ proto_process_pack(int packfd, FILE *stream, struct pack_stream *ps)
 	char *endptr;
 	long pktsize;
 	size_t sz;
-	ssize_t w;
+	ssize_t nwritten;
 	/* MAXPKTSIZE bytes of data, plus room to NUL-terminate a message */
 	unsigned char buf[MAXPKTSIZE + 1];
 	struct proto_line line = { .len = 0, .midline = false };
@@ -237,14 +238,14 @@ proto_process_pack(int packfd, FILE *stream, struct pack_stream *ps)
 		/* side-band-64k: the first byte says which band the data is on */
 		switch (buf[0]) {
 		case 0x01:	/* Pack data */
-			w = write(packfd, buf+1, sz-1);
-			if (w != (ssize_t)(sz-1)) {
+			nwritten = write(packfd, buf+1, sz-1);
+			if (nwritten != (ssize_t)(sz-1)) {
 				fprintf(stderr, "fatal: unable to write pack file: %s\n",
 				    strerror(errno));
 				exit(128);
 			}
 			if (ps != NULL)
-				pack_stream_wrote(ps, w);
+				pack_stream_wrote(ps, nwritten);
 			break;
 		case 0x02:	/* Progress messages */
 			proto_print_progress(&line, buf + 1, sz - 1, suffix);
@@ -312,33 +313,34 @@ static int
 proto_next_pkt(const char *buf, size_t len, size_t *pos, const char **data,
     size_t *dlen)
 {
-	size_t n = 0;
+	size_t pktlen = 0;
 	int i;
 
 	if (len - *pos < PKTSIZELEN)
 		goto bad;
 	for (i = 0; i < PKTSIZELEN; i++) {
-		char c = buf[*pos + i];
+		char digit = buf[*pos + i];
 
-		n <<= 4;
-		if (c >= '0' && c <= '9')
-			n |= c - '0';
-		else if (c >= 'a' && c <= 'f')
-			n |= c - 'a' + 10;
-		else if (c >= 'A' && c <= 'F')
-			n |= c - 'A' + 10;
+		pktlen <<= 4;
+		if (digit >= '0' && digit <= '9')
+			pktlen |= digit - '0';
+		else if (digit >= 'a' && digit <= 'f')
+			pktlen |= digit - 'a' + 10;
+		else if (digit >= 'A' && digit <= 'F')
+			pktlen |= digit - 'A' + 10;
 		else
 			goto bad;
 	}
-	if (n == 0) {
+	if (pktlen == 0) {
 		*pos += PKTSIZELEN;
 		return (0);
 	}
-	if (n < PKTSIZELEN || n > MAXPKTSIZE + PKTSIZELEN || n > len - *pos)
+	if (pktlen < PKTSIZELEN || pktlen > MAXPKTSIZE + PKTSIZELEN ||
+	    pktlen > len - *pos)
 		goto bad;
 	*data = buf + *pos + PKTSIZELEN;
-	*dlen = n - PKTSIZELEN;
-	*pos += n;
+	*dlen = pktlen - PKTSIZELEN;
+	*pos += pktlen;
 	return (1);
 bad:
 	fprintf(stderr, "fatal: protocol error: bad ref advertisement\n");

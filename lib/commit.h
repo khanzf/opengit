@@ -60,16 +60,17 @@ struct commit_queue {
 	struct commit_set	 seen;
 };
 
-void	*commit_alloc(void *p, size_t n, size_t size);
-bool	 commit_set_add(struct commit_set *s, const char *sha);
-bool	 commit_set_has(const struct commit_set *s, const char *sha);
-void	 commit_set_free(struct commit_set *s);
+void	*commit_alloc(void *ptr, size_t count, size_t size);
+bool	 commit_set_add(struct commit_set *set, const char *sha);
+bool	 commit_set_has(const struct commit_set *set, const char *sha);
+void	 commit_set_free(struct commit_set *set);
 bool	 commit_read(const char *sha, struct commitcontent *cc);
 bool	 commit_peel_tag(const char *sha, char *target);
-void	 commit_queue_push(struct commit_queue *q, const char *sha);
-bool	 commit_queue_pop(struct commit_queue *q, struct commit_entry *out);
-void	 commit_entry_free(struct commit_entry *c);
-void	 commit_queue_free(struct commit_queue *q);
+void	 commit_queue_push(struct commit_queue *queue, const char *sha);
+bool	 commit_queue_pop(struct commit_queue *queue,
+	    struct commit_entry *out);
+void	 commit_entry_free(struct commit_entry *entry);
+void	 commit_queue_free(struct commit_queue *queue);
 bool	 commit_is_ancestor(const char *old, const char *new);
 
 #endif

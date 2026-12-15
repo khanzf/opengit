@@ -133,16 +133,16 @@ loose_find_prefix(const char *hex, size_t len,
 	char dir[PATH_MAX], name[HASH_SIZE + 1];
 	unsigned char bin[HASH_BIN_SIZE];
 	struct dirent *de;
-	DIR *d;
+	DIR *dirp;
 
 	if (len < 2 || len > HASH_SIZE)
 		return;
 	snprintf(dir, sizeof(dir), "%s/objects/%.2s", dotgitpath, hex);
-	d = opendir(dir);
-	if (d == NULL)
+	dirp = opendir(dir);
+	if (dirp == NULL)
 		return;
 	/* objects/xx/ holds the other 38 hexadecimal digits of each name */
-	while ((de = readdir(d)) != NULL) {
+	while ((de = readdir(dirp)) != NULL) {
 		if (strlen(de->d_name) != HASH_SIZE - 2 ||
 		    strspn(de->d_name, "0123456789abcdef") != HASH_SIZE - 2 ||
 		    strncmp(de->d_name, hex + 2, len - 2) != 0)
@@ -153,7 +153,7 @@ loose_find_prefix(const char *hex, size_t len,
 		sha_str_to_bin_network(name, bin);
 		cb(bin, arg);
 	}
-	closedir(d);
+	closedir(dirp);
 }
 
 /* Whether sha, 40 lowercase hexadecimal digits, is a loose object */

@@ -83,37 +83,37 @@ ssh_kill(void)
 	ssh_pid = -1;
 }
 
-/* A copy of len bytes of s, with its %XX escapes decoded as git does */
+/* A copy of len bytes of src, with its %XX escapes decoded as git does */
 static char *
-ssh_url_decode(const char *s, size_t len)
+ssh_url_decode(const char *src, size_t len)
 {
-	char hex[3], *out, *p;
+	char hex[3], *out, *dst;
 	size_t i;
 
-	out = p = malloc(len + 1);
+	out = dst = malloc(len + 1);
 	if (out == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
 	for (i = 0; i < len; i++) {
-		if (s[i] == '%' && i + 2 < len &&
-		    isxdigit((unsigned char)s[i + 1]) &&
-		    isxdigit((unsigned char)s[i + 2])) {
-			hex[0] = s[i + 1];
-			hex[1] = s[i + 2];
+		if (src[i] == '%' && i + 2 < len &&
+		    isxdigit((unsigned char)src[i + 1]) &&
+		    isxdigit((unsigned char)src[i + 2])) {
+			hex[0] = src[i + 1];
+			hex[1] = src[i + 2];
 			hex[2] = '\0';
-			*p = (char)strtol(hex, NULL, 16);
-			if (*p == '\0') {
+			*dst = (char)strtol(hex, NULL, 16);
+			if (*dst == '\0') {
 				fprintf(stderr, "fatal: URL holds an encoded "
 				    "NUL byte\n");
 				exit(128);
 			}
-			p++;
+			dst++;
 			i += 2;
 		} else
-			*p++ = s[i];
+			*dst++ = src[i];
 	}
-	*p = '\0';
+	*dst = '\0';
 	return (out);
 }
 
@@ -126,17 +126,17 @@ ssh_parse_url(struct conn_ssh *conn_ssh, const char *uri)
 {
 	static const char *schemes[] = { "ssh://", "git+ssh://", "ssh+git://" };
 	const char *auth, *host, *hostend, *after, *path, *s;
-	size_t i, n = 0;
+	size_t i, schemelen = 0;
 
 	for (i = 0; i < nitems(schemes); i++) {
-		n = strlen(schemes[i]);
-		if (strncmp(uri, schemes[i], n) == 0)
+		schemelen = strlen(schemes[i]);
+		if (strncmp(uri, schemes[i], schemelen) == 0)
 			break;
 	}
 	if (i == nitems(schemes))
 		return (false);
 
-	auth = uri + n;
+	auth = uri + schemelen;
 	path = strchr(auth, '/');
 	if (path == NULL) {
 		fprintf(stderr, "fatal: no path specified; see 'git help pull' "
@@ -211,8 +211,8 @@ ssh_match(struct transport_handler *chandler, char *uri)
 #define MAXGROUPS 5
 	struct conn_ssh *conn_ssh;
 	regex_t gitpath;
-	regmatch_t m[MAXGROUPS];
-	int r;
+	regmatch_t groups[MAXGROUPS];
+	int ret;
 
 	conn_ssh = calloc(1, sizeof(struct conn_ssh));
 	if (conn_ssh == NULL) {
@@ -222,29 +222,29 @@ ssh_match(struct transport_handler *chandler, char *uri)
 
 	if (!ssh_parse_url(conn_ssh, uri)) {
 		/* scp-style: [user@]host:path, any characters in the path */
-		r = regcomp(&gitpath, "^(([^@/:]+)@)?([^@/:]+):(.+)$",
+		ret = regcomp(&gitpath, "^(([^@/:]+)@)?([^@/:]+):(.+)$",
 		    REG_EXTENDED);
-		assert(r == 0);
+		assert(ret == 0);
 
-		r = regexec(&gitpath, uri, MAXGROUPS, m, 0);
+		ret = regexec(&gitpath, uri, MAXGROUPS, groups, 0);
 		regfree(&gitpath);
 		/* "scheme://..." is a URL, not an scp-style path */
-		if (r == 0 && strncmp(uri + m[4].rm_so, "//", 2) == 0)
-			r = REG_NOMATCH;
-		if (r != 0) {
+		if (ret == 0 && strncmp(uri + groups[4].rm_so, "//", 2) == 0)
+			ret = REG_NOMATCH;
+		if (ret != 0) {
 			free(conn_ssh);
 			return (0);
 		}
 		/* The user is optional: without it, ssh picks the user */
-		if (m[2].rm_so != -1)
-			conn_ssh->ssh_user = strndup(uri + m[2].rm_so,
-			    m[2].rm_eo - m[2].rm_so);
-		conn_ssh->ssh_host = strndup(uri + m[3].rm_so,
-		    m[3].rm_eo - m[3].rm_so);
-		conn_ssh->ssh_path = strndup(uri + m[4].rm_so,
-		    m[4].rm_eo - m[4].rm_so);
+		if (groups[2].rm_so != -1)
+			conn_ssh->ssh_user = strndup(uri + groups[2].rm_so,
+			    groups[2].rm_eo - groups[2].rm_so);
+		conn_ssh->ssh_host = strndup(uri + groups[3].rm_so,
+		    groups[3].rm_eo - groups[3].rm_so);
+		conn_ssh->ssh_path = strndup(uri + groups[4].rm_so,
+		    groups[4].rm_eo - groups[4].rm_so);
 		if (conn_ssh->ssh_host == NULL || conn_ssh->ssh_path == NULL ||
-		    (m[2].rm_so != -1 && conn_ssh->ssh_user == NULL)) {
+		    (groups[2].rm_so != -1 && conn_ssh->ssh_user == NULL)) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
@@ -275,12 +275,12 @@ ssh_setup_connection(struct transport_handler *chandler)
 {
 	struct conn_ssh *conn_ssh = chandler->conn_data;
 	int filedes1[2], filedes2[2];
-	char *command, *p;
+	char *command, *cursor;
 	const char *s;
 	char *args[10];
 	size_t len;
 	pid_t pid;
-	int n;
+	int nargs;
 
 	/* Quote the path for the remote shell, as git does */
 	len = strlen("git-upload-pack ''") + 1;
@@ -289,16 +289,16 @@ ssh_setup_connection(struct transport_handler *chandler)
 	command = malloc(len);
 	if (command == NULL)
 		goto out;
-	p = command + strlcpy(command, "git-upload-pack '", len);
+	cursor = command + strlcpy(command, "git-upload-pack '", len);
 	for (s = conn_ssh->ssh_path; *s; s++) {
 		if (*s == '\'') {
-			memcpy(p, "'\\''", 4);
-			p += 4;
+			memcpy(cursor, "'\\''", 4);
+			cursor += 4;
 		} else
-			*p++ = *s;
+			*cursor++ = *s;
 	}
-	*p++ = '\'';
-	*p = '\0';
+	*cursor++ = '\'';
+	*cursor = '\0';
 
 	if (pipe(filedes1) == -1)
 		goto out;
@@ -320,20 +320,20 @@ ssh_setup_connection(struct transport_handler *chandler)
 		close(filedes1[1]);
 		close(filedes2[0]);
 		close(filedes2[1]);
-		n = 0;
-		args[n++] = "ssh";
+		nargs = 0;
+		args[nargs++] = "ssh";
 		if (conn_ssh->ssh_port != NULL) {
-			args[n++] = "-p";
-			args[n++] = conn_ssh->ssh_port;
+			args[nargs++] = "-p";
+			args[nargs++] = conn_ssh->ssh_port;
 		}
 		if (conn_ssh->ssh_user != NULL) {
-			args[n++] = "-l";
-			args[n++] = conn_ssh->ssh_user;
+			args[nargs++] = "-l";
+			args[nargs++] = conn_ssh->ssh_user;
 		}
-		args[n++] = "--";
-		args[n++] = conn_ssh->ssh_host;
-		args[n++] = command;
-		args[n] = NULL;
+		args[nargs++] = "--";
+		args[nargs++] = conn_ssh->ssh_host;
+		args[nargs++] = command;
+		args[nargs] = NULL;
 #ifdef NDEBUG
 		fprintf(stderr, "debug: Executing /usr/bin/ssh");
 		for (n = 1; args[n] != NULL; n++)
@@ -369,10 +369,10 @@ out:
 
 /* funopen(3) read function, refilling conn_ssh->buf from the pipe */
 static int
-ssh_readfn(void *v, char *buf, int len)
+ssh_readfn(void *cookie, char *buf, int len)
 {
-	struct conn_ssh *conn_ssh = v;
-	int b, rlen;
+	struct conn_ssh *conn_ssh = cookie;
+	int nread, rlen;
 
 	if (len <= 0)
 		return (0);
@@ -391,14 +391,14 @@ ssh_readfn(void *v, char *buf, int len)
 			    "seconds\n", TRANSPORT_STALL_TIMEOUT);
 			exit(128);
 		}
-		b = read(conn_ssh->in, conn_ssh->buf, len);
-		if (b <= 0) {
+		nread = read(conn_ssh->in, conn_ssh->buf, len);
+		if (nread <= 0) {
 			/* EOF (0) or error (-1) */
 			conn_ssh->bsize = 0;
 			conn_ssh->bpos = 0;
-			return (b);
+			return (nread);
 		}
-		conn_ssh->bsize = b;
+		conn_ssh->bsize = nread;
 		conn_ssh->bpos = 0;
 	}
 
@@ -413,7 +413,7 @@ ssh_readfn(void *v, char *buf, int len)
 }
 
 static int
-ssh_writefn(void *v, const char *buf, int len)
+ssh_writefn(void *cookie, const char *buf, int len)
 {
 	fprintf(stderr, "Writing currently unimplemented, exiting\n");
 	exit(128);
@@ -441,17 +441,17 @@ ssh_get_pack_stream(struct transport_handler *chandler, char *content)
 {
 	struct conn_ssh *conn_ssh = chandler->conn_data;
 	size_t len = strlen(content), done = 0;
-	ssize_t w;
+	ssize_t nwritten;
 	FILE *stream;
 
 	while (done < len) {
-		w = write(conn_ssh->out, content + done, len - done);
-		if (w <= 0) {
+		nwritten = write(conn_ssh->out, content + done, len - done);
+		if (nwritten <= 0) {
 			fprintf(stderr, "fatal: unable to write to remote: %s\n",
 			    strerror(errno));
 			exit(128);
 		}
-		done += w;
+		done += nwritten;
 	}
 	/* Read through ssh_readfn, for its timeout and any data it holds */
 	stream = funopen(conn_ssh, ssh_readfn, ssh_writefn, NULL, NULL);

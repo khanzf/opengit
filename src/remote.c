@@ -83,34 +83,34 @@ remote_buffer_line(struct linebuf *lb, const char *line)
 static const char *
 remote_line_value(const char *line, const char *key, size_t *vlen)
 {
-	const char *p = line + strspn(line, " \t");
+	const char *cursor = line + strspn(line, " \t");
 	size_t klen = strlen(key);
 
-	if (strncmp(p, key, klen) != 0)
+	if (strncmp(cursor, key, klen) != 0)
 		return (NULL);
-	p += klen;
-	p += strspn(p, " \t");
-	if (*p != '=')
+	cursor += klen;
+	cursor += strspn(cursor, " \t");
+	if (*cursor != '=')
 		return (NULL);
-	p++;
-	p += strspn(p, " \t");
-	*vlen = strcspn(p, " \t\r\n");
-	return (p);
+	cursor++;
+	cursor += strspn(cursor, " \t");
+	*vlen = strcspn(cursor, " \t\r\n");
+	return (cursor);
 }
 
 /* Writes a buffered [branch] section, dropping the removed remote's settings */
 static void
 remote_flush_branch(FILE *out, struct linebuf *lb, const char *repopath)
 {
-	const char *v;
+	const char *value;
 	size_t vlen;
 	bool tracks = false;
 	int i;
 
 	for (i = 0; i < lb->count; i++) {
-		v = remote_line_value(lb->lines[i], "remote", &vlen);
-		if (v != NULL && vlen == strlen(repopath) &&
-		    strncmp(v, repopath, vlen) == 0)
+		value = remote_line_value(lb->lines[i], "remote", &vlen);
+		if (value != NULL && vlen == strlen(repopath) &&
+		    strncmp(value, repopath, vlen) == 0)
 			tracks = true;
 	}
 	for (i = 0; i < lb->count; i++) {
@@ -188,16 +188,17 @@ remote_remove(int argc, char *argv[], uint8_t flags)
 	snprintf(header, sizeof(header), "[remote \"%s\"]", repopath);
 	state = KEEP;
 	while (getline(&line, &linecap, in) != -1) {
-		char *p = line + strspn(line, " \t");
-		size_t len = strcspn(p, "\r\n");
+		char *cursor = line + strspn(line, " \t");
+		size_t len = strcspn(cursor, "\r\n");
 
-		if (*p == '[') {
+		if (*cursor == '[') {
 			/* A new section ends any buffered [branch] section */
 			if (state == IN_BRANCH)
 				remote_flush_branch(out, &branch, repopath);
-			if (len == strlen(header) && !strncmp(p, header, len))
+			if (len == strlen(header) && !strncmp(cursor, header,
+			    len))
 				state = SKIP_SECTION;
-			else if (!strncmp(p, "[branch ", 8))
+			else if (!strncmp(cursor, "[branch ", 8))
 				state = IN_BRANCH;
 			else
 				state = KEEP;

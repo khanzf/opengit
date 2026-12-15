@@ -157,52 +157,53 @@ merge_hint_diverged(enum merge_diverged diverged)
 
 /* Add path, its first len bytes, once */
 static void
-merge_list_add(struct merge_list *l, const char *path, size_t len)
+merge_list_add(struct merge_list *list, const char *path, size_t len)
 {
 	/* Paths come in order so a repeat is the last one */
-	if (l->n > 0 && strlen(l->path[l->n - 1]) == len &&
-	    strncmp(l->path[l->n - 1], path, len) == 0)
+	if (list->n > 0 && strlen(list->path[list->n - 1]) == len &&
+	    strncmp(list->path[list->n - 1], path, len) == 0)
 		return;
-	if (l->n == l->cap) {
-		l->cap = l->cap > 0 ? l->cap * 2 : 16;
-		l->path = commit_alloc(l->path, l->cap, sizeof(*l->path));
+	if (list->n == list->cap) {
+		list->cap = list->cap > 0 ? list->cap * 2 : 16;
+		list->path = commit_alloc(list->path, list->cap,
+		    sizeof(*list->path));
 	}
-	l->path[l->n] = strndup(path, len);
-	if (l->path[l->n] == NULL) {
+	list->path[list->n] = strndup(path, len);
+	if (list->path[list->n] == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	l->n++;
+	list->n++;
 }
 
 static void
-merge_list_free(struct merge_list *l)
+merge_list_free(struct merge_list *list)
 {
-	for (size_t i = 0; i < l->n; i++)
-		free(l->path[i]);
-	free(l->path);
+	for (size_t i = 0; i < list->n; i++)
+		free(list->path[i]);
+	free(list->path);
 }
 
 /* Print one of git's lists of paths a merge would harm */
 static void
-merge_list_print(const struct merge_list *l, const char *head,
+merge_list_print(const struct merge_list *list, const char *head,
     const char *tail)
 {
-	if (l->n == 0)
+	if (list->n == 0)
 		return;
 	fprintf(stderr, "error: %s\n", head);
-	for (size_t i = 0; i < l->n; i++)
-		fprintf(stderr, "\t%s\n", l->path[i]);
+	for (size_t i = 0; i < list->n; i++)
+		fprintf(stderr, "\t%s\n", list->path[i]);
 	fprintf(stderr, "%s\n", tail);
 }
 
 /* The index's mode as a tree has it */
 static unsigned
-merge_index_mode(const struct dircleaf *d)
+merge_index_mode(const struct dircleaf *leaf)
 {
-	if ((d->mode & 0170000) == 0100000)
-		return ((d->mode & 0100) ? TREE_MODE_EXEC : TREE_MODE_FILE);
-	return (d->mode);
+	if ((leaf->mode & 0170000) == 0100000)
+		return ((leaf->mode & 0100) ? TREE_MODE_EXEC : TREE_MODE_FILE);
+	return (leaf->mode);
 }
 
 /* worktree_tracked: whether the index has path */
@@ -246,39 +247,39 @@ merge_collect(const char *path, const struct tree_entry *old,
     const struct tree_entry *new, void *arg)
 {
 	struct merge_check *chk = arg;
-	struct merge_change *c;
+	struct merge_change *change;
 
 	if (chk->nchange == chk->capchange) {
 		chk->capchange = chk->capchange > 0 ? chk->capchange * 2 : 64;
 		chk->change = commit_alloc(chk->change, chk->capchange,
 		    sizeof(*chk->change));
 	}
-	c = &chk->change[chk->nchange++];
-	memset(c, 0, sizeof(*c));
-	c->path = strdup(path);
-	if (c->path == NULL) {
+	change = &chk->change[chk->nchange++];
+	memset(change, 0, sizeof(*change));
+	change->path = strdup(path);
+	if (change->path == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
 	if (old != NULL) {
-		c->has_old = true;
-		c->oldmode = old->mode;
-		memcpy(c->oldsha, old->sha, HASH_BIN_SIZE);
+		change->has_old = true;
+		change->oldmode = old->mode;
+		memcpy(change->oldsha, old->sha, HASH_BIN_SIZE);
 	}
 	if (new != NULL) {
-		c->has_new = true;
-		c->newmode = new->mode;
-		memcpy(c->newsha, new->sha, HASH_BIN_SIZE);
+		change->has_new = true;
+		change->newmode = new->mode;
+		memcpy(change->newsha, new->sha, HASH_BIN_SIZE);
 	}
 }
 
-/* Whether the index entry d is the old or new side of c */
+/* Whether the index entry leaf is the old or new side of a change */
 static bool
-merge_index_is(const struct dircleaf *d, bool has, unsigned mode,
+merge_index_is(const struct dircleaf *leaf, bool has, unsigned mode,
     const uint8_t *sha)
 {
-	return (has && merge_index_mode(d) == mode &&
-	    memcmp(d->sha, sha, HASH_BIN_SIZE) == 0);
+	return (has && merge_index_mode(leaf) == mode &&
+	    memcmp(leaf->sha, sha, HASH_BIN_SIZE) == 0);
 }
 
 /*
@@ -286,42 +287,50 @@ merge_index_is(const struct dircleaf *d, bool has, unsigned mode,
  * git's two-way merge does
  */
 static void
-merge_check_change(struct merge_check *chk, struct merge_change *c)
+merge_check_change(struct merge_check *chk, struct merge_change *change)
 {
-	struct dircleaf *d;
+	struct dircleaf *leaf;
 
-	c->action = MERGE_KEEP;
-	d = index_find(&chk->index, c->path);
+	change->action = MERGE_KEEP;
+	leaf = index_find(&chk->index, change->path);
 	/*
 	 * A skip-worktree file that is there anyway counts as a local change,
 	 * as git has it. One that is not there needs sparse checkout support.
 	 */
-	if (d != NULL && d->isextended && (d->flags2 & DIRC_SKIP_WORKTREE)) {
+	if (leaf != NULL && leaf->isextended &&
+	    (leaf->flags2 & DIRC_SKIP_WORKTREE)) {
 		struct stat st;
 		size_t blocked;
 
-		if (worktree_lstat(c->path, &st, &blocked) == WORKTREE_PRESENT)
-			merge_list_add(&chk->dirty, c->path, strlen(c->path));
+		if (worktree_lstat(change->path, &st,
+		    &blocked) == WORKTREE_PRESENT)
+			merge_list_add(&chk->dirty, change->path,
+			    strlen(change->path));
 		else
 			chk->sparse = true;
 		return;
 	}
-	if (d == NULL) {
+	if (leaf == NULL) {
 		/* A staged delete of a path that changes is a local change */
-		if (c->has_old && c->has_new)
-			merge_list_add(&chk->overwrite, c->path,
-			    strlen(c->path));
-		else if (c->has_new) {
-			merge_check_absent(chk, c->path);
-			c->action = MERGE_WRITE;
+		if (change->has_old && change->has_new)
+			merge_list_add(&chk->overwrite, change->path,
+			    strlen(change->path));
+		else if (change->has_new) {
+			merge_check_absent(chk, change->path);
+			change->action = MERGE_WRITE;
 		}
-	} else if (merge_index_is(d, c->has_old, c->oldmode, c->oldsha)) {
-		if (!worktree_matches(c->path, merge_index_mode(d), d->sha,
+	} else if (merge_index_is(leaf, change->has_old, change->oldmode,
+	    change->oldsha)) {
+		if (!worktree_matches(change->path, merge_index_mode(leaf),
+		    leaf->sha,
 		    chk->filemode))
-			merge_list_add(&chk->dirty, c->path, strlen(c->path));
-		c->action = c->has_new ? MERGE_WRITE : MERGE_REMOVE;
-	} else if (!merge_index_is(d, c->has_new, c->newmode, c->newsha))
-		merge_list_add(&chk->overwrite, c->path, strlen(c->path));
+			merge_list_add(&chk->dirty, change->path,
+			    strlen(change->path));
+		change->action = change->has_new ? MERGE_WRITE : MERGE_REMOVE;
+	} else if (!merge_index_is(leaf, change->has_new, change->newmode,
+	    change->newsha))
+		merge_list_add(&chk->overwrite, change->path,
+		    strlen(change->path));
 }
 
 /* The tree of the commit sha */
@@ -387,17 +396,18 @@ merge_check_worktree(struct merge_check *chk, const char *head,
 static void
 merge_apply_worktree(struct merge_check *chk)
 {
-	struct merge_change *c;
+	struct merge_change *change;
 
 	for (size_t i = 0; i < chk->nchange; i++) {
-		c = &chk->change[i];
-		if (c->action == MERGE_REMOVE)
-			worktree_remove(c->path, c->oldmode);
+		change = &chk->change[i];
+		if (change->action == MERGE_REMOVE)
+			worktree_remove(change->path, change->oldmode);
 	}
 	for (size_t i = 0; i < chk->nchange; i++) {
-		c = &chk->change[i];
-		if (c->action == MERGE_WRITE)
-			worktree_write(c->path, c->newmode, c->newsha);
+		change = &chk->change[i];
+		if (change->action == MERGE_WRITE)
+			worktree_write(change->path, change->newmode,
+			    change->newsha);
 	}
 }
 
@@ -415,29 +425,29 @@ merge_check_free(struct merge_check *chk)
 }
 
 static int
-merge_path_cmp(const void *a, const void *b)
+merge_path_cmp(const void *first, const void *second)
 {
-	return (strcmp(((const struct dircleaf *)a)->name,
-	    ((const struct dircleaf *)b)->name));
+	return (strcmp(((const struct dircleaf *)first)->name,
+	    ((const struct dircleaf *)second)->name));
 }
 
-/* Fill in d for the file just written at c's path */
+/* Fill in leaf for the file just written at change's path */
 static void
-merge_index_entry(struct dircleaf *d, const struct merge_change *c)
+merge_index_entry(struct dircleaf *leaf, const struct merge_change *change)
 {
 	struct stat st;
 	size_t blocked;
 
-	memset(d, 0, sizeof(*d));
-	strlcpy(d->name, c->path, sizeof(d->name));
-	d->mode = c->newmode;
-	memcpy(d->sha, c->newsha, HASH_BIN_SIZE);
-	if (worktree_lstat(c->path, &st, &blocked) != WORKTREE_PRESENT) {
+	memset(leaf, 0, sizeof(*leaf));
+	strlcpy(leaf->name, change->path, sizeof(leaf->name));
+	leaf->mode = change->newmode;
+	memcpy(leaf->sha, change->newsha, HASH_BIN_SIZE);
+	if (worktree_lstat(change->path, &st, &blocked) != WORKTREE_PRESENT) {
 		fprintf(stderr, "fatal: unable to stat %s\n",
-		    common_quote_path(c->path));
+		    common_quote_path(change->path));
 		exit(128);
 	}
-	index_set_stat(d, &st);
+	index_set_stat(leaf, &st);
 }
 
 /*
@@ -448,9 +458,9 @@ static void
 merge_update_index(struct merge_check *chk)
 {
 	struct indextree *ix = &chk->index;
-	struct dircleaf *add = NULL, *d;
-	size_t nadd = 0, live = 0, i, j, k;
-	struct merge_change *c;
+	struct dircleaf *add = NULL, *leaf;
+	size_t nadd = 0, live = 0, i, addpos, dest;
+	struct merge_change *change;
 	bool *gone;
 
 	/* The cached trees no longer match, git rebuilds them */
@@ -466,18 +476,18 @@ merge_update_index(struct merge_check *chk)
 		exit(ENOMEM);
 	}
 	for (i = 0; i < chk->nchange; i++) {
-		c = &chk->change[i];
-		if (c->action == MERGE_KEEP)
+		change = &chk->change[i];
+		if (change->action == MERGE_KEEP)
 			continue;
-		d = index_find(ix, c->path);
-		if (c->action == MERGE_REMOVE) {
-			if (d != NULL)
-				gone[d - ix->dircleaf] = true;
-		} else if (d != NULL)
-			merge_index_entry(d, c);
+		leaf = index_find(ix, change->path);
+		if (change->action == MERGE_REMOVE) {
+			if (leaf != NULL)
+				gone[leaf - ix->dircleaf] = true;
+		} else if (leaf != NULL)
+			merge_index_entry(leaf, change);
 		else {
 			add = commit_alloc(add, nadd + 1, sizeof(*add));
-			merge_index_entry(&add[nadd++], c);
+			merge_index_entry(&add[nadd++], change);
 		}
 	}
 
@@ -495,14 +505,14 @@ merge_update_index(struct merge_check *chk)
 	ix->dircleaf = commit_alloc(ix->dircleaf, live + nadd + 1,
 	    sizeof(*ix->dircleaf));
 	i = live;
-	j = nadd;
-	k = live + nadd;
-	while (j > 0) {
+	addpos = nadd;
+	dest = live + nadd;
+	while (addpos > 0) {
 		if (i > 0 && strcmp(ix->dircleaf[i - 1].name,
-		    add[j - 1].name) > 0)
-			ix->dircleaf[--k] = ix->dircleaf[--i];
+		    add[addpos - 1].name) > 0)
+			ix->dircleaf[--dest] = ix->dircleaf[--i];
 		else
-			ix->dircleaf[--k] = add[--j];
+			ix->dircleaf[--dest] = add[--addpos];
 	}
 	ix->entries = live + nadd;
 	free(add);

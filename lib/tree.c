@@ -67,45 +67,45 @@ tree_corrupt(const uint8_t *sha)
 
 /* Compare entries as git sorts them, a tree's name as if it ended in '/' */
 static int
-tree_entry_cmp(const struct tree_entry *a, const struct tree_entry *b)
+tree_entry_cmp(const struct tree_entry *left, const struct tree_entry *right)
 {
-	const unsigned char *x = (const unsigned char *)a->name;
-	const unsigned char *y = (const unsigned char *)b->name;
+	const unsigned char *lname = (const unsigned char *)left->name;
+	const unsigned char *rname = (const unsigned char *)right->name;
 	unsigned cx, cy;
 
-	while (*x != '\0' && *x == *y) {
-		x++;
-		y++;
+	while (*lname != '\0' && *lname == *rname) {
+		lname++;
+		rname++;
 	}
-	cx = *x != '\0' ? *x : a->mode == TREE_MODE_DIR ? '/' : 0;
-	cy = *y != '\0' ? *y : b->mode == TREE_MODE_DIR ? '/' : 0;
+	cx = *lname != '\0' ? *lname : left->mode == TREE_MODE_DIR ? '/' : 0;
+	cy = *rname != '\0' ? *rname : right->mode == TREE_MODE_DIR ? '/' : 0;
 	return ((int)cx - (int)cy);
 }
 
 static int
-tree_entry_bsearch_cmp(const void *a, const void *b)
+tree_entry_bsearch_cmp(const void *first, const void *second)
 {
-	return (tree_entry_cmp(a, b));
+	return (tree_entry_cmp(first, second));
 }
 
 /* The mode as git checks it out: a regular file is 644 or 755 */
 static bool
-tree_mode(const char *s, size_t len, unsigned *mode)
+tree_mode(const char *str, size_t len, unsigned *mode)
 {
-	unsigned m = 0;
+	unsigned value = 0;
 
 	if (len == 0 || len > 6)
 		return (false);
 	for (size_t i = 0; i < len; i++) {
-		if (s[i] < '0' || s[i] > '7')
+		if (str[i] < '0' || str[i] > '7')
 			return (false);
-		m = m * 8 + (s[i] - '0');
+		value = value * 8 + (str[i] - '0');
 	}
-	if ((m & 0170000) == 0100000 && (m & ~0170777) == 0)
-		*mode = (m & 0100) ? TREE_MODE_EXEC : TREE_MODE_FILE;
-	else if (m == TREE_MODE_DIR || m == TREE_MODE_LINK ||
-	    m == TREE_MODE_GITLINK)
-		*mode = m;
+	if ((value & 0170000) == 0100000 && (value & ~0170777) == 0)
+		*mode = (value & 0100) ? TREE_MODE_EXEC : TREE_MODE_FILE;
+	else if (value == TREE_MODE_DIR || value == TREE_MODE_LINK ||
+	    value == TREE_MODE_GITLINK)
+		*mode = value;
 	else
 		return (false);
 	return (true);
@@ -113,11 +113,11 @@ tree_mode(const char *s, size_t len, unsigned *mode)
 
 /* Read the tree sha, or exit if it is missing or not a sound tree */
 void
-tree_read(const uint8_t *sha, struct tree *t)
+tree_read(const uint8_t *sha, struct tree *tree)
 {
 	char hex[HASH_SIZE + 1];
-	const char *p, *end, *sp, *nul;
-	struct tree_entry *e;
+	const char *cursor, *end, *sp, *nul;
+	struct tree_entry *entry;
 	size_t size, cap = 0;
 
 	sha_bin_to_str((uint8_t *)sha, hex);
@@ -126,79 +126,81 @@ tree_read(const uint8_t *sha, struct tree *t)
 		fprintf(stderr, "fatal: unable to read tree %s\n", hex);
 		exit(128);
 	}
-	t->content = ref_object_content(hex, &size);
-	t->entries = NULL;
-	t->n = 0;
+	tree->content = ref_object_content(hex, &size);
+	tree->entries = NULL;
+	tree->n = 0;
 
 	/* Each entry is "<mode> <name>\0<20-byte sha>" */
-	p = t->content;
-	end = p + size;
-	while (p < end) {
-		if (t->n == cap) {
+	cursor = tree->content;
+	end = cursor + size;
+	while (cursor < end) {
+		if (tree->n == cap) {
 			cap = cap > 0 ? cap * 2 : 32;
-			t->entries = reallocarray(t->entries, cap,
-			    sizeof(*t->entries));
-			if (t->entries == NULL) {
+			tree->entries = reallocarray(tree->entries, cap,
+			    sizeof(*tree->entries));
+			if (tree->entries == NULL) {
 				fprintf(stderr, "Unable to allocate memory\n");
 				exit(ENOMEM);
 			}
 		}
-		e = &t->entries[t->n];
-		sp = memchr(p, ' ', end - p);
-		if (sp == NULL || !tree_mode(p, sp - p, &e->mode))
+		entry = &tree->entries[tree->n];
+		sp = memchr(cursor, ' ', end - cursor);
+		if (sp == NULL || !tree_mode(cursor, sp - cursor, &entry->mode))
 			tree_corrupt(sha);
-		e->name = sp + 1;
-		nul = memchr(e->name, '\0', end - e->name);
+		entry->name = sp + 1;
+		nul = memchr(entry->name, '\0', end - entry->name);
 		if (nul == NULL || end - (nul + 1) < HASH_BIN_SIZE ||
-		    !tree_name_valid(e->name))
+		    !tree_name_valid(entry->name))
 			tree_corrupt(sha);
-		memcpy(e->sha, nul + 1, HASH_BIN_SIZE);
-		p = nul + 1 + HASH_BIN_SIZE;
+		memcpy(entry->sha, nul + 1, HASH_BIN_SIZE);
+		cursor = nul + 1 + HASH_BIN_SIZE;
 		/* Sorted, each name once, or the walk would go wrong */
-		if (t->n > 0 && tree_entry_cmp(&t->entries[t->n - 1], e) >= 0)
+		if (tree->n > 0 && tree_entry_cmp(&tree->entries[tree->n - 1],
+		    entry) >= 0)
 			tree_corrupt(sha);
-		t->n++;
+		tree->n++;
 	}
 
 	/* A name may not be both a directory and something else */
-	for (size_t i = 0; i < t->n; i++) {
+	for (size_t i = 0; i < tree->n; i++) {
 		struct tree_entry key;
 
-		if (t->entries[i].mode != TREE_MODE_DIR)
+		if (tree->entries[i].mode != TREE_MODE_DIR)
 			continue;
-		key = t->entries[i];
+		key = tree->entries[i];
 		key.mode = TREE_MODE_FILE;
-		if (bsearch(&key, t->entries, t->n, sizeof(*t->entries),
+		if (bsearch(&key, tree->entries, tree->n,
+		    sizeof(*tree->entries),
 		    tree_entry_bsearch_cmp) != NULL)
 			tree_corrupt(sha);
 	}
 }
 
 void
-tree_free(struct tree *t)
+tree_free(struct tree *tree)
 {
-	free(t->content);
-	free(t->entries);
-	t->content = NULL;
-	t->entries = NULL;
-	t->n = 0;
+	free(tree->content);
+	free(tree->entries);
+	tree->content = NULL;
+	tree->entries = NULL;
+	tree->n = 0;
 }
 
 /* Append name to the path at len. Return the new length */
 static size_t
 tree_path_push(char *path, size_t len, const char *name)
 {
-	int n;
+	int added;
 
-	n = snprintf(path + len, PATH_MAX - len, "%s%s", len > 0 ? "/" : "",
+	added = snprintf(path + len, PATH_MAX - len, "%s%s", len > 0 ? "/" : "",
 	    name);
-	if (n < 0 || (size_t)n >= PATH_MAX - len) {
+	if (added < 0 || (size_t)added >= PATH_MAX - len) {
 		path[len] = '\0';
 		fprintf(stderr, "fatal: path too long: %s/%s\n",
 		    common_quote_path(path), common_quote_path(name));
 		exit(128);
 	}
-	return (len + n);
+	return (len + added);
 }
 
 static void	tree_diff_at(const uint8_t *old, const uint8_t *new, char *path,
@@ -228,37 +230,39 @@ static void
 tree_diff_at(const uint8_t *old, const uint8_t *new, char *path, size_t len,
     tree_diff_cb *cb, void *arg)
 {
-	struct tree a = { NULL, NULL, 0 }, b = { NULL, NULL, 0 };
-	const struct tree_entry *x, *y;
-	size_t i = 0, j = 0;
-	int c;
+	struct tree oldtree = { NULL, NULL, 0 }, newtree = { NULL, NULL, 0 };
+	const struct tree_entry *oldent, *newent;
+	size_t oldpos = 0, newpos = 0;
+	int cmp;
 
 	if (old != NULL && new != NULL && memcmp(old, new, HASH_BIN_SIZE) == 0)
 		return;
 	if (old != NULL)
-		tree_read(old, &a);
+		tree_read(old, &oldtree);
 	if (new != NULL)
-		tree_read(new, &b);
-	while (i < a.n || j < b.n) {
-		x = i < a.n ? &a.entries[i] : NULL;
-		y = j < b.n ? &b.entries[j] : NULL;
-		c = x == NULL ? 1 : y == NULL ? -1 : tree_entry_cmp(x, y);
-		if (c < 0) {
-			tree_diff_entry(x, NULL, path, len, cb, arg);
-			i++;
-		} else if (c > 0) {
-			tree_diff_entry(NULL, y, path, len, cb, arg);
-			j++;
+		tree_read(new, &newtree);
+	while (oldpos < oldtree.n || newpos < newtree.n) {
+		oldent = oldpos < oldtree.n ? &oldtree.entries[oldpos] : NULL;
+		newent = newpos < newtree.n ? &newtree.entries[newpos] : NULL;
+		cmp = oldent == NULL ? 1 : newent == NULL ? -1 :
+		    tree_entry_cmp(oldent, newent);
+		if (cmp < 0) {
+			tree_diff_entry(oldent, NULL, path, len, cb, arg);
+			oldpos++;
+		} else if (cmp > 0) {
+			tree_diff_entry(NULL, newent, path, len, cb, arg);
+			newpos++;
 		} else {
 			/* The same name and kind */
-			if (x->mode != y->mode || memcmp(x->sha, y->sha, HASH_BIN_SIZE) != 0)
-				tree_diff_entry(x, y, path, len, cb, arg);
-			i++;
-			j++;
+			if (oldent->mode != newent->mode || memcmp(oldent->sha, newent->sha, HASH_BIN_SIZE) != 0)
+				tree_diff_entry(oldent, newent, path, len, cb,
+				    arg);
+			oldpos++;
+			newpos++;
 		}
 	}
-	tree_free(&a);
-	tree_free(&b);
+	tree_free(&oldtree);
+	tree_free(&newtree);
 }
 
 /* Call cb for each file, symlink or submodule that differs */

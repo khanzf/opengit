@@ -214,10 +214,10 @@ struct pack_more_arg {
 static size_t
 pack_inflate_more(size_t have, void *arg)
 {
-	struct pack_more_arg *m = arg;
+	struct pack_more_arg *more = arg;
 
-	(void)pack_map_need(m->pm, m->offset + have + 1);
-	return (pack_map_avail(m->pm) - m->offset);
+	(void)pack_map_need(more->pm, more->offset + have + 1);
+	return (pack_map_avail(more->pm) - more->offset);
 }
 
 /* Inflate the zlib stream at offset, exactly expected bytes, or die */
@@ -245,12 +245,12 @@ pack_stream_init(struct pack_stream *ps)
 	ps->seen = 0;
 }
 
-/* The writer added n bytes to the file */
+/* The writer added nbytes bytes to the file */
 void
-pack_stream_wrote(struct pack_stream *ps, size_t n)
+pack_stream_wrote(struct pack_stream *ps, size_t nbytes)
 {
 	pthread_mutex_lock(&ps->lock);
-	ps->written += n;
+	ps->written += nbytes;
 	pthread_cond_broadcast(&ps->cond);
 	pthread_mutex_unlock(&ps->lock);
 }
@@ -296,16 +296,17 @@ static void
 pack_write_all(int fd, const void *buf, size_t nbytes)
 {
 	size_t done = 0;
-	ssize_t w;
+	ssize_t nwritten;
 
 	while (done < nbytes) {
-		w = write(fd, (const char *)buf + done, nbytes - done);
-		if (w <= 0) {
+		nwritten = write(fd, (const char *)buf + done, nbytes - done);
+		if (nwritten <= 0) {
 			if (pack_write_errno == 0)
-				pack_write_errno = (w == -1) ? errno : EIO;
+				pack_write_errno = (nwritten == -1) ? errno :
+				    EIO;
 			return;
 		}
-		done += w;
+		done += nwritten;
 	}
 }
 
@@ -362,11 +363,11 @@ get_type_pack_cb(struct objectinfo *objectinfo, void *pargs)
 
 
 int
-sortindexentry(const void *a, const void *b)
+sortindexentry(const void *first, const void *second)
 {
-	struct index_entry *x = (struct index_entry *)a;
-	struct index_entry *y = (struct index_entry *)b;
-	return (memcmp(x->digest, y->digest, HASH_BIN_SIZE));
+	struct index_entry *left = (struct index_entry *)first;
+	struct index_entry *right = (struct index_entry *)second;
+	return (memcmp(left->digest, right->digest, HASH_BIN_SIZE));
 }
 
 static unsigned long
@@ -374,12 +375,12 @@ readvint(unsigned char **datap, unsigned char *top)
 {
 	unsigned char *data = *datap;
 	unsigned long opcode, size = 0;
-	int i = 0;
+	int shift = 0;
 
-	while (data < top && i < 64) {
+	while (data < top && shift < 64) {
 		opcode = *data++;
-		size |= (opcode & 0x7f) << i;
-		i += 7;
+		size |= (opcode & 0x7f) << shift;
+		shift += 7;
 		if (!(opcode & BIT(7)))
 			break;
 	}
@@ -490,9 +491,9 @@ struct pack_known {
 };
 
 static int
-pack_known_cmp(const struct pack_known *a, const struct pack_known *b)
+pack_known_cmp(const struct pack_known *left, const struct pack_known *right)
 {
-	return (memcmp(a->sha, b->sha, HASH_BIN_SIZE));
+	return (memcmp(left->sha, right->sha, HASH_BIN_SIZE));
 }
 
 RB_HEAD(pack_known_tree, pack_known);
@@ -526,131 +527,137 @@ struct pack_resolver {
 
 /* Records object x's SHA and offset, so REF_DELTAs can find it as a base */
 static void
-pack_known_add(struct pack_resolver *r, int x)
+pack_known_add(struct pack_resolver *resolver, int obj)
 {
-	struct pack_known **grown, *k;
-	int c = x / PACK_KNOWN_CHUNK;
+	struct pack_known **grown, *known;
+	int chunk = obj / PACK_KNOWN_CHUNK;
 
-	if (!r->built)
+	if (!resolver->built)
 		return;
-	if (c >= r->nchunks) {
-		grown = reallocarray(r->chunks, c + 1, sizeof(*r->chunks));
+	if (chunk >= resolver->nchunks) {
+		grown = reallocarray(resolver->chunks, chunk + 1,
+		    sizeof(*resolver->chunks));
 		if (grown == NULL)
 			goto nomem;
-		memset(grown + r->nchunks, 0,
-		    (c + 1 - r->nchunks) * sizeof(*grown));
-		r->chunks = grown;
-		r->nchunks = c + 1;
+		memset(grown + resolver->nchunks, 0,
+		    (chunk + 1 - resolver->nchunks) * sizeof(*grown));
+		resolver->chunks = grown;
+		resolver->nchunks = chunk + 1;
 	}
-	if (r->chunks[c] == NULL &&
-	    (r->chunks[c] = calloc(PACK_KNOWN_CHUNK, sizeof(**r->chunks))) == NULL)
+	if (resolver->chunks[chunk] == NULL &&
+	    (resolver->chunks[chunk] = calloc(PACK_KNOWN_CHUNK, sizeof(**resolver->chunks))) == NULL)
 		goto nomem;
-	k = &r->chunks[c][x % PACK_KNOWN_CHUNK];
-	memcpy(k->sha, r->entries[x].digest, HASH_BIN_SIZE);
-	k->offset = r->entries[x].offset;
+	known = &resolver->chunks[chunk][obj % PACK_KNOWN_CHUNK];
+	memcpy(known->sha, resolver->entries[obj].digest, HASH_BIN_SIZE);
+	known->offset = resolver->entries[obj].offset;
 	/* A duplicate object keeps the first copy, which is as good */
-	(void)RB_INSERT(pack_known_tree, &r->tree, k);
+	(void)RB_INSERT(pack_known_tree, &resolver->tree, known);
 	return;
 nomem:
 	fprintf(stderr, "Unable to allocate memory\n");
 	exit(ENOMEM);
 }
 
-/* Make room for entry x, zeroed, without going past the header's count */
+/* Make room for entry obj, zeroed, without going past the header's count */
 static void
-pack_entries_grow(struct pack_resolver *r, int x)
+pack_entries_grow(struct pack_resolver *resolver, int obj)
 {
 	struct index_entry *grown;
 	int cap;
 
-	if (x < r->capentries)
+	if (obj < resolver->capentries)
 		return;
-	cap = r->capentries < 1024 ? 1024 : r->capentries;
-	cap = cap > r->nobjects / 2 ? r->nobjects : cap * 2;
-	if (cap <= x)
-		cap = x + 1;
-	grown = reallocarray(r->entries, cap, sizeof(*r->entries));
+	cap = resolver->capentries < 1024 ? 1024 : resolver->capentries;
+	cap = cap > resolver->nobjects / 2 ? resolver->nobjects : cap * 2;
+	if (cap <= obj)
+		cap = obj + 1;
+	grown = reallocarray(resolver->entries, cap,
+	    sizeof(*resolver->entries));
 	if (grown == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	memset(grown + r->capentries, 0,
-	    (cap - r->capentries) * sizeof(*grown));
-	r->entries = grown;
-	r->capentries = cap;
+	memset(grown + resolver->capentries, 0,
+	    (cap - resolver->capentries) * sizeof(*grown));
+	resolver->entries = grown;
+	resolver->capentries = cap;
 }
 
 static void
-pack_known_free(struct pack_resolver *r)
+pack_known_free(struct pack_resolver *resolver)
 {
-	for (int c = 0; c < r->nchunks; c++)
-		free(r->chunks[c]);
-	free(r->chunks);
-	r->chunks = NULL;
-	r->nchunks = 0;
+	for (int c = 0; c < resolver->nchunks; c++)
+		free(resolver->chunks[c]);
+	free(resolver->chunks);
+	resolver->chunks = NULL;
+	resolver->nchunks = 0;
 }
 
 /* pack_ref_lookup for index-pack: the objects whose SHA is known so far */
 static off_t
 pack_known_lookup(const unsigned char *sha, void *arg)
 {
-	struct pack_resolver *r = arg;
-	struct pack_known key, *k;
+	struct pack_resolver *resolver = arg;
+	struct pack_known key, *known;
 
 	/* Packs without REF_DELTAs, the usual case, never build the tree */
-	if (!r->built) {
-		r->built = true;
-		RB_INIT(&r->tree);
-		for (int i = 0; i < r->cur; i++)
-			pack_known_add(r, i);
+	if (!resolver->built) {
+		resolver->built = true;
+		RB_INIT(&resolver->tree);
+		for (int i = 0; i < resolver->cur; i++)
+			pack_known_add(resolver, i);
 	}
 	memcpy(key.sha, sha, HASH_BIN_SIZE);
-	k = RB_FIND(pack_known_tree, &r->tree, &key);
-	return (k != NULL ? k->offset : -1);
+	known = RB_FIND(pack_known_tree, &resolver->tree, &key);
+	return (known != NULL ? known->offset : -1);
 }
 
 static void
-pack_defer(struct pack_resolver *r, int x, const unsigned char *want)
+pack_defer(struct pack_resolver *resolver, int obj, const unsigned char *want)
 {
 	struct pack_deferred *grown;
 
-	if (r->ndeferred == r->capdeferred) {
-		r->capdeferred = r->capdeferred ? r->capdeferred * 2 : 64;
-		grown = reallocarray(r->deferred, r->capdeferred,
-		    sizeof(*r->deferred));
+	if (resolver->ndeferred == resolver->capdeferred) {
+		resolver->capdeferred = resolver->capdeferred ?
+		    resolver->capdeferred * 2 : 64;
+		grown = reallocarray(resolver->deferred, resolver->capdeferred,
+		    sizeof(*resolver->deferred));
 		if (grown == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		r->deferred = grown;
+		resolver->deferred = grown;
 	}
-	r->deferred[r->ndeferred].x = x;
-	memcpy(r->deferred[r->ndeferred].want, want, HASH_BIN_SIZE);
-	r->deferred[r->ndeferred].done = false;
-	r->ndeferred++;
+	resolver->deferred[resolver->ndeferred].x = obj;
+	memcpy(resolver->deferred[resolver->ndeferred].want, want,
+	    HASH_BIN_SIZE);
+	resolver->deferred[resolver->ndeferred].done = false;
+	resolver->ndeferred++;
 }
 
 static int
-pack_deferred_cmp(const void *a, const void *b)
+pack_deferred_cmp(const void *first, const void *second)
 {
-	return (memcmp(((const struct pack_deferred *)a)->want,
-	    ((const struct pack_deferred *)b)->want, HASH_BIN_SIZE));
+	return (memcmp(((const struct pack_deferred *)first)->want,
+	    ((const struct pack_deferred *)second)->want, HASH_BIN_SIZE));
 }
 
 /* The first deferred delta that waits for sha, or -1 (sorted by want) */
 static int
-pack_deferred_find(const struct pack_resolver *r, const unsigned char *sha)
+pack_deferred_find(const struct pack_resolver *resolver,
+    const unsigned char *sha)
 {
-	int lo = 0, hi = r->ndeferred, mid;
+	int lo = 0, hi = resolver->ndeferred, mid;
 
 	while (lo < hi) {
 		mid = lo + (hi - lo) / 2;
-		if (memcmp(r->deferred[mid].want, sha, HASH_BIN_SIZE) < 0)
+		if (memcmp(resolver->deferred[mid].want, sha,
+		    HASH_BIN_SIZE) < 0)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
-	if (lo < r->ndeferred && memcmp(r->deferred[lo].want, sha, HASH_BIN_SIZE) == 0)
+	if (lo < resolver->ndeferred && memcmp(resolver->deferred[lo].want, sha, HASH_BIN_SIZE) == 0)
 		return (lo);
 	return (-1);
 }
@@ -704,45 +711,47 @@ pack_skip_delta(const struct pack_map *pm, struct objectinfo *objectinfo,
  * becomes known releases the deltas that wait for it, as in git.
  */
 static void
-pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *r)
+pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *resolver)
 {
 	struct objectinfo objectinfo;
-	struct pack_deferred *d = r->deferred;
+	struct pack_deferred *deferred = resolver->deferred;
 	unsigned char *digest;
-	int *queue, head = 0, tail = 0, i, g, next, x, unresolved = 0;
+	int *queue, head = 0, tail = 0, i, g, next, obj, unresolved = 0;
 
-	qsort(d, r->ndeferred, sizeof(*d), pack_deferred_cmp);
+	qsort(deferred, resolver->ndeferred, sizeof(*deferred),
+	    pack_deferred_cmp);
 	/* Each group is queued once for a known base, once per new object */
-	queue = reallocarray(NULL, r->ndeferred, 2 * sizeof(*queue));
+	queue = reallocarray(NULL, resolver->ndeferred, 2 * sizeof(*queue));
 	if (queue == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
 
-	for (i = 0; i < r->ndeferred; i++)
-		if ((i == 0 || memcmp(d[i].want, d[i - 1].want, HASH_BIN_SIZE) != 0) &&
-		    pack_known_lookup(d[i].want, r) != -1)
+	for (i = 0; i < resolver->ndeferred; i++)
+		if ((i == 0 || memcmp(deferred[i].want, deferred[i - 1].want, HASH_BIN_SIZE) != 0) &&
+		    pack_known_lookup(deferred[i].want, resolver) != -1)
 			queue[tail++] = i;
 
 	while (head < tail) {
 		g = queue[head++];
-		for (i = g; i < r->ndeferred &&
-		    memcmp(d[i].want, d[g].want, HASH_BIN_SIZE) == 0; i++) {
-			if (d[i].done)
+		for (i = g; i < resolver->ndeferred &&
+		    memcmp(deferred[i].want, deferred[g].want,
+		    HASH_BIN_SIZE) == 0; i++) {
+			if (deferred[i].done)
 				continue;
-			d[i].done = true;
-			x = d[i].x;
+			deferred[i].done = true;
+			obj = deferred[i].x;
 			bzero(&objectinfo, sizeof(objectinfo));
-			pack_object_header(pm, r->entries[x].offset,
-			    &objectinfo, NULL, pack_known_lookup, r);
+			pack_object_header(pm, resolver->entries[obj].offset,
+			    &objectinfo, NULL, pack_known_lookup, resolver);
 			/* Its base is known, so is everything behind that */
 			if (objectinfo.missing_base)
 				pack_corrupt("delta base not resolved");
 			pack_delta_content(&objectinfo, NULL);
-			digest = r->entries[x].digest;
+			digest = resolver->entries[obj].digest;
 			pack_delta_digest(&objectinfo, digest);
-			pack_known_add(r, x);
-			if ((next = pack_deferred_find(r, digest)) != -1)
+			pack_known_add(resolver, obj);
+			if ((next = pack_deferred_find(resolver, digest)) != -1)
 				queue[tail++] = next;
 		}
 	}
@@ -750,8 +759,8 @@ pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *r)
 	free(queue);
 
 	/* A base that is not in the pack: a thin pack, or a corrupt one */
-	for (i = 0; i < r->ndeferred; i++)
-		if (!d[i].done)
+	for (i = 0; i < resolver->ndeferred; i++)
+		if (!deferred[i].done)
 			unresolved++;
 	if (unresolved > 0) {
 		fprintf(stderr, "fatal: pack has %d unresolved delta%s\n",
@@ -775,34 +784,34 @@ pack_get_object_meta(const struct pack_map *pm, off_t offset,
 	struct index_entry *index_entry;
 	struct objectinfo objectinfo;
 	struct index_generate_arg index_generate_arg;
-	struct pack_resolver r;
+	struct pack_resolver resolver;
 	char hdr[32];
 	int hdrlen;
 	struct two_darg two_darg;
 
-	bzero(&r, sizeof(r));
-	r.nobjects = packfileinfo->nobjects;
+	bzero(&resolver, sizeof(resolver));
+	resolver.nobjects = packfileinfo->nobjects;
 	/* Even an empty pack gets an array, which the caller frees */
-	pack_entries_grow(&r, 0);
+	pack_entries_grow(&resolver, 0);
 
 	for (x = 0; x < packfileinfo->nobjects; x++) {
-		pack_entries_grow(&r, x);
-		index_entry = r.entries;
-		r.cur = x;
+		pack_entries_grow(&resolver, x);
+		index_entry = resolver.entries;
+		resolver.cur = x;
 		objectinfo.crc = 0x00;
 		pack_object_header(pm, offset, &objectinfo, packctx,
-		    pack_known_lookup, &r);
+		    pack_known_lookup, &resolver);
 		index_entry[x].offset = objectinfo.offset;
 
 		if (objectinfo.missing_base) {
 			offset = pack_skip_delta(pm, &objectinfo, packctx);
-			pack_defer(&r, x, objectinfo.missing_sha);
+			pack_defer(&resolver, x, objectinfo.missing_sha);
 		} else if (pack_is_delta(objectinfo.ptype)) {
 			pack_delta_content(&objectinfo, packctx);
 			offset = objectinfo.offset + objectinfo.used +
 			    objectinfo.ofshdrsize + objectinfo.deflated_size;
 			pack_delta_digest(&objectinfo, index_entry[x].digest);
-			pack_known_add(&r, x);
+			pack_known_add(&resolver, x);
 		} else {
 			offset += objectinfo.used;
 			index_generate_arg.bytes = 0;
@@ -821,18 +830,18 @@ pack_get_object_meta(const struct pack_map *pm, off_t offset,
 			SHA1_Final(index_entry[x].digest,
 			    &index_generate_arg.shactx);
 			offset += index_generate_arg.bytes;
-			pack_known_add(&r, x);
+			pack_known_add(&resolver, x);
 		}
 
 		index_entry[x].crc = objectinfo.crc;
 	}
 
-	if (r.ndeferred > 0)
-		pack_resolve_deferred(pm, &r);
+	if (resolver.ndeferred > 0)
+		pack_resolve_deferred(pm, &resolver);
 
-	pack_known_free(&r);
-	free(r.deferred);
-	*entriesp = r.entries;
+	pack_known_free(&resolver);
+	free(resolver.deferred);
+	*entriesp = resolver.entries;
 	return (offset);
 }
 
@@ -1010,12 +1019,12 @@ struct pack_rev_pos {
 };
 
 static int
-pack_rev_cmp(const void *a, const void *b)
+pack_rev_cmp(const void *first, const void *second)
 {
-	off_t x = ((const struct pack_rev_pos *)a)->offset;
-	off_t y = ((const struct pack_rev_pos *)b)->offset;
+	off_t left = ((const struct pack_rev_pos *)first)->offset;
+	off_t right = ((const struct pack_rev_pos *)second)->offset;
 
-	return ((x > y) - (x < y));
+	return ((left > right) - (left < right));
 }
 
 /*
@@ -1030,20 +1039,20 @@ pack_write_rev(int fd, struct packfileinfo *packfileinfo,
 	uint32_t *table, hdr[3];
 	unsigned char sum[HASH_BIN_SIZE];
 	SHA1_CTX ctx;
-	int n = packfileinfo->nobjects;
+	int nobjects = packfileinfo->nobjects;
 
-	order = reallocarray(NULL, n > 0 ? n : 1, sizeof(*order));
-	table = reallocarray(NULL, n > 0 ? n : 1, sizeof(*table));
+	order = reallocarray(NULL, nobjects > 0 ? nobjects : 1, sizeof(*order));
+	table = reallocarray(NULL, nobjects > 0 ? nobjects : 1, sizeof(*table));
 	if (order == NULL || table == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	for (int i = 0; i < n; i++) {
+	for (int i = 0; i < nobjects; i++) {
 		order[i].offset = index_entry[i].offset;
 		order[i].pos = i;
 	}
-	qsort(order, n, sizeof(*order), pack_rev_cmp);
-	for (int i = 0; i < n; i++)
+	qsort(order, nobjects, sizeof(*order), pack_rev_cmp);
+	for (int i = 0; i < nobjects; i++)
 		table[i] = htonl(order[i].pos);
 
 	SHA1_Init(&ctx);
@@ -1051,7 +1060,7 @@ pack_write_rev(int fd, struct packfileinfo *packfileinfo,
 	hdr[1] = htonl(1);
 	hdr[2] = htonl(1);
 	sha_write(fd, hdr, sizeof(hdr), &ctx);
-	sha_write(fd, table, sizeof(*table) * n, &ctx);
+	sha_write(fd, table, sizeof(*table) * nobjects, &ctx);
 	sha_write(fd, packfileinfo->sha, HASH_BIN_SIZE, &ctx);
 	SHA1_Final(sum, &ctx);
 	sha_write(fd, sum, HASH_BIN_SIZE, &ctx);
@@ -1134,11 +1143,13 @@ static TAILQ_HEAD(dcache_lru_head, dcache_entry) dcache_lru = TAILQ_HEAD_INITIAL
 static unsigned long dcache_bytes;
 
 static bool
-pack_dcache_same_pack(const struct dcache_pack *a, const struct dcache_pack *b)
+pack_dcache_same_pack(const struct dcache_pack *left,
+    const struct dcache_pack *right)
 {
-	return (a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
-	    a->mtime.tv_sec == b->mtime.tv_sec &&
-	    a->mtime.tv_nsec == b->mtime.tv_nsec);
+	return (left->dev == right->dev && left->ino == right->ino &&
+	    left->size == right->size &&
+	    left->mtime.tv_sec == right->mtime.tv_sec &&
+	    left->mtime.tv_nsec == right->mtime.tv_nsec);
 }
 
 static unsigned
@@ -1164,14 +1175,14 @@ pack_dcache_find(const struct dcache_pack *pack, unsigned long offset)
 static void
 pack_dcache_remove(struct dcache_entry **ep)
 {
-	struct dcache_entry *e = *ep;
+	struct dcache_entry *entry = *ep;
 
-	*ep = e->hnext;
-	TAILQ_REMOVE(&dcache_lru, e, lru);
-	dcache_bytes -= e->size;
+	*ep = entry->hnext;
+	TAILQ_REMOVE(&dcache_lru, entry, lru);
+	dcache_bytes -= entry->size;
 
-	free(e->data);
-	free(e);
+	free(entry->data);
+	free(entry);
 }
 
 /* On a hit, obj gets a copy of the cached object, for the caller to free */
@@ -1179,22 +1190,22 @@ static bool
 pack_dcache_get(const struct dcache_pack *pack, unsigned long offset,
     struct decompressed_object *obj)
 {
-	struct dcache_entry **ep, *e;
+	struct dcache_entry **ep, *entry;
 
 	ep = pack_dcache_find(pack, offset);
 	if (ep == NULL)
 		return (false);
-	e = *ep;
-	obj->data = malloc(e->size > 0 ? e->size : 1);
+	entry = *ep;
+	obj->data = malloc(entry->size > 0 ? entry->size : 1);
 	if (obj->data == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	memcpy(obj->data, e->data, e->size);
-	obj->size = e->size;
-	obj->deflated_size = e->deflated_size;
-	TAILQ_REMOVE(&dcache_lru, e, lru);
-	TAILQ_INSERT_HEAD(&dcache_lru, e, lru);
+	memcpy(obj->data, entry->data, entry->size);
+	obj->size = entry->size;
+	obj->deflated_size = entry->deflated_size;
+	TAILQ_REMOVE(&dcache_lru, entry, lru);
+	TAILQ_INSERT_HEAD(&dcache_lru, entry, lru);
 	return (true);
 }
 
@@ -1203,8 +1214,8 @@ static void
 pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
     const struct decompressed_object *obj)
 {
-	struct dcache_entry **ep, *e;
-	unsigned h;
+	struct dcache_entry **ep, *entry;
+	unsigned bucket;
 
 	if (obj->size > DCACHE_LIMIT / 4)
 		return;		/* Would push out too much else */
@@ -1212,25 +1223,26 @@ pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
 		pack_dcache_remove(ep);
 	while (dcache_bytes + obj->size > DCACHE_LIMIT &&
 	    !TAILQ_EMPTY(&dcache_lru)) {
-		e = TAILQ_LAST(&dcache_lru, dcache_lru_head);
-		pack_dcache_remove(pack_dcache_find(&e->pack, e->offset));
+		entry = TAILQ_LAST(&dcache_lru, dcache_lru_head);
+		pack_dcache_remove(pack_dcache_find(&entry->pack,
+		    entry->offset));
 	}
 
-	e = malloc(sizeof(*e));
-	if (e == NULL || (e->data = malloc(obj->size > 0 ? obj->size : 1)) == NULL) {
-		free(e);
+	entry = malloc(sizeof(*entry));
+	if (entry == NULL || (entry->data = malloc(obj->size > 0 ? obj->size : 1)) == NULL) {
+		free(entry);
 		return;		/* Only a cache */
 	}
-	memcpy(e->data, obj->data, obj->size);
-	e->pack = *pack;
-	e->offset = offset;
-	e->size = obj->size;
-	e->deflated_size = obj->deflated_size;
-	h = pack_dcache_hash(pack, offset);
-	e->hnext = dcache[h];
-	dcache[h] = e;
-	TAILQ_INSERT_HEAD(&dcache_lru, e, lru);
-	dcache_bytes += e->size;
+	memcpy(entry->data, obj->data, obj->size);
+	entry->pack = *pack;
+	entry->offset = offset;
+	entry->size = obj->size;
+	entry->deflated_size = obj->deflated_size;
+	bucket = pack_dcache_hash(pack, offset);
+	entry->hnext = dcache[bucket];
+	dcache[bucket] = entry;
+	TAILQ_INSERT_HEAD(&dcache_lru, entry, lru);
+	dcache_bytes += entry->size;
 }
 
 /*
@@ -1453,18 +1465,18 @@ static void
 pack_cache_scan(void)
 {
 	char packdir[PATH_MAX], idxpath[PATH_MAX];
-	struct pack_cache pc, *n;
+	struct pack_cache pc, *grown;
 	struct dirent *dir;
 	char *file_ext;
-	DIR *d;
+	DIR *dirp;
 
 	pack_cache_check_repo();
 	strlcpy(packdir, pack_cache_dir, sizeof(packdir));
 
-	d = opendir(packdir);
-	if (d == NULL)
+	dirp = opendir(packdir);
+	if (dirp == NULL)
 		return;
-	while ((dir = readdir(d)) != NULL) {
+	while ((dir = readdir(dirp)) != NULL) {
 		file_ext = strrchr(dir->d_name, '.');
 		if (!file_ext || strcmp(file_ext, ".idx"))
 			continue;
@@ -1474,15 +1486,15 @@ pack_cache_scan(void)
 		if (pack_cache_has(idxpath) || !pack_cache_open(idxpath, &pc))
 			continue;
 
-		n = realloc(pack_cache, sizeof(*pack_cache) * (pack_cache_count + 1));
-		if (n == NULL) {
+		grown = realloc(pack_cache, sizeof(*pack_cache) * (pack_cache_count + 1));
+		if (grown == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		pack_cache = n;
+		pack_cache = grown;
 		pack_cache[pack_cache_count++] = pc;
 	}
-	closedir(d);
+	closedir(dirp);
 }
 
 /* An offset must fall between the 12-byte header and the 20-byte trailer */
@@ -1535,7 +1547,7 @@ pack_find_prefix(const char *hex, size_t len,
 {
 	const unsigned char *names;
 	struct fan *fans;
-	size_t lo, hi, n;
+	size_t lo, hi, nobjects;
 	unsigned int first;
 
 	if (len < 2 || sscanf(hex, "%2x", &first) != 1 || first > 0xff)
@@ -1547,12 +1559,12 @@ pack_find_prefix(const char *hex, size_t len,
 			continue;
 		fans = (struct fan *)(pack_cache[i].idxmap + 8);
 		names = pack_cache[i].idxmap + 8 + sizeof(struct fan);
-		n = ntohl(fans->count[255]);
+		nobjects = ntohl(fans->count[255]);
 		/* The fan-out gives the names starting with that first byte */
 		lo = first == 0 ? 0 : ntohl(fans->count[first - 1]);
 		hi = ntohl(fans->count[first]);
-		if (hi > n)
-			hi = n;
+		if (hi > nobjects)
+			hi = nobjects;
 		for (size_t j = lo; j < hi; j++)
 			if (common_sha_has_prefix(names + j * HASH_BIN_SIZE, hex, len))
 				cb(names + j * HASH_BIN_SIZE, arg);
@@ -1735,16 +1747,16 @@ static uint8_t
 pack_header_byte(const struct pack_map *pm, unsigned long *pos,
     SHA1_CTX *packctx, uLong *crc)
 {
-	uint8_t c;
+	uint8_t byte;
 
 	if (!pack_map_need(pm, *pos + 1))
 		pack_corrupt("truncated object header");
-	c = pm->data[(*pos)++];
+	byte = pm->data[(*pos)++];
 	if (packctx != NULL)
-		SHA1_Update(packctx, &c, 1);
+		SHA1_Update(packctx, &byte, 1);
 	if (crc != NULL)
-		*crc = crc32(*crc, &c, 1);
-	return (c);
+		*crc = crc32(*crc, &byte, 1);
+	return (byte);
 }
 
 /* Read a type and size header and return its length. Bad types are fatal */
@@ -1754,17 +1766,17 @@ pack_read_type_size(const struct pack_map *pm, unsigned long *pos,
 {
 	unsigned long used = 1;
 	unsigned shift = 4;
-	uint8_t c;
+	uint8_t byte;
 
-	c = pack_header_byte(pm, pos, packctx, crc);
-	*type = (c >> 4) & 7;
-	*size = c & 15;
-	while (c & 0x80) {
+	byte = pack_header_byte(pm, pos, packctx, crc);
+	*type = (byte >> 4) & 7;
+	*size = byte & 15;
+	while (byte & 0x80) {
 		/* 60 bits of size is plenty: more would overflow the shift */
 		if (shift > 56)
 			pack_corrupt("object size too large");
-		c = pack_header_byte(pm, pos, packctx, crc);
-		*size += (unsigned long)(c & 0x7f) << shift;
+		byte = pack_header_byte(pm, pos, packctx, crc);
+		*size += (unsigned long)(byte & 0x7f) << shift;
 		shift += 7;
 		used++;
 	}
@@ -1793,17 +1805,17 @@ pack_read_ofs_base(const struct pack_map *pm, unsigned long *pos,
     uLong *crc)
 {
 	unsigned long delta;
-	uint8_t c;
+	uint8_t byte;
 
 	*hdrsize = 1;
-	c = pack_header_byte(pm, pos, packctx, crc);
-	delta = c & 0x7f;
-	while (c & 0x80) {
+	byte = pack_header_byte(pm, pos, packctx, crc);
+	delta = byte & 0x7f;
+	while (byte & 0x80) {
 		if (delta >= (ULONG_MAX >> 7) - 1)
 			pack_corrupt("delta base offset too large");
 		delta += 1;
-		c = pack_header_byte(pm, pos, packctx, crc);
-		delta = (delta << 7) + (c & 0x7f);
+		byte = pack_header_byte(pm, pos, packctx, crc);
+		delta = (delta << 7) + (byte & 0x7f);
 		(*hdrsize)++;
 	}
 	if (delta == 0 || offset < 12 || delta > offset - 12)
@@ -1903,42 +1915,43 @@ pack_hmemo_flush(void)
 static struct hmemo *
 pack_hmemo_read(const struct pack_map *pm, unsigned long offset)
 {
-	struct hmemo *m;
+	struct hmemo *memo;
 	unsigned long used, ofshdr = 0, pos = offset;
-	unsigned h;
+	unsigned bucket;
 
-	if ((m = pack_hmemo_find(&pm->id, offset)) != NULL)
-		return (m);
+	if ((memo = pack_hmemo_find(&pm->id, offset)) != NULL)
+		return (memo);
 
 	if (hmemo_count >= HMEMO_LIMIT)
 		pack_hmemo_flush();
-	m = malloc(sizeof(*m));
-	if (m == NULL) {
+	memo = malloc(sizeof(*memo));
+	if (memo == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
 
 	if (!pack_map_need(pm, offset + 1))
 		pack_corrupt("bad delta base offset");
-	used = pack_read_type_size(pm, &pos, &m->type, &m->size, NULL, NULL);
-	m->base = 0;
-	if (m->type == OBJ_OFS_DELTA)
-		m->base = pack_read_ofs_base(pm, &pos, offset, &ofshdr, NULL,
+	used = pack_read_type_size(pm, &pos, &memo->type, &memo->size, NULL,
+	    NULL);
+	memo->base = 0;
+	if (memo->type == OBJ_OFS_DELTA)
+		memo->base = pack_read_ofs_base(pm, &pos, offset, &ofshdr, NULL,
 		    NULL);
-	else if (m->type == OBJ_REF_DELTA) {
+	else if (memo->type == OBJ_REF_DELTA) {
 		/* Kept as a SHA: index-pack learns more SHAs as it goes */
-		pack_read_ref_base(pm, &pos, m->refsha, NULL, NULL);
+		pack_read_ref_base(pm, &pos, memo->refsha, NULL, NULL);
 		ofshdr = HASH_BIN_SIZE;
 	}
-	m->data = offset + used + ofshdr;
-	m->offset = offset;
+	memo->data = offset + used + ofshdr;
+	memo->offset = offset;
 
-	h = pack_hmemo_hash(&pm->id, offset);
-	m->pack = pm->id;
-	m->next = hmemo[h];
-	hmemo[h] = m;
+	bucket = pack_hmemo_hash(&pm->id, offset);
+	memo->pack = pm->id;
+	memo->next = hmemo[bucket];
+	hmemo[bucket] = memo;
 	hmemo_count++;
-	return (m);
+	return (memo);
 }
 
 /*
@@ -1953,11 +1966,11 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
     struct objectinfo *objectinfo)
 {
 	unsigned long *offsets = NULL, *sizes = NULL, *grown;
-	struct hmemo *m;
-	int n = 0, cap = 0;
+	struct hmemo *memo;
+	int depth = 0, cap = 0;
 
 	for (;;) {
-		if (n == cap) {
+		if (depth == cap) {
 			cap = cap ? cap * 2 : 16;
 			if ((grown = realloc(offsets, cap * sizeof(*offsets))) == NULL)
 				goto nomem;
@@ -1966,28 +1979,28 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
 				goto nomem;
 			sizes = grown;
 		}
-		if (n == 0) {
+		if (depth == 0) {
 			offsets[0] = first_delta;
 			sizes[0] = first_size;
-			n = 1;
+			depth = 1;
 			continue;
 		}
 
-		m = pack_hmemo_read(pm, base);
-		if (!pack_is_delta(m->type)) {
-			objectinfo->ftype = m->type;
-			objectinfo->ofsbase = m->data;
-			objectinfo->basesize = m->size;
+		memo = pack_hmemo_read(pm, base);
+		if (!pack_is_delta(memo->type)) {
+			objectinfo->ftype = memo->type;
+			objectinfo->ofsbase = memo->data;
+			objectinfo->basesize = memo->size;
 			break;
 		}
-		if (n >= PACK_MAX_DELTA_DEPTH)
+		if (depth >= PACK_MAX_DELTA_DEPTH)
 			pack_corrupt("delta chain too long");
-		offsets[n] = m->data;
-		sizes[n] = m->size;
-		n++;
-		if (m->type == OBJ_OFS_DELTA)
-			base = m->base;
-		else if (!pack_ref_base(m->refsha, lookup, larg, &base,
+		offsets[depth] = memo->data;
+		sizes[depth] = memo->size;
+		depth++;
+		if (memo->type == OBJ_OFS_DELTA)
+			base = memo->base;
+		else if (!pack_ref_base(memo->refsha, lookup, larg, &base,
 		    objectinfo)) {
 			free(offsets);
 			free(sizes);
@@ -1996,13 +2009,13 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
 	}
 
 	/* One allocation, so that callers' free(objectinfo->deltas) frees both */
-	objectinfo->deltas = malloc(sizeof(unsigned long) * 2 * n);
+	objectinfo->deltas = malloc(sizeof(unsigned long) * 2 * depth);
 	if (objectinfo->deltas == NULL)
 		goto nomem;
-	memcpy(objectinfo->deltas, offsets, sizeof(unsigned long) * n);
-	objectinfo->deltasizes = objectinfo->deltas + n;
-	memcpy(objectinfo->deltasizes, sizes, sizeof(unsigned long) * n);
-	objectinfo->ndeltas = n;
+	memcpy(objectinfo->deltas, offsets, sizeof(unsigned long) * depth);
+	objectinfo->deltasizes = objectinfo->deltas + depth;
+	memcpy(objectinfo->deltasizes, sizes, sizeof(unsigned long) * depth);
+	objectinfo->ndeltas = depth;
 
 	free(offsets);
 	free(sizes);
@@ -2069,7 +2082,7 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 	size_t idx_offset, large_table, nelements;
 	uint32_t off32;
 	uint64_t off64;
-	int n;
+	int found;
 
 	if (idxsize < 8 + sizeof(struct fan) + 40 ||
 	    memcmp(idxmap, "\xff\x74\x4f\x63", 4)) {
@@ -2098,34 +2111,34 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 	/* Binary search within the fan-out range */
 	{
 		size_t lo, hi, mid;
-		int c;
+		int cmp;
 
 		lo = (sha[0] == 0) ? 0 : ntohl(fans->count[sha[0] - 1]);
 		hi = ntohl(fans->count[sha[0]]);
 		if (hi > nelements)
 			hi = nelements;
-		n = -1;
+		found = -1;
 		while (lo < hi) {
 			mid = lo + (hi - lo) / 2;
-			c = memcmp(entries[mid].sha, sha, HASH_BIN_SIZE);
-			if (c == 0) {
-				n = mid;
+			cmp = memcmp(entries[mid].sha, sha, HASH_BIN_SIZE);
+			if (cmp == 0) {
+				found = mid;
 				break;
 			}
-			if (c < 0)
+			if (cmp < 0)
 				lo = mid + 1;
 			else
 				hi = mid;
 		}
 	}
 
-	if (n == -1)
+	if (found == -1)
 		return (-1);
 
 	// Skip the names and the CRCs to the 32-bit offsets
 	idx_offset += (sizeof(struct entry) * nelements) + (nelements * 4);
 	offsets = (struct offset *)(idxmap + idx_offset);
-	off32 = ntohl(offsets[n].addr);
+	off32 = ntohl(offsets[found].addr);
 	if (!(off32 & 0x80000000))
 		return ((off_t)off32);
 

@@ -75,7 +75,7 @@ pull_read_fetch_head(char *sha, char *desc, size_t descsize)
 	const char *mark;
 	size_t len;
 	FILE *fp;
-	int n = 0;
+	int nheads = 0;
 
 	snprintf(path, sizeof(path), "%s/FETCH_HEAD", dotgitpath);
 	fp = fopen(path, "r");
@@ -84,35 +84,35 @@ pull_read_fetch_head(char *sha, char *desc, size_t descsize)
 	while (fgets(line, sizeof(line), fp) != NULL) {
 		len = strlen(line);
 		if (len == 0 || line[len - 1] != '\n') {
-			n = -1;
+			nheads = -1;
 			break;
 		}
 		line[--len] = '\0';
 		if (len < HASH_SIZE + 2 || line[HASH_SIZE] != '\t') {
-			n = -1;
+			nheads = -1;
 			break;
 		}
 		line[HASH_SIZE] = '\0';
 		if (!common_sha_hex_valid(line)) {
-			n = -1;
+			nheads = -1;
 			break;
 		}
 		mark = line + HASH_SIZE + 1;
 		if (strncmp(mark, "not-for-merge\t", 14) == 0)
 			continue;
 		if (mark[0] != '\t') {
-			n = -1;
+			nheads = -1;
 			break;
 		}
-		if (n++ == 0) {
+		if (nheads++ == 0) {
 			strlcpy(sha, line, HASH_SIZE + 1);
 			strlcpy(desc, mark + 1, descsize);
 		}
 	}
 	if (ferror(fp))
-		n = -1;
+		nheads = -1;
 	fclose(fp);
-	return (n);
+	return (nheads);
 }
 
 /* The only remote's name, else "<remote>", as git suggests one */
@@ -173,7 +173,7 @@ pull_main(int argc, char *argv[])
 {
 	struct merge_opts opts = { MERGE_DIVERGED_ASK, NULL };
 	char sha[HASH_SIZE + 1], desc[PULL_LINE_MAX];
-	int ch, n, ret;
+	int ch, nheads, ret;
 
 	argc--; argv++;
 
@@ -219,14 +219,14 @@ pull_main(int argc, char *argv[])
 	if (fetch_run(NULL) != 0)
 		return (1);
 
-	n = pull_read_fetch_head(sha, desc, sizeof(desc));
-	if (n == -1) {
+	nheads = pull_read_fetch_head(sha, desc, sizeof(desc));
+	if (nheads == -1) {
 		fprintf(stderr, "fatal: unable to read FETCH_HEAD\n");
 		return (128);
 	}
-	if (n == 0)
+	if (nheads == 0)
 		return (pull_no_candidates());
-	if (n > 1) {
+	if (nheads > 1) {
 		fprintf(stderr, "fatal: merging more than one commit is not "
 		    "supported yet\n");
 		return (128);

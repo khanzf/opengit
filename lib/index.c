@@ -47,20 +47,20 @@ static void	index_calculate_tree_ext_size(struct treeleaf *treeleaf);
 static void
 index_write_all(int fd, const void *data, size_t len)
 {
-	const char *p = data;
+	const char *cursor = data;
 	size_t done = 0;
-	ssize_t w;
+	ssize_t nwritten;
 
 	while (done < len) {
-		w = write(fd, p + done, len - done);
-		if (w == -1 && errno == EINTR)
+		nwritten = write(fd, cursor + done, len - done);
+		if (nwritten == -1 && errno == EINTR)
 			continue;
-		if (w <= 0) {
+		if (nwritten <= 0) {
 			fprintf(stderr, "fatal: unable to write index file: %s\n",
-			    w == -1 ? strerror(errno) : "short write");
+			    nwritten == -1 ? strerror(errno) : "short write");
 			exit(128);
 		}
-		done += w;
+		done += nwritten;
 	}
 }
 
@@ -103,30 +103,30 @@ static int
 index_tree_count(const unsigned char *indexmap, off_t *offset, off_t end,
     char term, bool allow_minus_one)
 {
-	off_t p = *offset;
+	off_t pos = *offset;
 	bool negative = false;
 	long value = 0;
 
-	if (p < end && indexmap[p] == '-') {
+	if (pos < end && indexmap[pos] == '-') {
 		negative = true;
-		p++;
+		pos++;
 	}
-	if (p >= end || indexmap[p] < '0' || indexmap[p] > '9')
+	if (pos >= end || indexmap[pos] < '0' || indexmap[pos] > '9')
 		index_tree_corrupt();
-	while (p < end && indexmap[p] >= '0' && indexmap[p] <= '9') {
-		value = value * 10 + (indexmap[p] - '0');
+	while (pos < end && indexmap[pos] >= '0' && indexmap[pos] <= '9') {
+		value = value * 10 + (indexmap[pos] - '0');
 		if (value > INT_MAX)
 			index_tree_corrupt();
-		p++;
+		pos++;
 	}
-	if (p >= end || indexmap[p] != term)
+	if (pos >= end || indexmap[pos] != term)
 		index_tree_corrupt();
 	if (negative) {
 		if (!allow_minus_one || value != 1)
 			index_tree_corrupt();
 		value = -1;
 	}
-	*offset = p + 1;
+	*offset = pos + 1;
 	return ((int)value);
 }
 
@@ -357,12 +357,12 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 		}
 
 		if (!memcmp(sig, "TREE", 4)) {
-			off_t t = data + 1; /* Skip the root's empty path and NUL */
+			off_t pos = data + 1; /* Skip the root's empty path and NUL */
 
 			if (extsize < 1 || indexmap[data] != '\0')
 				index_tree_corrupt();
 
-			indextree->treeleaf = tree_entry(indexmap, &t,
+			indextree->treeleaf = tree_entry(indexmap, &pos,
 			    data + extsize, extsize);
 		} else if (sig[0] < 'A' || sig[0] > 'Z') {
 			/* Extensions starting with A-Z are optional, others are not */
@@ -455,18 +455,18 @@ index_commit(struct indextree *indextree, int fd)
 
 /* Fill in an entry's stat data, as git keeps it to spot changed files */
 void
-index_set_stat(struct dircleaf *d, const struct stat *st)
+index_set_stat(struct dircleaf *leaf, const struct stat *st)
 {
-	d->ctime_sec = st->st_ctim.tv_sec;
-	d->ctime_nsec = st->st_ctim.tv_nsec;
-	d->mtime_sec = st->st_mtim.tv_sec;
-	d->mtime_nsec = st->st_mtim.tv_nsec;
-	d->dev = st->st_dev;
-	d->ino = st->st_ino;
-	d->uid = st->st_uid;
-	d->gid = st->st_gid;
+	leaf->ctime_sec = st->st_ctim.tv_sec;
+	leaf->ctime_nsec = st->st_ctim.tv_nsec;
+	leaf->mtime_sec = st->st_mtim.tv_sec;
+	leaf->mtime_nsec = st->st_mtim.tv_nsec;
+	leaf->dev = st->st_dev;
+	leaf->ino = st->st_ino;
+	leaf->uid = st->st_uid;
+	leaf->gid = st->st_gid;
 	/* git keeps the low 32 bits, and no size for a submodule */
-	d->size = (d->mode == 0160000) ? 0 : (uint32_t)st->st_size;
+	leaf->size = (leaf->mode == 0160000) ? 0 : (uint32_t)st->st_size;
 }
 
 static void
@@ -482,9 +482,9 @@ index_load(struct indextree *indextree)
 {
 	char path[PATH_MAX];
 	unsigned char *map = NULL;
-	struct dircleaf *d;
+	struct dircleaf *leaf;
 	struct stat sb;
-	int fd, c;
+	int fd, cmp;
 
 	memset(indextree, 0, sizeof(*indextree));
 	indextree->version = INDEX_VERSION_2;
@@ -514,14 +514,15 @@ index_load(struct indextree *indextree)
 	if (indextree->entries < 0)
 		index_order_corrupt();
 	for (int i = 0; i < indextree->entries; i++) {
-		d = &indextree->dircleaf[i];
+		leaf = &indextree->dircleaf[i];
 		/* A name this long may have been cut short */
-		if (strlen(d->name) >= PATH_MAX - 1)
+		if (strlen(leaf->name) >= PATH_MAX - 1)
 			index_order_corrupt();
 		if (i == 0)
 			continue;
-		c = strcmp(d[-1].name, d->name);
-		if (c > 0 || (c == 0 && INDEX_STAGE(&d[-1]) >= INDEX_STAGE(d)))
+		cmp = strcmp(leaf[-1].name, leaf->name);
+		if (cmp > 0 || (cmp == 0 &&
+		    INDEX_STAGE(&leaf[-1]) >= INDEX_STAGE(leaf)))
 			index_order_corrupt();
 	}
 }
@@ -573,22 +574,24 @@ index_tree_entry_out(SHA1_CTX *ctx, int fd, const char *path, int entries,
     int subtrees, const uint8_t *sha)
 {
 	char counts[32];
-	int n;
+	int countslen;
 
 	if (entries < -1 || subtrees < 0) {
 		fprintf(stderr, "fatal: ogit: bad cache-tree counts for %s\n",
 		    common_quote_path(path));
 		exit(128);
 	}
-	n = snprintf(counts, sizeof(counts), "%d %d\n", entries, subtrees);
+	countslen = snprintf(counts, sizeof(counts), "%d %d\n", entries,
+	    subtrees);
 	if (ctx != NULL) {
 		write_sha(ctx, fd, path, strlen(path));
 		write_sha(ctx, fd, "", 1);
-		write_sha(ctx, fd, counts, n);
+		write_sha(ctx, fd, counts, countslen);
 		if (entries >= 0)
 			write_sha(ctx, fd, sha, HASH_BIN_SIZE);
 	}
-	return (strlen(path) + 1 + n + (entries >= 0 ? HASH_BIN_SIZE : 0));
+	return (strlen(path) + 1 + countslen +
+	    (entries >= 0 ? HASH_BIN_SIZE : 0));
 }
 
 /*
@@ -599,15 +602,15 @@ index_tree_entry_out(SHA1_CTX *ctx, int fd, const char *path, int entries,
 static void
 write_tree(SHA1_CTX *indexctx, struct indextree *indextree, int indexfd)
 {
-	uint32_t x;
+	uint32_t size;
 	struct treeleaf *treeleaf = indextree->treeleaf;
 
 	/* Measured now: the tree data may have changed since it was read */
 	index_calculate_tree_ext_size(treeleaf);
 	write_sha(indexctx, indexfd, "TREE", 4);
 
-	x = htonl(treeleaf->ext_size);
-	write_sha(indexctx, indexfd, &x, 4);
+	size = htonl(treeleaf->ext_size);
+	write_sha(indexctx, indexfd, &size, 4);
 
 	/* The root's path is empty */
 	index_tree_entry_out(indexctx, indexfd, "", treeleaf->entry_count,

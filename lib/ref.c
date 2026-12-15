@@ -73,14 +73,14 @@ struct ref_matches {
 static char *ref_packed;	/* packed-refs, NUL-terminated */
 static bool ref_packed_read;
 
-/* Copy 40 hexadecimal digits of s, in either case, to sha in lowercase */
+/* Copy 40 hexadecimal digits of str, in either case, to sha in lowercase */
 static bool
-ref_parse_hex(const char *s, char *sha)
+ref_parse_hex(const char *str, char *sha)
 {
 	for (int i = 0; i < HASH_SIZE; i++) {
-		if (!isxdigit((unsigned char)s[i]))
+		if (!isxdigit((unsigned char)str[i]))
 			return (false);
-		sha[i] = tolower((unsigned char)s[i]);
+		sha[i] = tolower((unsigned char)str[i]);
 	}
 	sha[HASH_SIZE] = '\0';
 	return (true);
@@ -108,7 +108,7 @@ ref_read_packed(void)
 	char path[PATH_MAX];
 	struct stat sb;
 	size_t off = 0;
-	ssize_t r;
+	ssize_t nread;
 	int fd;
 
 	ref_packed_read = true;
@@ -130,10 +130,10 @@ ref_read_packed(void)
 		exit(ENOMEM);
 	}
 	while (off < (size_t)sb.st_size) {
-		r = read(fd, ref_packed + off, sb.st_size - off);
-		if (r <= 0)
+		nread = read(fd, ref_packed + off, sb.st_size - off);
+		if (nread <= 0)
 			break;
-		off += r;
+		off += nread;
 	}
 	ref_packed[off] = '\0';
 	close(fd);
@@ -174,7 +174,7 @@ ref_read_ref(const char *name, char *sha, int *flags)
 	char path[PATH_MAX], target[PATH_MAX], buf[4096];
 	struct stat sb;
 	const char *p;
-	ssize_t r;
+	ssize_t nread;
 	size_t len;
 	int fd;
 
@@ -193,12 +193,12 @@ ref_read_ref(const char *name, char *sha, int *flags)
 
 		/* Old symbolic refs are symlinks, only followed into refs/ */
 		if (S_ISLNK(sb.st_mode)) {
-			r = readlink(path, buf, sizeof(buf) - 1);
-			if (r <= 0) {
+			nread = readlink(path, buf, sizeof(buf) - 1);
+			if (nread <= 0) {
 				*flags |= REF_ISBROKEN;
 				return (false);
 			}
-			buf[r] = '\0';
+			buf[nread] = '\0';
 			if (strncmp(buf, "refs/", 5) != 0) {
 				*flags |= REF_ISBROKEN;
 				return (false);
@@ -215,13 +215,13 @@ ref_read_ref(const char *name, char *sha, int *flags)
 			*flags |= REF_ISBROKEN;
 			return (false);
 		}
-		r = read(fd, buf, sizeof(buf) - 1);
+		nread = read(fd, buf, sizeof(buf) - 1);
 		close(fd);
-		if (r < 0) {
+		if (nread < 0) {
 			*flags |= REF_ISBROKEN;
 			return (false);
 		}
-		buf[r] = '\0';
+		buf[nread] = '\0';
 
 		/* "ref: <name>" names another ref */
 		if (strncmp(buf, "ref:", 4) == 0) {
@@ -288,45 +288,47 @@ ref_dwim_ref(const char *name, char *sha)
 static void
 ref_add_match(const unsigned char *sha, void *arg)
 {
-	struct ref_matches *m = arg;
+	struct ref_matches *matches = arg;
 	unsigned char *grown;
 
-	if (m->n == m->cap) {
-		m->cap = m->cap > 0 ? m->cap * 2 : 16;
-		grown = reallocarray(m->shas, m->cap, HASH_BIN_SIZE);
+	if (matches->n == matches->cap) {
+		matches->cap = matches->cap > 0 ? matches->cap * 2 : 16;
+		grown = reallocarray(matches->shas, matches->cap,
+		    HASH_BIN_SIZE);
 		if (grown == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		m->shas = grown;
+		matches->shas = grown;
 	}
-	memcpy(m->shas + m->n * HASH_BIN_SIZE, sha, HASH_BIN_SIZE);
-	m->n++;
+	memcpy(matches->shas + matches->n * HASH_BIN_SIZE, sha, HASH_BIN_SIZE);
+	matches->n++;
 }
 
 static int
-ref_sha_cmp(const void *a, const void *b)
+ref_sha_cmp(const void *first, const void *second)
 {
-	return (memcmp(a, b, HASH_BIN_SIZE));
+	return (memcmp(first, second, HASH_BIN_SIZE));
 }
 
 /* Find every object whose name starts with hex, each once and sorted */
 static void
-ref_find_prefix(const char *hex, size_t len, struct ref_matches *m)
+ref_find_prefix(const char *hex, size_t len, struct ref_matches *matches)
 {
-	size_t n = 0;
+	size_t nfound = 0;
 
-	m->n = 0;
-	loose_find_prefix(hex, len, ref_add_match, m);
-	pack_find_prefix(hex, len, ref_add_match, m);
+	matches->n = 0;
+	loose_find_prefix(hex, len, ref_add_match, matches);
+	pack_find_prefix(hex, len, ref_add_match, matches);
 
 	/* An object may be both loose and packed, or in two packs */
-	qsort(m->shas, m->n, HASH_BIN_SIZE, ref_sha_cmp);
-	for (size_t i = 0; i < m->n; i++)
-		if (n == 0 || memcmp(m->shas + (n - 1) * HASH_BIN_SIZE,
-		    m->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE) != 0)
-			memmove(m->shas + n++ * HASH_BIN_SIZE, m->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE);
-	m->n = n;
+	qsort(matches->shas, matches->n, HASH_BIN_SIZE, ref_sha_cmp);
+	for (size_t i = 0; i < matches->n; i++)
+		if (nfound == 0 ||
+		    memcmp(matches->shas + (nfound - 1) * HASH_BIN_SIZE,
+		    matches->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE) != 0)
+			memmove(matches->shas + nfound++ * HASH_BIN_SIZE, matches->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE);
+	matches->n = nfound;
 }
 
 /* Lowercase name into hex if it can be a short object ID */
@@ -362,18 +364,18 @@ ref_default_abbrev(void)
 static int
 ref_abbrev_len(const unsigned char *sha, int min)
 {
-	struct ref_matches m = { NULL, 0, 0 };
+	struct ref_matches matches = { NULL, 0, 0 };
 	char hex[HASH_SIZE + 1];
 	int len;
 
 	sha_bin_to_str((uint8_t *)sha, hex);
 	hex[HASH_SIZE] = '\0';
 	for (len = min; len < HASH_SIZE; len++) {
-		ref_find_prefix(hex, len, &m);
-		if (m.n <= 1)
+		ref_find_prefix(hex, len, &matches);
+		if (matches.n <= 1)
 			break;
 	}
-	free(m.shas);
+	free(matches.shas);
 	return (len);
 }
 
@@ -394,44 +396,44 @@ ref_object_content(const char *hex, size_t *size)
 	struct decompressed_object dobj = { NULL, 0, 0 };
 	struct loosearg loosearg;
 	size_t hdr = 0;
-	char *s;
+	char *content;
 
 	if (loose_content_handler((char *)hex, buffer_cb, &dobj))
 		pack_content_handler((char *)hex, pack_buffer_cb, &dobj);
 	else
 		hdr = loose_get_headers(dobj.data, dobj.size, &loosearg);
 	*size = dobj.size - hdr;
-	s = malloc(*size + 1);
-	if (s == NULL) {
+	content = malloc(*size + 1);
+	if (content == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	memcpy(s, (char *)dobj.data + hdr, *size);
-	s[*size] = '\0';
+	memcpy(content, (char *)dobj.data + hdr, *size);
+	content[*size] = '\0';
 	free(dobj.data);
-	return (s);
+	return (content);
 }
 
-/* Format t as YYYY-MM-DD in zone tz such as "-0500", git's short date */
+/* Format when as YYYY-MM-DD in zone tz such as "-0500", git's short date */
 static void
-ref_short_date(time_t t, const char *tz, char *buf, size_t bufsize)
+ref_short_date(time_t when, const char *tz, char *buf, size_t bufsize)
 {
 	long tzval = tz != NULL ? strtol(tz, NULL, 10) : 0, off;
 	struct tm tm;
 
 	off = (labs(tzval) / 100) * 3600 + (labs(tzval) % 100) * 60;
-	t += tzval < 0 ? -off : off;
-	if (gmtime_r(&t, &tm) == NULL ||
+	when += tzval < 0 ? -off : off;
+	if (gmtime_r(&when, &tm) == NULL ||
 	    strftime(buf, bufsize, "%Y-%m-%d", &tm) == 0)
 		buf[0] = '\0';
 }
 
 /* Whether a message line holds only whitespace */
 static bool
-ref_blank(const char *s)
+ref_blank(const char *str)
 {
-	for (; *s != '\0'; s++)
-		if (!isspace((unsigned char)*s))
+	for (; *str != '\0'; str++)
+		if (!isspace((unsigned char)*str))
 			return (false);
 	return (true);
 }
@@ -489,27 +491,31 @@ ref_describe_commit(char *hex)
 static char *
 ref_describe_tag(char *hex)
 {
-	char date[32], *content, *desc, *name, *nl, *p;
+	char date[32], *content, *desc, *name, *nl, *cursor;
 	time_t when = 0;
 	size_t size;
 
 	content = ref_object_content(hex, &size);
-	p = content;
+	cursor = content;
 	/* "object", "type" and "tag" lines come first, in that order */
-	if (strncmp(p, "object ", 7) != 0 || (p = strchr(p, '\n')) == NULL ||
-	    strncmp(++p, "type ", 5) != 0 || (p = strchr(p, '\n')) == NULL ||
-	    strncmp(++p, "tag ", 4) != 0 || (nl = strchr(p, '\n')) == NULL) {
+	if (strncmp(cursor, "object ", 7) != 0 || (cursor = strchr(cursor,
+	    '\n')) == NULL ||
+	    strncmp(++cursor, "type ", 5) != 0 || (cursor = strchr(cursor,
+	    '\n')) == NULL ||
+	    strncmp(++cursor, "tag ", 4) != 0 || (nl = strchr(cursor,
+	    '\n')) == NULL) {
 		free(content);
 		return (strdup("tag"));
 	}
-	name = p + 4;
+	name = cursor + 4;
 	*nl = '\0';
-	p = nl + 1;
+	cursor = nl + 1;
 	/* The date follows the tagger's first '>' */
-	if (strncmp(p, "tagger ", 7) == 0 && (nl = strchr(p, '\n')) != NULL) {
+	if (strncmp(cursor, "tagger ", 7) == 0 && (nl = strchr(cursor,
+	    '\n')) != NULL) {
 		*nl = '\0';
-		if ((p = strchr(p, '>')) != NULL)
-			when = strtoll(p + 1, NULL, 10);
+		if ((cursor = strchr(cursor, '>')) != NULL)
+			when = strtoll(cursor + 1, NULL, 10);
 	}
 	ref_short_date(when, NULL, date, sizeof(date));
 	if (asprintf(&desc, "tag %s - %s", date, name) == -1) {
@@ -527,43 +533,44 @@ struct ref_candidate {
 
 /* git lists tags, then commits, trees and blobs, each sorted by name */
 static int
-ref_candidate_cmp(const void *a, const void *b)
+ref_candidate_cmp(const void *first, const void *second)
 {
-	const struct ref_candidate *x = a, *y = b;
+	const struct ref_candidate *left = first, *right = second;
 
-	if (x->type != y->type)
-		return (x->type % 4 < y->type % 4 ? -1 : 1);
-	return (memcmp(x->sha, y->sha, HASH_BIN_SIZE));
+	if (left->type != right->type)
+		return (left->type % 4 < right->type % 4 ? -1 : 1);
+	return (memcmp(left->sha, right->sha, HASH_BIN_SIZE));
 }
 
 /* Print git's error for an ambiguous short object ID, with its candidates */
 static void
-ref_print_ambiguous(const char *hex, struct ref_matches *m)
+ref_print_ambiguous(const char *hex, struct ref_matches *matches)
 {
-	struct ref_candidate *c;
+	struct ref_candidate *cand;
 	char sha[HASH_SIZE + 1], *desc;
 	int min;
 
-	c = reallocarray(NULL, m->n, sizeof(*c));
-	if (c == NULL) {
+	cand = reallocarray(NULL, matches->n, sizeof(*cand));
+	if (cand == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-	for (size_t i = 0; i < m->n; i++) {
-		memcpy(c[i].sha, m->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE);
-		sha_bin_to_str(c[i].sha, sha);
+	for (size_t i = 0; i < matches->n; i++) {
+		memcpy(cand[i].sha, matches->shas + i * HASH_BIN_SIZE,
+		    HASH_BIN_SIZE);
+		sha_bin_to_str(cand[i].sha, sha);
 		sha[HASH_SIZE] = '\0';
-		c[i].type = ref_object_type(sha);
+		cand[i].type = ref_object_type(sha);
 	}
-	qsort(c, m->n, sizeof(*c), ref_candidate_cmp);
+	qsort(cand, matches->n, sizeof(*cand), ref_candidate_cmp);
 
 	fprintf(stderr, "error: short object ID %s is ambiguous\n", hex);
 	fprintf(stderr, "hint: The candidates are:\n");
 	min = ref_default_abbrev();
-	for (size_t i = 0; i < m->n; i++) {
-		sha_bin_to_str(c[i].sha, sha);
+	for (size_t i = 0; i < matches->n; i++) {
+		sha_bin_to_str(cand[i].sha, sha);
 		sha[HASH_SIZE] = '\0';
-		switch (c[i].type) {
+		switch (cand[i].type) {
 		case OBJ_COMMIT:
 			desc = ref_describe_commit(sha);
 			break;
@@ -583,11 +590,11 @@ ref_print_ambiguous(const char *hex, struct ref_matches *m)
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		fprintf(stderr, "hint:   %.*s %s\n", ref_abbrev_len(c[i].sha,
+		fprintf(stderr, "hint:   %.*s %s\n", ref_abbrev_len(cand[i].sha,
 		    min), sha, desc);
 		free(desc);
 	}
-	free(c);
+	free(cand);
 }
 
 /*
@@ -597,20 +604,20 @@ ref_print_ambiguous(const char *hex, struct ref_matches *m)
 static bool
 ref_short(const char *name, char *sha, bool verbose)
 {
-	struct ref_matches m = { NULL, 0, 0 };
+	struct ref_matches matches = { NULL, 0, 0 };
 	char hex[HASH_SIZE + 1];
 	bool found = false;
 
 	if (!ref_short_hex(name, strlen(name), hex))
 		return (false);
-	ref_find_prefix(hex, strlen(hex), &m);
-	if (m.n == 1) {
-		sha_bin_to_str(m.shas, sha);
+	ref_find_prefix(hex, strlen(hex), &matches);
+	if (matches.n == 1) {
+		sha_bin_to_str(matches.shas, sha);
 		sha[HASH_SIZE] = '\0';
 		found = true;
-	} else if (m.n > 1 && verbose)
-		ref_print_ambiguous(hex, &m);
-	free(m.shas);
+	} else if (matches.n > 1 && verbose)
+		ref_print_ambiguous(hex, &matches);
+	free(matches.shas);
 	return (found);
 }
 
@@ -667,7 +674,7 @@ ref_read_symref(const char *name, char *target, size_t size)
 {
 	char path[PATH_MAX], buf[4096];
 	const char *p;
-	ssize_t r;
+	ssize_t nread;
 	size_t len;
 	int fd;
 
@@ -677,11 +684,11 @@ ref_read_symref(const char *name, char *target, size_t size)
 	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	if (fd == -1)
 		return (false);
-	r = read(fd, buf, sizeof(buf) - 1);
+	nread = read(fd, buf, sizeof(buf) - 1);
 	close(fd);
-	if (r < 4 || strncmp(buf, "ref:", 4) != 0)
+	if (nread < 4 || strncmp(buf, "ref:", 4) != 0)
 		return (false);
-	buf[r] = '\0';
+	buf[nread] = '\0';
 	for (p = buf + 4; isspace((unsigned char)*p); p++)
 		;
 	len = strlen(p);
@@ -807,12 +814,12 @@ ref_foreach_loose(char *path, size_t plen, char *name, size_t nlen,
 	struct dirent *de;
 	struct stat sb;
 	size_t len;
-	DIR *d;
+	DIR *dirp;
 
-	d = opendir(path);
-	if (d == NULL)
+	dirp = opendir(path);
+	if (dirp == NULL)
 		return;
-	while ((de = readdir(d)) != NULL) {
+	while ((de = readdir(dirp)) != NULL) {
 		if (de->d_name[0] == '.')
 			continue;
 		len = strlen(de->d_name);
@@ -828,7 +835,7 @@ ref_foreach_loose(char *path, size_t plen, char *name, size_t nlen,
 	}
 	path[plen] = '\0';
 	name[nlen] = '\0';
-	closedir(d);
+	closedir(dirp);
 }
 
 /* Pass every ref under refs/ to cb: loose ones, then packed ones */
