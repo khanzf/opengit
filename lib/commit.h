@@ -82,7 +82,7 @@ void	 commit_entry_free(struct commit_entry *entry);
 void	 commit_queue_free(struct commit_queue *queue);
 bool	 commit_is_ancestor(const char *old, const char *new);
 void	 commit_apart(const char *const *left, size_t nleft,
-	    const char *const *right, size_t nright,
+	    const char *const *right, size_t nright, bool left_only,
 	    struct commit_apart *apart);
 void	 commit_apart_free(struct commit_apart *apart);
 

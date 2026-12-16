@@ -348,11 +348,14 @@ commit_is_ancestor(const char *old, const char *new)
  * Find the commits only one side reaches: left and right are lists of
  * commits. apart gets how many each side reaches alone, and the ones only
  * left reaches, newest first. Walk as commit_is_ancestor does, until every
- * queued commit is reachable from both.
+ * queued commit is reachable from both. With left_only, only left's are
+ * wanted: stop once every queued commit is reachable from right, and leave
+ * apart->nright 0.
  */
 void
 commit_apart(const char *const *left, size_t nleft,
-    const char *const *right, size_t nright, struct commit_apart *apart)
+    const char *const *right, size_t nright, bool left_only,
+    struct commit_apart *apart)
 {
 	struct commit_queue queue = { 0 };
 	struct commit_set listed = { 0 };
@@ -369,9 +372,11 @@ commit_apart(const char *const *left, size_t nleft,
 		commit_paint(&queue, left[i], COMMIT_FROM_OLD);
 	for (;;) {
 		live = false;
-		for (size_t i = 0; i < queue.n && !live; i++)
-			live = commit_flags(&queue, queue.c[i].sha) !=
-			    COMMIT_FROM_BOTH;
+		for (size_t i = 0; i < queue.n && !live; i++) {
+			flags = commit_flags(&queue, queue.c[i].sha);
+			live = left_only ? (flags & COMMIT_FROM_NEW) == 0 :
+			    flags != COMMIT_FROM_BOTH;
+		}
 		if (!live || !commit_queue_pop(&queue, &entry))
 			break;
 		/* Popped newest first, the order the list is shown in */
@@ -392,7 +397,8 @@ commit_apart(const char *const *left, size_t nleft,
 			continue;
 		if (queue.seen.slot[i].flags == COMMIT_FROM_OLD)
 			apart->nleft++;
-		else if (queue.seen.slot[i].flags == COMMIT_FROM_NEW)
+		else if (queue.seen.slot[i].flags == COMMIT_FROM_NEW &&
+		    !left_only)
 			apart->nright++;
 	}
 	for (size_t i = 0; i < norder; i++) {

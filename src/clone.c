@@ -54,6 +54,8 @@
 static char *clone_cleanup_dir = NULL;
 /* The directory existed before the clone: empty it, but keep it */
 static bool clone_cleanup_keep_top = false;
+/* The process that started the clone, the only one that may undo it */
+static pid_t clone_cleanup_owner = -1;
 
 /* Description: Removes a failed, partial clone, as git does (atexit(3)) */
 static void
@@ -63,7 +65,7 @@ clone_cleanup(void)
 	FTS *fts;
 	FTSENT *ent;
 
-	if (clone_cleanup_dir == NULL)
+	if (clone_cleanup_dir == NULL || getpid() != clone_cleanup_owner)
 		return;
 	paths[0] = clone_cleanup_dir;
 	paths[1] = NULL;
@@ -606,6 +608,7 @@ clone_main(int argc, char *argv[])
 	clone_cleanup_keep_top = clone_prepare_dir(repodir);
 	/* From here on, a failed clone removes what it created */
 	clone_cleanup_dir = repodir;
+	clone_cleanup_owner = getpid();
 	atexit(clone_cleanup);
 	if (mkdir(dotgitpath, 0755)) {
 		fprintf(stderr, "fatal: unable to create %s: %s\n", dotgitpath,

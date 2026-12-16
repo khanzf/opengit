@@ -48,6 +48,7 @@
 extern char **environ;
 
 static volatile pid_t	pager_pid = -1;
+static pid_t		pager_owner = -1;	/* The process it writes for */
 static volatile bool	pager_stderr;
 
 /* Signals to wait for the pager on before dying of them */
@@ -65,7 +66,8 @@ pager_wait(void)
 	int saved = errno;
 	pid_t pid = pager_pid;
 
-	if (pid == -1)
+	/* A forked child must not close the pager's pipe or wait for it */
+	if (pid == -1 || getpid() != pager_owner)
 		return;
 	pager_pid = -1;
 	close(STDOUT_FILENO);
@@ -171,6 +173,7 @@ pager_start(void)
 	if (fds[1] != STDOUT_FILENO && fds[1] != STDERR_FILENO)
 		close(fds[1]);
 	pager_pid = pid;
+	pager_owner = getpid();
 
 	atexit(pager_atexit);
 	memset(&sa, 0, sizeof(sa));

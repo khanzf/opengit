@@ -383,10 +383,15 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 
 /* The held index.lock, removed at exit unless committed */
 static char index_lock_path[PATH_MAX];
+/* The process that took the lock, the only one that may remove it */
+static pid_t index_lock_owner = -1;
 
 static void
 index_lock_cleanup(void)
 {
+	/* A forked child exiting must not take its parent's lock away */
+	if (getpid() != index_lock_owner)
+		return;
 	if (index_lock_path[0] != '\0')
 		unlink(index_lock_path);
 	index_lock_path[0] = '\0';
@@ -420,6 +425,7 @@ index_lock(bool fatal)
 		return (-1);
 	}
 	strlcpy(index_lock_path, path, sizeof(index_lock_path));
+	index_lock_owner = getpid();
 	if (!registered) {
 		atexit(index_lock_cleanup);
 		registered = true;

@@ -68,13 +68,15 @@ struct conn_ssh {
 
 /* The ssh child, ended at exit so it never outlives ogit */
 static pid_t ssh_pid = -1;
+static pid_t ssh_owner = -1;	/* The process that started ssh */
 static bool ssh_kill_registered = false;
 
 /* atexit(3): ends ssh if it is still running, then reaps it */
 static void
 ssh_kill(void)
 {
-	if (ssh_pid == -1)
+	/* Only the process that started ssh ends it, not a forked child */
+	if (ssh_pid == -1 || getpid() != ssh_owner)
 		return;
 	if (waitpid(ssh_pid, NULL, WNOHANG) == 0) {
 		(void)kill(ssh_pid, SIGKILL);
@@ -353,6 +355,7 @@ ssh_setup_connection(struct transport_handler *chandler)
 		ssh_kill_registered = true;
 	}
 	ssh_pid = pid;
+	ssh_owner = getpid();
 	close(filedes1[0]);
 	close(filedes2[1]);
 	conn_ssh->out = filedes1[1];

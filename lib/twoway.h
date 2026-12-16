@@ -87,6 +87,7 @@ struct twoway {
 
 unsigned	twoway_index_mode(const struct dircleaf *leaf);
 void		twoway_commit_tree(const char *sha, uint8_t *tree);
+void		twoway_workers_check(void);
 bool		twoway_check(struct twoway *tw, const char *head,
 		    const char *sha, const struct twoway_words *words);
 void		twoway_apply(struct twoway *tw, struct progress *meter);

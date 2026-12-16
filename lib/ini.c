@@ -32,22 +32,68 @@
 #include <regex.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <limits.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <inttypes.h>
 
 #include "common.h"
 #include "ini.h"
 
 static void	ini_init_regex();
+static void	ini_parse_workers(struct section *, char *);
 
 static regex_t re_core_header;
 static regex_t re_remote_header;
 static regex_t re_branch_header;
+static regex_t re_checkout_header;
 static regex_t re_variable;
 
 struct section *sections = NULL;
+
+/*
+ * Keep checkout.workers, taking value as git does: a number in any base C
+ * reads, times 1024 per k, m or g after it. A bad value is kept with why,
+ * for the command that needs it to refuse.
+ */
+static void
+ini_parse_workers(struct section *section, char *value)
+{
+	intmax_t number, factor = 1;
+	char *end;
+
+	free(section->workers_value);
+	section->workers_value = value;
+	section->workers_error = NULL;
+	section->workers_set = true;
+	errno = 0;
+	number = strtoimax(value, &end, 0);
+	if (errno == ERANGE) {
+		section->workers_error = "out of range";
+		return;
+	}
+	if (end == value) {
+		section->workers_error = "invalid unit";
+		return;
+	}
+	if (strcasecmp(end, "k") == 0)
+		factor = 1024;
+	else if (strcasecmp(end, "m") == 0)
+		factor = 1024 * 1024;
+	else if (strcasecmp(end, "g") == 0)
+		factor = 1024 * 1024 * 1024;
+	else if (*end != '\0') {
+		section->workers_error = "invalid unit";
+		return;
+	}
+	if (imaxabs(number) > INT_MAX / factor) {
+		section->workers_error = "out of range";
+		return;
+	}
+	section->workers = (int)(number * factor);
+}
 
 int
 config_parser()
@@ -81,7 +127,9 @@ config_parser()
 
 		if (regexec(&re_core_header, line, 2, pmatch, 0) != REG_NOMATCH ||
 		    regexec(&re_remote_header, line, 4, pmatch, 0) != REG_NOMATCH ||
-		    regexec(&re_branch_header, line, 4, pmatch, 0) != REG_NOMATCH) {
+		    regexec(&re_branch_header, line, 4, pmatch, 0) != REG_NOMATCH ||
+		    regexec(&re_checkout_header, line, 2, pmatch, 0) !=
+		    REG_NOMATCH) {
 			new_section = calloc(1, sizeof(struct section));
 			if (new_section == NULL) {
 				fprintf(stderr, "Unable to allocate memory\n");
@@ -103,6 +151,8 @@ config_parser()
 				strlcpy(new_section->repo_name, line + pmatch[2].rm_so,
 				   sz + 1);
 			}
+			else if (strcasecmp(tmp, "checkout") == 0)
+				new_section->type = CHECKOUT;
 			else if (strncmp(tmp, "branch", 6) == 0) {
 				new_section->type = BRANCH;
 				sz = pmatch[2].rm_eo - pmatch[2].rm_so;
@@ -182,6 +232,10 @@ config_parser()
 					current_section->logallrefupdates = FALSE;
 				free(tmpval);
 			}
+			/* checkout.workers, git's names being any case */
+			else if (current_section->type == CHECKOUT &&
+			    strcasecmp(tmpvar, "workers") == 0)
+				ini_parse_workers(current_section, tmpval);
 			/* Matches for Remote */
 			else if (!strcmp(tmpvar, "url"))
 				current_section->url = tmpval;
@@ -285,5 +339,7 @@ ini_init_regex()
 	regcomp(&re_core_header, "^\\[(core)\\]", REG_EXTENDED);
 	regcomp(&re_remote_header, "^\\[(remote) \"([a-zA-Z0-9_.-]+)\"\\]", REG_EXTENDED);
 	regcomp(&re_branch_header, "^\\[(branch) \"([^\"]+)\"\\]", REG_EXTENDED);
+	regcomp(&re_checkout_header, "^\\[(checkout)\\]",
+	    REG_EXTENDED | REG_ICASE);
 	regcomp(&re_variable, "([A-Za-z0-9_]+)[\\s ]*=[\\s ]*([A-Za-z0-9_$&+,:;=?@#|'<>.^*()%!-/]+)", REG_EXTENDED);
 }

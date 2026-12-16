@@ -398,7 +398,7 @@ checkout_write(struct indextree *index, const bool *selected,
 		leaf = &index->dircleaf[i];
 		if (!selected[i])
 			continue;
-		/* git writes an intent-to-add file as it is, leaving its stat */
+		/* git writes an intent-to-add file as is, leaving its stat */
 		if (!checkout_intent(leaf) &&
 		    checkout_up_to_date(leaf, index_time, filemode, false))
 			continue;
@@ -592,7 +592,8 @@ checkout_orphans(const char *old, const char *new)
 
 	ref_foreach(checkout_add_ref, &refs);
 	checkout_add_ref("HEAD", new, &refs);
-	commit_apart(left, 1, (const char *const *)refs.sha, refs.n, &apart);
+	commit_apart(left, 1, (const char *const *)refs.sha, refs.n, true,
+	    &apart);
 	for (size_t i = 0; i < refs.n; i++)
 		free(refs.sha[i]);
 	free(refs.sha);
@@ -868,7 +869,7 @@ checkout_tracking(const char *branch)
 	snprintf(ref, sizeof(ref), "refs/heads/%s", branch);
 	if (!ref_read(ref, mine))
 		return;
-	commit_apart(left, 1, right, 1, &apart);
+	commit_apart(left, 1, right, 1, false, &apart);
 	if (apart.nleft == 0 && apart.nright == 0)
 		printf("Your branch is up to date with '%s'.\n", shown);
 	else if (apart.nright == 0)
@@ -1214,6 +1215,8 @@ checkout_main(int argc, char *argv[])
 	}
 	if (config_parser() != 0)
 		return (128);
+	/* git refuses a bad checkout.workers whatever it is asked */
+	twoway_workers_check();
 
 	ret = checkout_parse(argv + optind, dashdash - optind, after, nafter,
 	    dashdash < argc, &args);

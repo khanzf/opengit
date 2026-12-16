@@ -34,11 +34,13 @@
 
 #include <sys/param.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "common.h"
 #include "commit.h"
 #include "index.h"
@@ -47,6 +49,14 @@
 #include "tree.h"
 #include "worktree.h"
 #include "twoway.h"
+
+/* Fewer files than this are written by one process, as git does */
+#define TWOWAY_PARALLEL_MIN	100
+/* Files given to a worker at a time: neighbors share directories */
+#define TWOWAY_CHUNK		64
+#define TWOWAY_MAX_WORKERS	16
+/* Without checkout.workers: past this, files are written no faster */
+#define TWOWAY_DEFAULT_WORKERS	4
 
 /* Add path, its first len bytes, once */
 static void
@@ -311,6 +321,7 @@ twoway_check(struct twoway *tw, const char *head, const char *sha,
 	struct stat st;
 	bool ok;
 
+	twoway_workers_check();
 	memset(tw, 0, sizeof(*tw));
 	tw->filemode = true;
 	for (struct section *s = sections; s != NULL; s = s->next)
@@ -455,16 +466,153 @@ twoway_is_attributes(const char *path)
 	return (strcmp(name != NULL ? name + 1 : path, ".gitattributes") == 0);
 }
 
+/* The checkout.workers that counts, the last one, or NULL */
+static const struct section *
+twoway_workers_section(void)
+{
+	const struct section *found = NULL;
+
+	for (const struct section *s = sections; s != NULL; s = s->next)
+		if (s->type == CHECKOUT && s->workers_set)
+			found = s;
+	return (found);
+}
+
+/* Refuse a checkout.workers git would refuse, as git does */
+void
+twoway_workers_check(void)
+{
+	const struct section *s = twoway_workers_section();
+
+	if (s == NULL || s->workers_error == NULL)
+		return;
+	fprintf(stderr, "fatal: bad numeric config value '%s' for "
+	    "'checkout.workers' in file .git/config: %s\n", s->workers_value,
+	    s->workers_error);
+	exit(128);
+}
+
+/*
+ * How many processes to write n files with, 1 for this one alone. git's
+ * checkout.workers says: below 1 one per CPU, else that many. Unset, ogit
+ * takes one per CPU up to TWOWAY_DEFAULT_WORKERS, though git takes 1.
+ */
+static int
+twoway_workers(size_t n)
+{
+	const struct section *s = twoway_workers_section();
+	long workers, ncpu;
+
+	if (n < TWOWAY_PARALLEL_MIN)
+		return (1);
+	ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	if (ncpu < 1)
+		ncpu = 1;
+	if (s == NULL)
+		workers = MIN(ncpu, TWOWAY_DEFAULT_WORKERS);
+	else if (s->workers < 1)
+		workers = ncpu;
+	else
+		workers = s->workers;
+	return ((int)MIN(workers, TWOWAY_MAX_WORKERS));
+}
+
+/*
+ * In a worker: write every file of todo in this worker's chunks, telling
+ * the parent of each with a byte on fd, then end without the parent's
+ * atexit handlers
+ */
+static void
+twoway_worker(const struct twoway *tw, const size_t *todo, size_t n,
+    int worker, int nworkers, int fd)
+{
+	const struct twoway_change *change;
+
+	for (size_t i = 0; i < n; i++) {
+		if ((int)((i / TWOWAY_CHUNK) % nworkers) != worker)
+			continue;
+		change = &tw->change[todo[i]];
+		worktree_write(change->path, change->newmode, change->newsha);
+		while (write(fd, "", 1) == -1 && errno == EINTR)
+			;
+	}
+	_exit(0);
+}
+
+/*
+ * Write the files of todo with nworkers processes, counting them on meter.
+ * A directory two need is made by whichever comes first, as
+ * worktree_write takes one that exists. Exit if a worker failed: it said
+ * why.
+ */
+static void
+twoway_write_parallel(struct twoway *tw, const size_t *todo, size_t n,
+    int nworkers, struct progress *meter, uintmax_t *done)
+{
+	pid_t pid[TWOWAY_MAX_WORKERS];
+	char buf[4096];
+	ssize_t got;
+	int fds[2], status, started = 0;
+	bool failed = false;
+
+	if (pipe(fds) != 0) {
+		fprintf(stderr, "fatal: unable to create a pipe: %s\n",
+		    strerror(errno));
+		exit(128);
+	}
+	/* Nothing buffered may be written twice, once by a child */
+	fflush(NULL);
+	for (; started < nworkers; started++) {
+		pid[started] = fork();
+		if (pid[started] == -1) {
+			fprintf(stderr, "fatal: unable to fork: %s\n",
+			    strerror(errno));
+			failed = true;
+			break;
+		}
+		if (pid[started] == 0) {
+			close(fds[0]);
+			twoway_worker(tw, todo, n, started, nworkers, fds[1]);
+		}
+	}
+	close(fds[1]);
+	while ((got = read(fds[0], buf, sizeof(buf))) != 0) {
+		if (got == -1) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		*done += got;
+		progress_update(meter, *done);
+	}
+	close(fds[0]);
+	for (int i = 0; i < started; i++) {
+		while (waitpid(pid[i], &status, 0) == -1)
+			if (errno != EINTR) {
+				status = -1;
+				break;
+			}
+		if (status == -1 || !WIFEXITED(status) ||
+		    WEXITSTATUS(status) != 0)
+			failed = true;
+	}
+	if (failed)
+		exit(128);
+}
+
 /*
  * Change the work tree and then tw's index. Remove first, so a file can
  * take a directory's place, then write. Paths come sorted so directories
  * come before what is in them. Count each file on meter, unless NULL.
+ * With enough files, the writing is shared by several processes.
  */
 void
 twoway_apply(struct twoway *tw, struct progress *meter)
 {
 	struct twoway_change *change;
 	uintmax_t total = 0, done = 0;
+	size_t *todo, ntodo = 0;
+	int nworkers;
 
 	for (size_t i = 0; i < tw->nchange; i++)
 		if (tw->change[i].action != TWOWAY_KEEP)
@@ -477,17 +625,31 @@ twoway_apply(struct twoway *tw, struct progress *meter)
 		worktree_remove(change->path, change->oldmode);
 		progress_update(meter, ++done);
 	}
+
 	/* Attributes first, so the files after them follow them */
-	for (int pass = 0; pass < 2; pass++)
-		for (size_t i = 0; i < tw->nchange; i++) {
-			change = &tw->change[i];
-			if (change->action != TWOWAY_WRITE ||
-			    twoway_is_attributes(change->path) != (pass == 0))
-				continue;
+	todo = commit_alloc(NULL, tw->nchange + 1, sizeof(*todo));
+	for (size_t i = 0; i < tw->nchange; i++) {
+		change = &tw->change[i];
+		if (change->action != TWOWAY_WRITE)
+			continue;
+		if (twoway_is_attributes(change->path)) {
+			worktree_write(change->path, change->newmode,
+			    change->newsha);
+			progress_update(meter, ++done);
+		} else
+			todo[ntodo++] = i;
+	}
+	nworkers = twoway_workers(ntodo);
+	if (nworkers > 1)
+		twoway_write_parallel(tw, todo, ntodo, nworkers, meter, &done);
+	else
+		for (size_t i = 0; i < ntodo; i++) {
+			change = &tw->change[todo[i]];
 			worktree_write(change->path, change->newmode,
 			    change->newsha);
 			progress_update(meter, ++done);
 		}
+	free(todo);
 	progress_done(meter);
 	twoway_update_index(tw);
 }
