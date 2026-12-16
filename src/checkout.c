@@ -36,6 +36,7 @@
 #include <getopt.h>
 #include <libgen.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +54,10 @@
 #include "checkout.h"
 
 #define CHECKOUT_MAX_PEEL	32
+
+/* A refresh thread takes at least this many entries, and so many at most */
+#define CHECKOUT_REFRESH_MIN		1000
+#define CHECKOUT_REFRESH_THREADS	8
 
 /* What the arguments ask for */
 struct checkout_args {
@@ -288,16 +293,16 @@ checkout_same_stat(const struct stat *before, const struct stat *after)
  * by stat data, and by content only when the file changed in the second the
  * index was written. With refresh, a file whose stat data differs is also
  * compared, and its data refreshed if it is the same, as git does for the
- * entries it does not write.
+ * entries it does not write. A file that cannot be looked at or read is not
+ * up to date, as for git: this runs after the work tree has changed.
  */
 static bool
 checkout_up_to_date(struct dircleaf *leaf, const struct timespec *index_time,
     bool filemode, bool refresh)
 {
 	struct stat st, again;
-	size_t blocked;
 
-	if (worktree_lstat(leaf->name, &st, &blocked) != WORKTREE_PRESENT)
+	if (!worktree_lstat_try(leaf->name, &st))
 		return (false);
 	if (leaf->mode == TREE_MODE_GITLINK)
 		return (S_ISDIR(st.st_mode));
@@ -308,11 +313,11 @@ checkout_up_to_date(struct dircleaf *leaf, const struct timespec *index_time,
 			return (true);
 	} else if (!refresh)
 		return (false);
-	if (!worktree_matches(leaf->name, leaf->mode, leaf->sha, leaf->size,
-	    filemode))
+	if (!worktree_matches_try(leaf->name, leaf->mode, leaf->sha,
+	    leaf->size, filemode))
 		return (false);
 	/* Changed while being compared: write it again */
-	if (worktree_lstat(leaf->name, &again, &blocked) != WORKTREE_PRESENT ||
+	if (!worktree_lstat_try(leaf->name, &again) ||
 	    !checkout_same_stat(&st, &again))
 		return (false);
 	index_set_stat(leaf, &again);
@@ -408,21 +413,118 @@ checkout_write(struct indextree *index, const bool *selected,
 	}
 }
 
+/* The entries from first up to last one refresh thread looks at */
+struct checkout_refresh_part {
+	const struct indextree	*index;
+	const bool		*selected;
+	const struct timespec	*index_time;
+	bool			 filemode;
+	bool			*fresh;
+	int			 first;
+	int			 last;
+	pthread_t		 thread;
+	bool			 started;
+};
+
+/* Whether the refresh looks at the entry's stat data */
+static bool
+checkout_refreshed(const struct dircleaf *leaf, bool selected)
+{
+	return (!selected && INDEX_STAGE(leaf) == 0 && !checkout_skipped(leaf) &&
+	    !checkout_intent(leaf) && leaf->mode != TREE_MODE_GITLINK);
+}
+
+/*
+ * In a thread: mark in fresh the entries of the part whose stat data says
+ * they are up to date, as git preloads the index. Only stat data is looked
+ * at, and nothing is changed but fresh.
+ */
+static void *
+checkout_refresh_part(void *arg)
+{
+	struct checkout_refresh_part *part = arg;
+	const struct dircleaf *leaf;
+	struct stat st;
+
+	for (int i = part->first; i < part->last; i++) {
+		leaf = &part->index->dircleaf[i];
+		if (!checkout_refreshed(leaf, part->selected[i]))
+			continue;
+		/* Racy: changed in the second the index was written */
+		if (part->index_time != NULL &&
+		    worktree_lstat_try(leaf->name, &st) &&
+		    index_stat_match(leaf, &st, part->filemode) &&
+		    leaf->mtime_sec < (uint32_t)part->index_time->tv_sec)
+			part->fresh[i] = true;
+	}
+	worktree_forget();
+	return (NULL);
+}
+
+/*
+ * Mark in fresh the entries whose stat data says they are up to date,
+ * sharing them among threads when there are enough
+ */
+static void
+checkout_refresh_fresh(const struct indextree *index, const bool *selected,
+    const struct timespec *index_time, bool filemode, bool *fresh)
+{
+	struct checkout_refresh_part part[CHECKOUT_REFRESH_THREADS];
+	long ncpu;
+	int nthreads;
+
+	ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	nthreads = (int)MIN(MAX(ncpu, 1), CHECKOUT_REFRESH_THREADS);
+	nthreads = MIN(nthreads, index->entries / CHECKOUT_REFRESH_MIN);
+	if (nthreads < 2)
+		return;
+	for (int t = 0; t < nthreads; t++) {
+		part[t].index = index;
+		part[t].selected = selected;
+		part[t].index_time = index_time;
+		part[t].filemode = filemode;
+		part[t].fresh = fresh;
+		part[t].first = (int)((long)index->entries * t / nthreads);
+		part[t].last = (int)((long)index->entries * (t + 1) /
+		    nthreads);
+	}
+	/* This thread takes the first part, and any a thread cannot */
+	for (int t = 1; t < nthreads; t++)
+		part[t].started = pthread_create(&part[t].thread, NULL,
+		    checkout_refresh_part, &part[t]) == 0;
+	checkout_refresh_part(&part[0]);
+	for (int t = 1; t < nthreads; t++) {
+		if (part[t].started)
+			pthread_join(part[t].thread, NULL);
+		else
+			checkout_refresh_part(&part[t]);
+	}
+}
+
 /*
  * Refresh the stat data of the other entries whose content is unchanged.
  * Unless NULL, stale gets the entries the work tree may differ from: those
  * found changed, and those not refreshed, intent-to-add and submodules.
+ * Threads first find those up to date by stat data, the rest are looked
+ * at here.
  */
 static void
 checkout_refresh(struct indextree *index, const bool *selected,
     const struct timespec *index_time, bool filemode, bool *stale)
 {
 	struct dircleaf *leaf;
+	bool *fresh;
 
+	fresh = calloc(index->entries + 1, sizeof(*fresh));
+	if (fresh == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	checkout_refresh_fresh(index, selected, index_time, filemode, fresh);
 	for (int i = 0; i < index->entries; i++) {
 		leaf = &index->dircleaf[i];
 		if (selected[i] || INDEX_STAGE(leaf) != 0 ||
-		    checkout_skipped(leaf))
+		    checkout_skipped(leaf) || fresh[i])
 			continue;
 		if (checkout_intent(leaf) || leaf->mode == TREE_MODE_GITLINK) {
 			if (stale != NULL)
@@ -433,6 +535,7 @@ checkout_refresh(struct indextree *index, const bool *selected,
 		    stale != NULL)
 			stale[i] = true;
 	}
+	free(fresh);
 }
 
 /* Whether core.filemode is on, refusing a bare repository */
@@ -692,19 +795,19 @@ checkout_same_type(unsigned first, unsigned second)
 
 /*
  * How the work tree differs from the index entry leaf: 'D' if the file is
- * gone, 'T' if it is another type, 'M' if changed, or 0
+ * gone, 'T' if it is another type, 'M' if changed, or 0. As in git, one
+ * that cannot be looked at is gone, and one that cannot be read changed.
  */
 static char
 checkout_worktree_status(const struct dircleaf *leaf,
     const struct timespec *index_time, bool filemode)
 {
 	struct stat st;
-	size_t blocked;
 	unsigned mode;
 
 	if (checkout_skipped(leaf))
 		return (0);
-	if (worktree_lstat(leaf->name, &st, &blocked) != WORKTREE_PRESENT)
+	if (!worktree_lstat_try(leaf->name, &st))
 		return ('D');
 	if (leaf->mode == TREE_MODE_GITLINK)
 		return (S_ISDIR(st.st_mode) ? 0 : 'T');
@@ -716,8 +819,8 @@ checkout_worktree_status(const struct dircleaf *leaf,
 	if (checkout_intent(leaf))
 		return (0);
 	if (index_stat_clean(leaf, &st, index_time) ||
-	    worktree_matches(leaf->name, leaf->mode, leaf->sha, leaf->size,
-	    filemode))
+	    worktree_matches_try(leaf->name, leaf->mode, leaf->sha,
+	    leaf->size, filemode))
 		return (0);
 	return ('M');
 }

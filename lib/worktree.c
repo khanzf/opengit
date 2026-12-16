@@ -69,9 +69,9 @@
  * fd[i] the one the first len[i] bytes of prefix name. Each was opened by
  * worktree_open_dirs as a real directory, none through a symlink. A path
  * looked at closes those it does not lead through, so what is removed in
- * the work tree is never one of them.
+ * the work tree is never one of them. Each thread keeps its own.
  */
-static struct {
+static _Thread_local struct {
 	char	root[PATH_MAX];
 	char	prefix[PATH_MAX];
 	size_t	len[WORKTREE_KEEP_DEPTH + 1];
@@ -93,7 +93,7 @@ enum worktree_how {
 const char *
 worktree_root(void)
 {
-	static char root[PATH_MAX];
+	static _Thread_local char root[PATH_MAX];
 	size_t len;
 
 	strlcpy(root, dotgitpath, sizeof(root));
@@ -123,21 +123,35 @@ worktree_kept_trim(int depth)
 		close(worktree_kept.fd[worktree_kept.depth--]);
 }
 
-/* Keep the root open, again if it is another work tree's */
-static void
-worktree_kept_root(void)
+/*
+ * Keep the root open, again if it is another work tree's. Return false if
+ * it cannot be opened, with soft, else exit.
+ */
+static bool
+worktree_kept_root(bool soft)
 {
 	const char *root = worktree_root();
 
 	if (worktree_kept.depth >= 0 && strcmp(worktree_kept.root, root) == 0)
-		return;
+		return (true);
 	worktree_kept_trim(-1);
 	worktree_kept.fd[0] = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (worktree_kept.fd[0] == -1)
+	if (worktree_kept.fd[0] == -1) {
+		if (soft)
+			return (false);
 		worktree_fail(root);
+	}
 	strlcpy(worktree_kept.root, root, sizeof(worktree_kept.root));
 	worktree_kept.len[0] = 0;
 	worktree_kept.depth = 0;
+	return (true);
+}
+
+/* Close the directories this thread keeps, as one ends */
+void
+worktree_forget(void)
+{
+	worktree_kept_trim(-1);
 }
 
 /* Keep next open as the directory the first len bytes of path name */
@@ -161,10 +175,11 @@ worktree_kept_push(const char *path, size_t len, int next)
  * *base at its last part. *blocked is the length of a leading part that is
  * a file or a symlink. how says what to change on the way. The directories
  * kept from the last path are used as far as path leads through them.
+ * With soft, an error is not fatal: WORKTREE_ERROR says so, errno why.
  */
 static enum worktree_state
-worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
-    const char **base, size_t *blocked)
+worktree_open_dirs(const char *path, enum worktree_how how, bool soft,
+    int *dirfd, const char **base, size_t *blocked)
 {
 	char part[PATH_MAX];
 	const char *p, *slash;
@@ -172,7 +187,8 @@ worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
 	bool kept = true;
 	int depth = 0, fd, next;
 
-	worktree_kept_root();
+	if (!worktree_kept_root(soft))
+		return (WORKTREE_ERROR);
 	for (p = path; depth < worktree_kept.depth &&
 	    (slash = strchr(p, '/')) != NULL; p = slash + 1) {
 		len = slash + 1 - path;
@@ -185,7 +201,11 @@ worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
 	fd = worktree_kept.fd[depth];
 	for (; (slash = strchr(p, '/')) != NULL; p = slash + 1) {
 		if ((size_t)(slash - p) >= sizeof(part)) {
+			if (!kept)
+				close(fd);
 			errno = ENAMETOOLONG;
+			if (soft)
+				return (WORKTREE_ERROR);
 			worktree_fail(path);
 		}
 		memcpy(part, p, slash - p);
@@ -221,6 +241,8 @@ worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
 				*blocked = slash - path;
 				return (WORKTREE_BLOCKED);
 			}
+			if (soft)
+				return (WORKTREE_ERROR);
 			worktree_fail(path);
 		}
 		if (!kept)
@@ -230,8 +252,11 @@ worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
 		fd = next;
 	}
 	/* The caller closes its own, as a kept one may be closed meanwhile */
-	if (kept && (fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) == -1)
+	if (kept && (fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) == -1) {
+		if (soft)
+			return (WORKTREE_ERROR);
 		worktree_fail(path);
+	}
 	*dirfd = fd;
 	*base = p;
 	return (WORKTREE_PRESENT);
@@ -241,7 +266,7 @@ static enum worktree_state
 worktree_open_parent(const char *path, int *dirfd, const char **base,
     size_t *blocked)
 {
-	return (worktree_open_dirs(path, WORKTREE_EXISTING, dirfd, base,
+	return (worktree_open_dirs(path, WORKTREE_EXISTING, false, dirfd, base,
 	    blocked));
 }
 
@@ -265,6 +290,42 @@ worktree_lstat(const char *path, struct stat *st, size_t *blocked)
 	return (state);
 }
 
+/*
+ * lstat(2) path as worktree_lstat does, but an error is not fatal:
+ * WORKTREE_ERROR says so, errno why. Safe in a thread.
+ */
+enum worktree_state
+worktree_lstat_soft(const char *path, struct stat *st, size_t *blocked)
+{
+	enum worktree_state state;
+	const char *base;
+	int fd, saved;
+
+	state = worktree_open_dirs(path, WORKTREE_EXISTING, true, &fd, &base,
+	    blocked);
+	if (state != WORKTREE_PRESENT)
+		return (state);
+	if (fstatat(fd, base, st, AT_SYMLINK_NOFOLLOW) != 0)
+		state = errno == ENOENT ? WORKTREE_MISSING : WORKTREE_ERROR;
+	saved = errno;
+	close(fd);
+	errno = saved;
+	return (state);
+}
+
+/*
+ * Whether path is in the work tree, its stat in st, looked at as
+ * worktree_lstat does. Safe in a thread, as an error is not fatal: it
+ * counts as not there.
+ */
+bool
+worktree_lstat_try(const char *path, struct stat *st)
+{
+	size_t blocked;
+
+	return (worktree_lstat_soft(path, st, &blocked) == WORKTREE_PRESENT);
+}
+
 static void
 worktree_hash_start(SHA1_CTX *ctx, uintmax_t size)
 {
@@ -276,9 +337,13 @@ worktree_hash_start(SHA1_CTX *ctx, uintmax_t size)
 	SHA1_Update(ctx, hdr, hdrlen + 1);
 }
 
-/* Read up to len bytes of fd into buf. Return how many */
+/*
+ * Read up to len bytes of fd into buf. Return how many. An error is fatal
+ * unless failed is not NULL: it is set then, and 0 returned.
+ */
 static size_t
-worktree_read_plain(int fd, char *buf, size_t len, const char *path)
+worktree_read_plain(int fd, char *buf, size_t len, const char *path,
+    bool *failed)
 {
 	size_t total = 0;
 	ssize_t nread;
@@ -287,6 +352,10 @@ worktree_read_plain(int fd, char *buf, size_t len, const char *path)
 		nread = read(fd, buf + total, len - total);
 		if (nread == -1 && errno == EINTR)
 			continue;
+		if (nread == -1 && failed != NULL) {
+			*failed = true;
+			return (0);
+		}
 		if (nread == -1)
 			worktree_fail(path);
 		if (nread == 0)
@@ -301,12 +370,13 @@ worktree_read_plain(int fd, char *buf, size_t len, const char *path)
  * endings converted as eol says. indexsha is the index's blob for it, or
  * NULL. Keep the stored content in *data if size is no more than limit, else
  * set it NULL. With warn, say if the line endings would change, as git
- * does. Return false if the file changed size while read.
+ * does. Return false if the file changed size while read, or if it could
+ * not be read and failed is not NULL: it is set then.
  */
 static bool
 worktree_hash_text(int fd, uintmax_t size, enum attr_eol eol,
     const uint8_t *indexsha, size_t limit, bool warn, uint8_t *digest,
-    char **data, size_t *datasize, const char *path)
+    char **data, size_t *datasize, const char *path, bool *failed)
 {
 	struct attr_stats stats;
 	char chunk[65536], *buf;
@@ -325,7 +395,8 @@ worktree_hash_text(int fd, uintmax_t size, enum attr_eol eol,
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		if (worktree_read_plain(fd, buf, size + 1, path) != size) {
+		if (worktree_read_plain(fd, buf, size + 1, path,
+		    failed) != size || (failed != NULL && *failed)) {
 			free(buf);
 			return (false);
 		}
@@ -349,22 +420,26 @@ worktree_hash_text(int fd, uintmax_t size, enum attr_eol eol,
 
 	/* Too big to keep: count what it holds, then hash it */
 	while ((nread = worktree_read_plain(fd, chunk, sizeof(chunk),
-	    path)) > 0) {
+	    path, failed)) > 0) {
 		attr_stats_add(&stats, chunk, nread);
 		total += nread;
 	}
 	attr_stats_end(&stats);
-	if (total != size)
+	if (total != size || (failed != NULL && *failed))
 		return (false);
 	if (warn)
 		attr_warn(eol, &stats, indexsha, path);
 	convert = attr_clean_converts(eol, &stats, indexsha);
-	if (lseek(fd, 0, SEEK_SET) == -1)
-		worktree_fail(path);
+	if (lseek(fd, 0, SEEK_SET) == -1) {
+		if (failed == NULL)
+			worktree_fail(path);
+		*failed = true;
+		return (false);
+	}
 	worktree_hash_start(&ctx, convert ? size - stats.crlf : size);
 	total = 0;
 	while ((nread = worktree_read_plain(fd, chunk, sizeof(chunk),
-	    path)) > 0) {
+	    path, failed)) > 0) {
 		total += nread;
 		len = convert ? attr_clean(chunk, nread, &held) : nread;
 		SHA1_Update(&ctx, chunk, len);
@@ -372,13 +447,16 @@ worktree_hash_text(int fd, uintmax_t size, enum attr_eol eol,
 	if (held)
 		SHA1_Update(&ctx, "\r", 1);
 	SHA1_Final(digest, &ctx);
-	return (total == size);
+	return (total == size && (failed == NULL || !*failed));
 }
 
-/* Whether the regular file base in fd hashes to sha */
+/*
+ * Whether the regular file base in fd hashes to sha. With soft, one that
+ * cannot be read does not, else that is fatal.
+ */
 static bool
 worktree_file_matches(int dirfd, const char *base, const struct stat *st,
-    const uint8_t *sha, const char *path)
+    const uint8_t *sha, const char *path, bool soft)
 {
 	unsigned char buf[65536], digest[HASH_BIN_SIZE];
 	enum attr_eol eol;
@@ -388,11 +466,13 @@ worktree_file_matches(int dirfd, const char *base, const struct stat *st,
 	ssize_t nread;
 	char *data;
 	size_t size;
-	bool ok;
+	bool ok, failed = false;
 	int fd;
 
 	fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
 	    O_CLOEXEC);
+	if (fd == -1 && soft)
+		return (false);
 	if (fd == -1)
 		worktree_fail(path);
 	/* The file looked at must be the file read */
@@ -405,29 +485,38 @@ worktree_file_matches(int dirfd, const char *base, const struct stat *st,
 	eol = attr_eol(path);
 	if (eol != ATTR_EOL_NONE) {
 		ok = worktree_hash_text(fd, now.st_size, eol, sha,
-		    WORKTREE_TEXT_KEEP, false, digest, &data, &size, path);
+		    WORKTREE_TEXT_KEEP, false, digest, &data, &size, path,
+		    soft ? &failed : NULL);
 		free(data);
 		close(fd);
 		return (ok && memcmp(digest, sha, HASH_BIN_SIZE) == 0);
 	}
 	worktree_hash_start(&ctx, (uintmax_t)now.st_size);
-	while ((nread = read(fd, buf, sizeof(buf))) > 0) {
+	while ((nread = read(fd, buf, sizeof(buf))) > 0 ||
+	    (nread == -1 && errno == EINTR)) {
+		if (nread == -1)
+			continue;
 		SHA1_Update(&ctx, buf, nread);
 		total += nread;
 	}
-	if (nread == -1)
+	if (nread == -1 && !soft)
 		worktree_fail(path);
 	close(fd);
+	if (nread == -1)
+		return (false);
 	SHA1_Final(digest, &ctx);
 	/* A file that changed size while read is not what was hashed */
 	return (total == (uintmax_t)now.st_size &&
 	    memcmp(digest, sha, HASH_BIN_SIZE) == 0);
 }
 
-/* Whether the symlink base in fd points where the blob sha says */
+/*
+ * Whether the symlink base in fd points where the blob sha says. With
+ * soft, one that cannot be read does not, else that is fatal.
+ */
 static bool
 worktree_link_matches(int dirfd, const char *base, const uint8_t *sha,
-    const char *path)
+    const char *path, bool soft)
 {
 	char target[PATH_MAX + 1];
 	unsigned char digest[HASH_BIN_SIZE];
@@ -435,6 +524,8 @@ worktree_link_matches(int dirfd, const char *base, const uint8_t *sha,
 	ssize_t len;
 
 	len = readlinkat(dirfd, base, target, sizeof(target));
+	if (len == -1 && soft)
+		return (false);
 	if (len == -1)
 		worktree_fail(path);
 	if ((size_t)len >= sizeof(target))
@@ -495,7 +586,7 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 	wf->size = now.st_size;
 	if (eol != ATTR_EOL_NONE) {
 		if (!worktree_hash_text(fd, now.st_size, eol, indexsha, limit,
-		    true, wf->sha, &wf->data, &wf->size, path)) {
+		    true, wf->sha, &wf->data, &wf->size, path, NULL)) {
 			fprintf(stderr, "fatal: %s changed while being read\n",
 			    common_quote_path(path));
 			exit(128);
@@ -603,13 +694,14 @@ worktree_read_raw(const char *path, size_t limit, struct worktree_file *wf)
 
 /*
  * Whether path is as the index has it, the blob sha with mode. A missing
- * file counts, as git lets a merge put it back. A size other than
- * indexsize, the size the index saw unless 0, is a change without reading
- * the file, as in git, though a text file might store the same.
+ * file counts, as git lets a merge put it back, unless soft. A size other
+ * than indexsize, the size the index saw unless 0, is a change without
+ * reading the file, as in git, though a text file might store the same.
+ * With soft, an error is not fatal: it is a change.
  */
-bool
-worktree_matches(const char *path, unsigned mode, const uint8_t *sha,
-    uint32_t indexsize, bool filemode)
+static bool
+worktree_matches_any(const char *path, unsigned mode, const uint8_t *sha,
+    uint32_t indexsize, bool filemode, bool soft)
 {
 	enum worktree_state state;
 	const char *base;
@@ -618,16 +710,17 @@ worktree_matches(const char *path, unsigned mode, const uint8_t *sha,
 	bool ok;
 	int fd;
 
-	state = worktree_open_parent(path, &fd, &base, &blocked);
+	state = worktree_open_dirs(path, WORKTREE_EXISTING, soft, &fd, &base,
+	    &blocked);
 	if (state == WORKTREE_MISSING)
-		return (true);
-	if (state == WORKTREE_BLOCKED)
+		return (!soft);
+	if (state == WORKTREE_BLOCKED || state == WORKTREE_ERROR)
 		return (false);
 	if (fstatat(fd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-		if (errno != ENOENT)
+		if (errno != ENOENT && !soft)
 			worktree_fail(path);
 		close(fd);
-		return (true);
+		return (!soft);
 	}
 	if (mode == TREE_MODE_GITLINK)
 		ok = true;
@@ -635,16 +728,38 @@ worktree_matches(const char *path, unsigned mode, const uint8_t *sha,
 		ok = false;
 	else if (mode == TREE_MODE_LINK)
 		ok = S_ISLNK(st.st_mode) &&
-		    worktree_link_matches(fd, base, sha, path);
+		    worktree_link_matches(fd, base, sha, path, soft);
 	else if (!S_ISREG(st.st_mode))
 		ok = false;
 	else if (filemode && ((st.st_mode & S_IXUSR) != 0) !=
 	    (mode == TREE_MODE_EXEC))
 		ok = false;
 	else
-		ok = worktree_file_matches(fd, base, &st, sha, path);
+		ok = worktree_file_matches(fd, base, &st, sha, path, soft);
 	close(fd);
 	return (ok);
+}
+
+/* Whether path is as the index has it, as worktree_matches_any says */
+bool
+worktree_matches(const char *path, unsigned mode, const uint8_t *sha,
+    uint32_t indexsize, bool filemode)
+{
+	return (worktree_matches_any(path, mode, sha, indexsize, filemode,
+	    false));
+}
+
+/*
+ * Whether path is as the index has it, though a file that is missing or
+ * cannot be read is a change, not fatal, as git has it once it has
+ * started to change the work tree
+ */
+bool
+worktree_matches_try(const char *path, unsigned mode, const uint8_t *sha,
+    uint32_t indexsize, bool filemode)
+{
+	return (worktree_matches_any(path, mode, sha, indexsize, filemode,
+	    true));
 }
 
 /* Look through the directory fd at path for an untracked file */
@@ -943,7 +1058,8 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 	int dirfd, fd;
 
 	if (worktree_open_dirs(path, replace ? WORKTREE_REPLACE :
-	    WORKTREE_CREATE, &dirfd, &base, &blocked) != WORKTREE_PRESENT) {
+	    WORKTREE_CREATE, false, &dirfd, &base, &blocked) !=
+	    WORKTREE_PRESENT) {
 		fprintf(stderr, "fatal: unable to create %s: a leading path is "
 		    "not a directory\n", common_quote_path(path));
 		exit(128);

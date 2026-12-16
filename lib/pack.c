@@ -33,6 +33,7 @@
 #include <sys/tree.h>
 #include <sys/mman.h>
 #include <dirent.h>
+#include <pthread.h>
 #include <string.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -1138,9 +1139,24 @@ struct dcache_entry {
 	TAILQ_ENTRY(dcache_entry)	 lru;
 };
 
+/* The delta cache, shared by all threads: hold dcache_lock to use it */
 static struct dcache_entry *dcache[DCACHE_BUCKETS];
-static TAILQ_HEAD(dcache_lru_head, dcache_entry) dcache_lru = TAILQ_HEAD_INITIALIZER(dcache_lru);
+static TAILQ_HEAD(dcache_lru_head, dcache_entry) dcache_lru =
+    TAILQ_HEAD_INITIALIZER(dcache_lru);
 static unsigned long dcache_bytes;
+static pthread_mutex_t dcache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+pack_dcache_lock(void)
+{
+	pthread_mutex_lock(&dcache_lock);
+}
+
+static void
+pack_dcache_unlock(void)
+{
+	pthread_mutex_unlock(&dcache_lock);
+}
 
 static bool
 pack_dcache_same_pack(const struct dcache_pack *left,
@@ -1185,9 +1201,12 @@ pack_dcache_remove(struct dcache_entry **ep)
 	free(entry);
 }
 
-/* On a hit, obj gets a copy of the cached object, for the caller to free */
+/*
+ * On a hit, obj gets a copy of the cached object, for the caller to free.
+ * Hold dcache_lock.
+ */
 static bool
-pack_dcache_get(const struct dcache_pack *pack, unsigned long offset,
+pack_dcache_get_locked(const struct dcache_pack *pack, unsigned long offset,
     struct decompressed_object *obj)
 {
 	struct dcache_entry **ep, *entry;
@@ -1209,9 +1228,22 @@ pack_dcache_get(const struct dcache_pack *pack, unsigned long offset,
 	return (true);
 }
 
-/* Caches a copy of obj */
+/* pack_dcache_get_locked, taking the lock */
+static bool
+pack_dcache_get(const struct dcache_pack *pack, unsigned long offset,
+    struct decompressed_object *obj)
+{
+	bool hit;
+
+	pack_dcache_lock();
+	hit = pack_dcache_get_locked(pack, offset, obj);
+	pack_dcache_unlock();
+	return (hit);
+}
+
+/* Caches a copy of obj. Hold dcache_lock */
 static void
-pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
+pack_dcache_put_locked(const struct dcache_pack *pack, unsigned long offset,
     const struct decompressed_object *obj)
 {
 	struct dcache_entry **ep, *entry;
@@ -1243,6 +1275,16 @@ pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
 	dcache[bucket] = entry;
 	TAILQ_INSERT_HEAD(&dcache_lru, entry, lru);
 	dcache_bytes += entry->size;
+}
+
+/* pack_dcache_put_locked, taking the lock */
+static void
+pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
+    const struct decompressed_object *obj)
+{
+	pack_dcache_lock();
+	pack_dcache_put_locked(pack, offset, obj);
+	pack_dcache_unlock();
 }
 
 /*
@@ -1365,15 +1407,80 @@ struct pack_cache {
 	struct pack_map	*map;		/* Its own allocation: never moves */
 };
 
-static struct pack_cache *pack_cache;
-static int pack_cache_count;
-static char pack_cache_dir[PATH_MAX];
+/*
+ * The cached packs, for one pack directory. Threads read it holding
+ * pack_list_rwlock to read, a scan changes it holding it to write. Each
+ * pack is its own allocation, so a pointer to one stays good after the
+ * lock is let go, until the repository changes.
+ */
+struct pack_list {
+	char			 dir[PATH_MAX];
+	int			 count;
+	struct pack_cache	*pc[];
+};
+
+static struct pack_list *pack_list;
+static pthread_rwlock_t pack_list_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+
+/* Start reading the list, NULL before the first scan */
+static struct pack_list *
+pack_list_read(void)
+{
+	pthread_rwlock_rdlock(&pack_list_rwlock);
+	return (pack_list);
+}
+
+static void
+pack_list_read_done(void)
+{
+	pthread_rwlock_unlock(&pack_list_rwlock);
+}
+
+/* Become the only one reading or changing the list */
+static void
+pack_list_write(void)
+{
+	pthread_rwlock_wrlock(&pack_list_rwlock);
+}
+
+static void
+pack_list_write_done(void)
+{
+	pthread_rwlock_unlock(&pack_list_rwlock);
+}
+
+/* A new list for dir: old's packs and room for more. Free nothing */
+static struct pack_list *
+pack_list_new(const char *dir, const struct pack_list *old, int room)
+{
+	struct pack_list *list;
+	int count = old != NULL ? old->count : 0;
+
+	list = malloc(sizeof(*list) + sizeof(list->pc[0]) * (count + room));
+	if (list == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	strlcpy(list->dir, dir, sizeof(list->dir));
+	list->count = count;
+	if (count > 0)
+		memcpy(list->pc, old->pc, sizeof(list->pc[0]) * count);
+	return (list);
+}
+
+/* Put list in place of the old one, its packs kept. Hold pack_list_write */
+static void
+pack_list_publish(struct pack_list *list)
+{
+	free(pack_list);
+	pack_list = list;
+}
 
 static bool
-pack_cache_has(const char *idxpath)
+pack_cache_has(const struct pack_list *list, const char *idxpath)
 {
-	for (int i = 0; i < pack_cache_count; i++)
-		if (strcmp(pack_cache[i].idxpath, idxpath) == 0)
+	for (int i = 0; list != NULL && i < list->count; i++)
+		if (strcmp(list->pc[i]->idxpath, idxpath) == 0)
 			return (true);
 	return (false);
 }
@@ -1434,67 +1541,98 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 	return (true);
 }
 
+/*
+ * Close every pack and drop every list. Hold pack_list_write. Only when
+ * the repository changes, with no other thread reading packs.
+ */
 static void
 pack_cache_flush(void)
 {
-	for (int i = 0; i < pack_cache_count; i++) {
-		munmap(pack_cache[i].idxmap, pack_cache[i].idxsize);
-		pack_map_close(pack_cache[i].map);
-		free(pack_cache[i].map);
+	struct pack_list *list = pack_list;
+
+	if (list == NULL)
+		return;
+	for (int i = 0; i < list->count; i++) {
+		munmap(list->pc[i]->idxmap, list->pc[i]->idxsize);
+		pack_map_close(list->pc[i]->map);
+		free(list->pc[i]->map);
+		free(list->pc[i]);
 	}
-	free(pack_cache);
-	pack_cache = NULL;
-	pack_cache_count = 0;
+	free(list);
+	pack_list = NULL;
 }
 
-/* Drops the cache if dotgitpath now names a different repository */
+/* Starts over with no packs if dotgitpath now names another repository */
 static void
 pack_cache_check_repo(void)
 {
 	char packdir[PATH_MAX];
+	struct pack_list *list;
+	bool same;
 
 	snprintf(packdir, sizeof(packdir), "%s/objects/pack", dotgitpath);
-	if (strcmp(packdir, pack_cache_dir) != 0) {
+	list = pack_list_read();
+	same = list != NULL && strcmp(list->dir, packdir) == 0;
+	pack_list_read_done();
+	if (same)
+		return;
+	pack_list_write();
+	list = pack_list;
+	if (list == NULL || strcmp(list->dir, packdir) != 0) {
 		pack_cache_flush();
-		strlcpy(pack_cache_dir, packdir, sizeof(pack_cache_dir));
+		pack_list_publish(pack_list_new(packdir, NULL, 0));
 	}
+	pack_list_write_done();
 }
 
 /* Adds the packs in objects/pack that are not cached yet */
 static void
 pack_cache_scan(void)
 {
-	char packdir[PATH_MAX], idxpath[PATH_MAX];
-	struct pack_cache pc, *grown;
+	char idxpath[PATH_MAX];
+	struct pack_cache pc, **found = NULL, **grown;
+	struct pack_list *old, *list;
 	struct dirent *dir;
 	char *file_ext;
 	DIR *dirp;
+	int nfound = 0;
 
 	pack_cache_check_repo();
-	strlcpy(packdir, pack_cache_dir, sizeof(packdir));
-
-	dirp = opendir(packdir);
-	if (dirp == NULL)
+	pack_list_write();
+	old = pack_list;
+	dirp = opendir(old->dir);
+	if (dirp == NULL) {
+		pack_list_write_done();
 		return;
+	}
 	while ((dir = readdir(dirp)) != NULL) {
 		file_ext = strrchr(dir->d_name, '.');
 		if (!file_ext || strcmp(file_ext, ".idx"))
 			continue;
-		if (snprintf(idxpath, sizeof(idxpath), "%s/%s", packdir,
+		if (snprintf(idxpath, sizeof(idxpath), "%s/%s", old->dir,
 		    dir->d_name) >= (int)sizeof(idxpath))
 			continue;
-		if (pack_cache_has(idxpath) || !pack_cache_open(idxpath, &pc))
+		if (pack_cache_has(old, idxpath) ||
+		    !pack_cache_open(idxpath, &pc))
 			continue;
-
-		grown = realloc(pack_cache, sizeof(*pack_cache) * (pack_cache_count + 1));
-		if (grown == NULL) {
+		grown = realloc(found, sizeof(*found) * (nfound + 1));
+		if (grown == NULL ||
+		    (grown[nfound] = malloc(sizeof(pc))) == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		pack_cache = grown;
-		pack_cache[pack_cache_count++] = pc;
+		found = grown;
+		*found[nfound++] = pc;
 	}
 	closedir(dirp);
+	if (nfound > 0) {
+		list = pack_list_new(old->dir, old, nfound);
+		memcpy(list->pc + list->count, found, sizeof(*found) * nfound);
+		list->count += nfound;
+		pack_list_publish(list);
+	}
+	free(found);
+	pack_list_write_done();
 }
 
 /* An offset must fall between the 12-byte header and the 20-byte trailer */
@@ -1526,18 +1664,21 @@ pack_cache_ref_lookup(const unsigned char *sha, void *arg)
 static off_t
 pack_cache_find(const uint8_t *sha_bin, struct pack_cache **found)
 {
-	off_t offset;
+	struct pack_list *list;
+	off_t offset = -1;
 
-	for (int i = 0; i < pack_cache_count; i++) {
+	list = pack_list_read();
+	for (int i = 0; list != NULL && i < list->count; i++) {
 		offset = pack_find_sha_offset((unsigned char *)sha_bin,
-		    pack_cache[i].idxmap, pack_cache[i].idxsize);
+		    list->pc[i]->idxmap, list->pc[i]->idxsize);
 		if (offset != -1) {
-			pack_cache_check_offset(&pack_cache[i], offset);
-			*found = &pack_cache[i];
-			return (offset);
+			pack_cache_check_offset(list->pc[i], offset);
+			*found = list->pc[i];
+			break;
 		}
 	}
-	return (-1);
+	pack_list_read_done();
+	return (offset);
 }
 
 /* Pass each packed object whose name starts with hex (len >= 2) to cb */
@@ -1545,20 +1686,33 @@ void
 pack_find_prefix(const char *hex, size_t len,
     void (*cb)(const unsigned char *, void *), void *arg)
 {
+	struct pack_cache **packs;
+	struct pack_list *list;
 	const unsigned char *names;
 	struct fan *fans;
 	size_t lo, hi, nobjects;
 	unsigned int first;
+	int npacks;
 
 	if (len < 2 || sscanf(hex, "%2x", &first) != 1 || first > 0xff)
 		return;
 	pack_cache_scan();
-	for (int i = 0; i < pack_cache_count; i++) {
+	/* cb may look objects up: do not read the list while it runs */
+	list = pack_list_read();
+	npacks = list->count;
+	packs = malloc(sizeof(*packs) * (npacks + 1));
+	if (packs == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	memcpy(packs, list->pc, sizeof(*packs) * npacks);
+	pack_list_read_done();
+	for (int i = 0; i < npacks; i++) {
 		/* pack_cache_open checked the size, check the header */
-		if (memcmp(pack_cache[i].idxmap, "\377tOc\0\0\0\2", 8) != 0)
+		if (memcmp(packs[i]->idxmap, "\377tOc\0\0\0\2", 8) != 0)
 			continue;
-		fans = (struct fan *)(pack_cache[i].idxmap + 8);
-		names = pack_cache[i].idxmap + 8 + sizeof(struct fan);
+		fans = (struct fan *)(packs[i]->idxmap + 8);
+		names = packs[i]->idxmap + 8 + sizeof(struct fan);
 		nobjects = ntohl(fans->count[255]);
 		/* The fan-out gives the names starting with that first byte */
 		lo = first == 0 ? 0 : ntohl(fans->count[first - 1]);
@@ -1569,18 +1723,22 @@ pack_find_prefix(const char *hex, size_t len,
 			if (common_sha_has_prefix(names + j * HASH_BIN_SIZE, hex, len))
 				cb(names + j * HASH_BIN_SIZE, arg);
 	}
+	free(packs);
 }
 
 /* Number of objects in the repository's packs, as git counts for abbrev */
 unsigned long
 pack_count_objects(void)
 {
+	struct pack_list *list;
 	unsigned long count = 0;
 
 	pack_cache_scan();
-	for (int i = 0; i < pack_cache_count; i++)
+	list = pack_list_read();
+	for (int i = 0; i < list->count; i++)
 		count += ntohl(((struct fan *)
-		    (pack_cache[i].idxmap + 8))->count[255]);
+		    (list->pc[i]->idxmap + 8))->count[255]);
+	pack_list_read_done();
 	return (count);
 }
 
@@ -1874,8 +2032,13 @@ struct hmemo {
 	struct hmemo		*next;
 };
 
+/*
+ * The headers read so far, shared by all threads. hmemo_lock is held only
+ * to find or add one: what is found is copied out, as a flush may free it.
+ */
 static struct hmemo *hmemo[HMEMO_BUCKETS];
 static size_t hmemo_count;
+static pthread_mutex_t hmemo_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static unsigned
 pack_hmemo_hash(const struct dcache_pack *pack, unsigned long offset)
@@ -1911,47 +2074,60 @@ pack_hmemo_flush(void)
 	hmemo_count = 0;
 }
 
-/* Reads, checks and remembers the header at offset */
-static struct hmemo *
-pack_hmemo_read(const struct pack_map *pm, unsigned long offset)
+/* Reads, checks and remembers the header at offset, copied to out */
+static void
+pack_hmemo_read(const struct pack_map *pm, unsigned long offset,
+    struct hmemo *out)
 {
 	struct hmemo *memo;
 	unsigned long used, ofshdr = 0, pos = offset;
 	unsigned bucket;
 
-	if ((memo = pack_hmemo_find(&pm->id, offset)) != NULL)
-		return (memo);
+	pthread_mutex_lock(&hmemo_lock);
+	memo = pack_hmemo_find(&pm->id, offset);
+	if (memo != NULL)
+		*out = *memo;
+	pthread_mutex_unlock(&hmemo_lock);
+	if (memo != NULL)
+		return;
 
-	if (hmemo_count >= HMEMO_LIMIT)
-		pack_hmemo_flush();
+	/* Read without the lock: the pack's map is only read */
+	if (!pack_map_need(pm, offset + 1))
+		pack_corrupt("bad delta base offset");
+	used = pack_read_type_size(pm, &pos, &out->type, &out->size, NULL,
+	    NULL);
+	out->base = 0;
+	if (out->type == OBJ_OFS_DELTA)
+		out->base = pack_read_ofs_base(pm, &pos, offset, &ofshdr, NULL,
+		    NULL);
+	else if (out->type == OBJ_REF_DELTA) {
+		/* Kept as a SHA: index-pack learns more SHAs as it goes */
+		pack_read_ref_base(pm, &pos, out->refsha, NULL, NULL);
+		ofshdr = HASH_BIN_SIZE;
+	}
+	out->data = offset + used + ofshdr;
+	out->offset = offset;
+	out->pack = pm->id;
+
 	memo = malloc(sizeof(*memo));
 	if (memo == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
-
-	if (!pack_map_need(pm, offset + 1))
-		pack_corrupt("bad delta base offset");
-	used = pack_read_type_size(pm, &pos, &memo->type, &memo->size, NULL,
-	    NULL);
-	memo->base = 0;
-	if (memo->type == OBJ_OFS_DELTA)
-		memo->base = pack_read_ofs_base(pm, &pos, offset, &ofshdr, NULL,
-		    NULL);
-	else if (memo->type == OBJ_REF_DELTA) {
-		/* Kept as a SHA: index-pack learns more SHAs as it goes */
-		pack_read_ref_base(pm, &pos, memo->refsha, NULL, NULL);
-		ofshdr = HASH_BIN_SIZE;
+	*memo = *out;
+	pthread_mutex_lock(&hmemo_lock);
+	/* Another thread may have added it meanwhile */
+	if (pack_hmemo_find(&pm->id, offset) != NULL)
+		free(memo);
+	else {
+		if (hmemo_count >= HMEMO_LIMIT)
+			pack_hmemo_flush();
+		bucket = pack_hmemo_hash(&pm->id, offset);
+		memo->next = hmemo[bucket];
+		hmemo[bucket] = memo;
+		hmemo_count++;
 	}
-	memo->data = offset + used + ofshdr;
-	memo->offset = offset;
-
-	bucket = pack_hmemo_hash(&pm->id, offset);
-	memo->pack = pm->id;
-	memo->next = hmemo[bucket];
-	hmemo[bucket] = memo;
-	hmemo_count++;
-	return (memo);
+	pthread_mutex_unlock(&hmemo_lock);
 }
 
 /*
@@ -1966,7 +2142,7 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
     struct objectinfo *objectinfo)
 {
 	unsigned long *offsets = NULL, *sizes = NULL, *grown;
-	struct hmemo *memo;
+	struct hmemo memo;
 	int depth = 0, cap = 0;
 
 	for (;;) {
@@ -1986,21 +2162,21 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
 			continue;
 		}
 
-		memo = pack_hmemo_read(pm, base);
-		if (!pack_is_delta(memo->type)) {
-			objectinfo->ftype = memo->type;
-			objectinfo->ofsbase = memo->data;
-			objectinfo->basesize = memo->size;
+		pack_hmemo_read(pm, base, &memo);
+		if (!pack_is_delta(memo.type)) {
+			objectinfo->ftype = memo.type;
+			objectinfo->ofsbase = memo.data;
+			objectinfo->basesize = memo.size;
 			break;
 		}
 		if (depth >= PACK_MAX_DELTA_DEPTH)
 			pack_corrupt("delta chain too long");
-		offsets[depth] = memo->data;
-		sizes[depth] = memo->size;
+		offsets[depth] = memo.data;
+		sizes[depth] = memo.size;
 		depth++;
-		if (memo->type == OBJ_OFS_DELTA)
-			base = memo->base;
-		else if (!pack_ref_base(memo->refsha, lookup, larg, &base,
+		if (memo.type == OBJ_OFS_DELTA)
+			base = memo.base;
+		else if (!pack_ref_base(memo.refsha, lookup, larg, &base,
 		    objectinfo)) {
 			free(offsets);
 			free(sizes);

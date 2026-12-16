@@ -78,6 +78,7 @@ struct twoway {
 	struct timespec		 index_time;	/* When the index was written */
 	bool			 index_time_known;
 	bool			 sparse;	/* Changes a sparse path */
+	size_t			 unseen;	/* Paths not looked at */
 	struct twoway_list	 overwrite;	/* Staged changes */
 	struct twoway_list	 dirty;		/* Changes in the work tree */
 	struct twoway_list	 dirs;		/* Directories with untracked */

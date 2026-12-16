@@ -37,7 +37,8 @@
 enum worktree_state {
 	WORKTREE_MISSING,	/* Nothing is there */
 	WORKTREE_PRESENT,	/* Something is, its stat filled in */
-	WORKTREE_BLOCKED	/* A leading part is not a real directory */
+	WORKTREE_BLOCKED,	/* A leading part is not a real directory */
+	WORKTREE_ERROR		/* Not looked at, errno says why: soft only */
 };
 
 typedef bool	worktree_tracked(const char *path, void *arg);
@@ -53,11 +54,18 @@ struct worktree_file {
 const char		*worktree_root(void);
 enum worktree_state	 worktree_lstat(const char *path, struct stat *st,
 			    size_t *blocked);
+enum worktree_state	 worktree_lstat_soft(const char *path, struct stat *st,
+			    size_t *blocked);
+bool			 worktree_lstat_try(const char *path, struct stat *st);
+void			 worktree_forget(void);
 enum worktree_state	 worktree_read(const char *path, size_t limit,
 			    const uint8_t *indexsha, struct worktree_file *wf);
 enum worktree_state	 worktree_read_raw(const char *path, size_t limit,
 			    struct worktree_file *wf);
 bool			 worktree_matches(const char *path, unsigned mode,
+			    const uint8_t *sha, uint32_t indexsize,
+			    bool filemode);
+bool			 worktree_matches_try(const char *path, unsigned mode,
 			    const uint8_t *sha, uint32_t indexsize,
 			    bool filemode);
 bool			 worktree_has_untracked(const char *path,

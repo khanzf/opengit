@@ -146,6 +146,23 @@ twoway_tracked(const char *path, void *arg)
 	return (index_find(&tw->index, path) != NULL);
 }
 
+/*
+ * Say path could not be looked at, errno saying why, as git does at once,
+ * and fail the check
+ */
+static void
+twoway_unseen(struct twoway *tw, const char *path)
+{
+	char *quoted;
+	int saved = errno;
+
+	quoted = common_quote_path(path);
+	fprintf(stderr, "error: cannot stat '%s': %s\n", quoted,
+	    strerror(saved));
+	free(quoted);
+	tw->unseen++;
+}
+
 /* Nothing untracked may be where the move puts path */
 static void
 twoway_check_absent(struct twoway *tw, const char *path)
@@ -154,7 +171,10 @@ twoway_check_absent(struct twoway *tw, const char *path)
 	struct stat st;
 	size_t blocked;
 
-	switch (worktree_lstat(path, &st, &blocked)) {
+	switch (worktree_lstat_soft(path, &st, &blocked)) {
+	case WORKTREE_ERROR:
+		twoway_unseen(tw, path);
+		break;
 	case WORKTREE_MISSING:
 		break;
 	case WORKTREE_BLOCKED:
@@ -180,10 +200,14 @@ twoway_check_absent(struct twoway *tw, const char *path)
 static void
 twoway_check_deleted(struct twoway *tw, const char *path)
 {
+	enum worktree_state state;
 	struct stat st;
 	size_t blocked;
 
-	if (worktree_lstat(path, &st, &blocked) != WORKTREE_PRESENT)
+	state = worktree_lstat_soft(path, &st, &blocked);
+	if (state == WORKTREE_ERROR)
+		twoway_unseen(tw, path);
+	if (state != WORKTREE_PRESENT)
 		return;
 	if (!S_ISDIR(st.st_mode))
 		twoway_list_add(&tw->removed, path, strlen(path));
@@ -232,25 +256,42 @@ twoway_index_is(const struct dircleaf *leaf, bool has, unsigned mode,
 	    memcmp(leaf->sha, sha, HASH_BIN_SIZE) == 0);
 }
 
+/* What twoway_compare found */
+enum twoway_found {
+	TWOWAY_SAME,			/* As the index has it, or missing */
+	TWOWAY_CHANGED,			/* Changed, or could not be read */
+	TWOWAY_UNSEEN			/* Not looked at, errno says why */
+};
+
 /*
  * Whether the file at path is what the index entry leaf has. Its stat data
  * says so without reading it, as in git, unless the file changed in the
- * second the index was written.
+ * second the index was written. A missing file is the same, as git lets
+ * the move put it back.
  */
-static bool
-twoway_unchanged(const struct twoway *tw, const struct dircleaf *leaf,
+static enum twoway_found
+twoway_compare(const struct twoway *tw, const struct dircleaf *leaf,
     const char *path)
 {
 	struct stat st;
 	size_t blocked;
 
+	switch (worktree_lstat_soft(path, &st, &blocked)) {
+	case WORKTREE_ERROR:
+		return (TWOWAY_UNSEEN);
+	case WORKTREE_MISSING:
+		return (TWOWAY_SAME);
+	case WORKTREE_BLOCKED:
+		return (TWOWAY_CHANGED);
+	case WORKTREE_PRESENT:
+		break;
+	}
 	if (tw->index_time_known && leaf->mode != TREE_MODE_GITLINK &&
-	    worktree_lstat(path, &st, &blocked) == WORKTREE_PRESENT &&
 	    index_stat_match(leaf, &st, tw->filemode) &&
 	    leaf->mtime_sec < (uint32_t)tw->index_time.tv_sec)
-		return (true);
-	return (worktree_matches(path, twoway_index_mode(leaf), leaf->sha,
-	    leaf->size, tw->filemode));
+		return (TWOWAY_SAME);
+	return (worktree_matches_try(path, twoway_index_mode(leaf), leaf->sha,
+	    leaf->size, tw->filemode) ? TWOWAY_SAME : TWOWAY_CHANGED);
 }
 
 /* Check one path the move changes and decide what to do with it */
@@ -270,12 +311,17 @@ twoway_check_change(struct twoway *tw, struct twoway_change *change)
 		struct stat st;
 		size_t blocked;
 
-		if (worktree_lstat(change->path, &st,
-		    &blocked) == WORKTREE_PRESENT)
+		switch (worktree_lstat_soft(change->path, &st, &blocked)) {
+		case WORKTREE_PRESENT:
 			twoway_list_add(&tw->dirty, change->path,
 			    strlen(change->path));
-		else
+			break;
+		case WORKTREE_ERROR:
+			twoway_unseen(tw, change->path);
+			break;
+		default:
 			tw->sparse = true;
+		}
 		return;
 	}
 	if (leaf == NULL) {
@@ -291,9 +337,21 @@ twoway_check_change(struct twoway *tw, struct twoway_change *change)
 		}
 	} else if (twoway_index_is(leaf, change->has_old, change->oldmode,
 	    change->oldsha)) {
-		if (!twoway_unchanged(tw, leaf, change->path))
+		switch (twoway_compare(tw, leaf, change->path)) {
+		case TWOWAY_SAME:
+			break;
+		case TWOWAY_UNSEEN:
+			/* git lists one it writes over as changed */
+			if (!change->has_new) {
+				twoway_unseen(tw, change->path);
+				break;
+			}
+			/* FALLTHROUGH */
+		case TWOWAY_CHANGED:
 			twoway_list_add(&tw->dirty, change->path,
 			    strlen(change->path));
+			break;
+		}
 		change->action = change->has_new ? TWOWAY_WRITE : TWOWAY_REMOVE;
 	} else if (!twoway_index_is(leaf, change->has_new, change->newmode,
 	    change->newsha))
@@ -370,7 +428,8 @@ twoway_check(struct twoway *tw, const char *head, const char *sha,
 	    tw->dirs.n == 0 && tw->untracked.n == 0 && tw->removed.n == 0;
 	if (!ok)
 		fprintf(stderr, "Aborting\n");
-	return (ok);
+	/* What could not be looked at was said already, as git does */
+	return (ok && tw->unseen == 0);
 }
 
 static int
