@@ -187,6 +187,8 @@ diffstat_plain(const char *path)
 /*
  * A rename's name: what the paths share shown once, as in
  * "dir/{old => new}/file", unless one must be quoted
+ * Pretty much a clone of git's pprint_rename() in diff.c:
+ * https://github.com/git/git/blob/master/diff.c
  */
 static char *
 diffstat_rename_name(const char *from, const char *to)
@@ -261,10 +263,15 @@ diffstat_count(struct diffstat_file *file, struct diff_result *res)
 	char *olddata = NULL, *newdata = NULL;
 	size_t oldsize = 0, newsize = 0;
 
-	/* A rename or a mode change alone changes no line */
+	/* A rename or a mode change alone changes nothing: Bin if binary */
 	if (file->oldpath != NULL && file->newpath != NULL &&
-	    memcmp(file->oldsha, file->newsha, HASH_BIN_SIZE) == 0)
+	    memcmp(file->oldsha, file->newsha, HASH_BIN_SIZE) == 0) {
+		newdata = diffstat_load(file->newsha, file->newmode, &newsize);
+		file->binary = newsize > DIFFSTAT_BIG_FILE ||
+		    diff_is_binary(newdata, newsize);
+		free(newdata);
 		return;
+	}
 	if (file->oldpath != NULL)
 		olddata = diffstat_load(file->oldsha, file->oldmode,
 		    &oldsize);
@@ -321,7 +328,11 @@ diffstat_columns(void)
 	return (DIFFSTAT_COLUMNS);
 }
 
-/* Scale part of a change to the graph, 1 at least if part is not 0 */
+/*
+ * Scale part of a change to the graph, 1 at least if part is not 0
+ * Inspired by GNU git, scale_linear() in diff.c:
+ * https://github.com/git/git/blob/master/diff.c
+ */
 static uintmax_t
 diffstat_scale(uintmax_t part, int graph, uintmax_t most)
 {
@@ -383,7 +394,11 @@ diffstat_line(const struct diffstat_file *file, int namewidth,
 	putchar('\n');
 }
 
-/* Print the stat lines and the total, as git's --stat */
+/*
+ * Print the stat lines and the total, as git's --stat
+ * Inspired by GNU git, show_stats() in diff.c:
+ * https://github.com/git/git/blob/master/diff.c
+ */
 static void
 diffstat_print_stat(const struct diffstat *ds)
 {
