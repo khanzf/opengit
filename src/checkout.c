@@ -411,20 +411,30 @@ checkout_write(struct indextree *index, const bool *selected,
 	}
 }
 
-/* Refresh the stat data of the other entries whose content is unchanged */
+/*
+ * Refresh the stat data of the other entries whose content is unchanged.
+ * Unless NULL, stale gets the entries the work tree may differ from: those
+ * found changed, and those not refreshed, intent-to-add and submodules.
+ */
 static void
 checkout_refresh(struct indextree *index, const bool *selected,
-    const struct timespec *index_time, bool filemode)
+    const struct timespec *index_time, bool filemode, bool *stale)
 {
 	struct dircleaf *leaf;
 
 	for (int i = 0; i < index->entries; i++) {
 		leaf = &index->dircleaf[i];
 		if (selected[i] || INDEX_STAGE(leaf) != 0 ||
-		    checkout_skipped(leaf) || checkout_intent(leaf) ||
-		    leaf->mode == TREE_MODE_GITLINK)
+		    checkout_skipped(leaf))
 			continue;
-		checkout_up_to_date(leaf, index_time, filemode, true);
+		if (checkout_intent(leaf) || leaf->mode == TREE_MODE_GITLINK) {
+			if (stale != NULL)
+				stale[i] = true;
+			continue;
+		}
+		if (!checkout_up_to_date(leaf, index_time, filemode, true) &&
+		    stale != NULL)
+			stale[i] = true;
 	}
 }
 
@@ -502,7 +512,7 @@ checkout_paths(const struct checkout_args *args)
 	    selected);
 	if (ret == 0) {
 		checkout_write(&index, selected, itime, filemode, &nupdated);
-		checkout_refresh(&index, selected, itime, filemode);
+		checkout_refresh(&index, selected, itime, filemode, NULL);
 		index_commit(&index, lockfd);
 		if (!args->dashdash)
 			fprintf(stderr, "Updated %d path%s from the index\n",
@@ -728,11 +738,12 @@ checkout_print_status(char status, const char *path)
 /*
  * List how the index and work tree differ from the commit sha, as git does
  * after a switch: "M", "A", "D" or "T", a tab and the path from the top.
- * The index has no unmerged paths.
+ * The index has no unmerged paths. Only the entries stale marks are looked
+ * at in the work tree, all of them if stale is NULL.
  */
 static void
 checkout_show_changes(const char *sha, const struct indextree *index,
-    const struct timespec *index_time, bool filemode)
+    const struct timespec *index_time, bool filemode, const bool *stale)
 {
 	struct checkout_items items = { 0 };
 	struct checkout_item *item;
@@ -762,7 +773,8 @@ checkout_show_changes(const char *sha, const struct indextree *index,
 			continue;
 		}
 		next++;
-		status = checkout_worktree_status(leaf, index_time, filemode);
+		status = stale != NULL && !stale[leaf - index->dircleaf] ? 0 :
+		    checkout_worktree_status(leaf, index_time, filemode);
 		if (cmp > 0) {
 			/* Added, unless the work tree no longer has it */
 			if (status != 'D')
@@ -958,7 +970,7 @@ checkout_report(void)
 		return (1);
 	itime = checkout_index_time(&index_time);
 	index_load(&index);
-	checkout_show_changes(head.sha, &index, itime, filemode);
+	checkout_show_changes(head.sha, &index, itime, filemode, NULL);
 	index_free(&index);
 	if (head.on_branch && strncmp(head.ref, "refs/heads/", 11) == 0)
 		checkout_tracking(head.ref + 11);
@@ -1035,7 +1047,7 @@ checkout_switch(const struct checkout_args *args)
 	const char *branch = NULL;
 	struct dircleaf *leaf;
 	struct progress *meter;
-	bool *written, filemode;
+	bool *written, *stale, filemode;
 	int lockfd;
 
 	/* "HEAD" stays where it is, as no revision at all does */
@@ -1096,7 +1108,8 @@ checkout_switch(const struct checkout_args *args)
 
 	/* What was just written has fresh stat data, the rest is refreshed */
 	written = calloc(tw.index.entries + 1, sizeof(*written));
-	if (written == NULL) {
+	stale = calloc(tw.index.entries + 1, sizeof(*stale));
+	if (written == NULL || stale == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		exit(ENOMEM);
 	}
@@ -1104,17 +1117,20 @@ checkout_switch(const struct checkout_args *args)
 		if (tw.change[i].action == TWOWAY_WRITE &&
 		    (leaf = index_find(&tw.index, tw.change[i].path)) != NULL)
 			written[leaf - tw.index.dircleaf] = true;
-	checkout_refresh(&tw.index, written, itime, filemode);
+	checkout_refresh(&tw.index, written, itime, filemode, stale);
 	free(written);
 	index_commit(&tw.index, lockfd);
 
 	if (!checkout_update_head(&old, branch, sha)) {
+		free(stale);
 		twoway_free(&tw);
 		return (128);
 	}
 	checkout_print_switch(&old, branch, sha, args->name);
 	itime = checkout_index_time(&index_time);
-	checkout_show_changes(sha, &tw.index, itime, filemode);
+	/* As git does, what the switch wrote or refreshed is not looked at */
+	checkout_show_changes(sha, &tw.index, itime, filemode, stale);
+	free(stale);
 	twoway_free(&tw);
 	if (branch != NULL)
 		checkout_tracking(branch + 11);
