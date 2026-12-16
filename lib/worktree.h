@@ -63,9 +63,10 @@ bool			 worktree_matches(const char *path, unsigned mode,
 bool			 worktree_has_untracked(const char *path,
 			    worktree_tracked *tracked, void *arg);
 void			 worktree_remove(const char *path, unsigned mode);
+void			 worktree_remove_done(void);
 void			 worktree_write(const char *path, unsigned mode,
-			    const uint8_t *sha);
+			    const uint8_t *sha, struct stat *written);
 void			 worktree_checkout(const char *path, unsigned mode,
-			    const uint8_t *sha);
+			    const uint8_t *sha, struct stat *written);
 
 #endif

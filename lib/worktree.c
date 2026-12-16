@@ -29,6 +29,8 @@
 /*
  * Look at the work tree. Paths come from trees and the index so no
  * symlink is followed anywhere in them: each directory is opened in turn.
+ * Those leading to the last path stay open for the next, as git keeps the
+ * directories it last checked.
  */
 
 #include <sys/types.h>
@@ -58,6 +60,27 @@
 
 /* A directory this deep is not removed */
 #define WORKTREE_MAX_DEPTH	1024
+
+/* Directories kept open this deep, those below are opened each time */
+#define WORKTREE_KEEP_DEPTH	32
+
+/*
+ * The directories leading to the last path looked at: fd[0] is the root,
+ * fd[i] the one the first len[i] bytes of prefix name. Each was opened by
+ * worktree_open_dirs as a real directory, none through a symlink. A path
+ * looked at closes those it does not lead through, so what is removed in
+ * the work tree is never one of them.
+ */
+static struct {
+	char	root[PATH_MAX];
+	char	prefix[PATH_MAX];
+	size_t	len[WORKTREE_KEEP_DEPTH + 1];
+	int	fd[WORKTREE_KEEP_DEPTH + 1];
+	int	depth;			/* Deepest kept, -1 for none */
+} worktree_kept = { .depth = -1 };
+
+/* The directory whose emptied parts worktree_remove has yet to remove */
+static char worktree_pending[PATH_MAX];
 
 /* How worktree_open_dirs treats the directories leading to a path */
 enum worktree_how {
@@ -92,10 +115,52 @@ worktree_fail(const char *path)
 	exit(128);
 }
 
+/* Close the kept directories deeper than depth */
+static void
+worktree_kept_trim(int depth)
+{
+	while (worktree_kept.depth > depth)
+		close(worktree_kept.fd[worktree_kept.depth--]);
+}
+
+/* Keep the root open, again if it is another work tree's */
+static void
+worktree_kept_root(void)
+{
+	const char *root = worktree_root();
+
+	if (worktree_kept.depth >= 0 && strcmp(worktree_kept.root, root) == 0)
+		return;
+	worktree_kept_trim(-1);
+	worktree_kept.fd[0] = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (worktree_kept.fd[0] == -1)
+		worktree_fail(root);
+	strlcpy(worktree_kept.root, root, sizeof(worktree_kept.root));
+	worktree_kept.len[0] = 0;
+	worktree_kept.depth = 0;
+}
+
+/* Keep next open as the directory the first len bytes of path name */
+static bool
+worktree_kept_push(const char *path, size_t len, int next)
+{
+	int depth = worktree_kept.depth;
+
+	if (depth >= WORKTREE_KEEP_DEPTH || len >= sizeof(worktree_kept.prefix))
+		return (false);
+	memcpy(worktree_kept.prefix + worktree_kept.len[depth],
+	    path + worktree_kept.len[depth], len - worktree_kept.len[depth]);
+	worktree_kept.len[depth + 1] = len;
+	worktree_kept.fd[depth + 1] = next;
+	worktree_kept.depth = depth + 1;
+	return (true);
+}
+
 /*
  * Open the directory path is in, one real directory at a time, and point
  * *base at its last part. *blocked is the length of a leading part that is
- * a file or a symlink. how says what to change on the way.
+ * a file or a symlink. how says what to change on the way. The directories
+ * kept from the last path are used as far as path leads through them.
  */
 static enum worktree_state
 worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
@@ -103,12 +168,22 @@ worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
 {
 	char part[PATH_MAX];
 	const char *p, *slash;
-	int fd, next;
+	size_t len;
+	bool kept = true;
+	int depth = 0, fd, next;
 
-	fd = open(worktree_root(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd == -1)
-		worktree_fail(worktree_root());
-	for (p = path; (slash = strchr(p, '/')) != NULL; p = slash + 1) {
+	worktree_kept_root();
+	for (p = path; depth < worktree_kept.depth &&
+	    (slash = strchr(p, '/')) != NULL; p = slash + 1) {
+		len = slash + 1 - path;
+		if (len != worktree_kept.len[depth + 1] ||
+		    memcmp(path, worktree_kept.prefix, len) != 0)
+			break;
+		depth++;
+	}
+	worktree_kept_trim(depth);
+	fd = worktree_kept.fd[depth];
+	for (; (slash = strchr(p, '/')) != NULL; p = slash + 1) {
 		if ((size_t)(slash - p) >= sizeof(part)) {
 			errno = ENAMETOOLONG;
 			worktree_fail(path);
@@ -137,7 +212,8 @@ worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
 			    O_NOFOLLOW | O_CLOEXEC);
 		}
 		if (next == -1) {
-			close(fd);
+			if (!kept)
+				close(fd);
 			if (errno == ENOENT)
 				return (WORKTREE_MISSING);
 			if (errno == ENOTDIR || errno == ELOOP ||
@@ -147,9 +223,15 @@ worktree_open_dirs(const char *path, enum worktree_how how, int *dirfd,
 			}
 			worktree_fail(path);
 		}
-		close(fd);
+		if (!kept)
+			close(fd);
+		else
+			kept = worktree_kept_push(path, slash + 1 - path, next);
 		fd = next;
 	}
+	/* The caller closes its own, as a kept one may be closed meanwhile */
+	if (kept && (fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) == -1)
+		worktree_fail(path);
 	*dirfd = fd;
 	*base = p;
 	return (WORKTREE_PRESENT);
@@ -632,27 +714,76 @@ worktree_has_untracked(const char *path, worktree_tracked *tracked, void *arg)
 	return (worktree_scan(sub, buf, strlen(buf), tracked, arg));
 }
 
-/* Remove the directories above path that are left empty, as git does */
+/*
+ * Remove the pending directory and those above it that are left empty,
+ * down to its first keep bytes
+ */
 static void
-worktree_prune(const char *path)
+worktree_prune(size_t keep)
 {
-	char dir[PATH_MAX];
 	const char *base;
 	char *slash;
 	size_t blocked;
 	int fd, ret;
 
-	strlcpy(dir, path, sizeof(dir));
-	while ((slash = strrchr(dir, '/')) != NULL) {
-		*slash = '\0';
-		if (worktree_open_parent(dir, &fd, &base, &blocked) !=
-		    WORKTREE_PRESENT)
+	while (strlen(worktree_pending) > keep) {
+		if (worktree_open_parent(worktree_pending, &fd, &base,
+		    &blocked) != WORKTREE_PRESENT)
 			break;
 		ret = unlinkat(fd, base, AT_REMOVEDIR);
 		close(fd);
 		if (ret != 0)
 			break;
+		slash = strrchr(worktree_pending, '/');
+		if (slash == NULL) {
+			worktree_pending[0] = '\0';
+			break;
+		}
+		*slash = '\0';
 	}
+}
+
+/*
+ * Note that the directory path is in may be left empty. As git does, try
+ * to remove one once the removals leave it: those of a directory come
+ * together, in the order of their paths.
+ */
+static void
+worktree_prune_later(const char *path)
+{
+	const char *slash;
+	size_t len, keep = 0;
+	bool pending_end, path_end;
+
+	slash = strrchr(path, '/');
+	len = slash != NULL ? (size_t)(slash - path) : 0;
+	/* Keep the directories the pending one and this one share */
+	for (size_t i = 0; i <= len; i++) {
+		pending_end = worktree_pending[i] == '\0' ||
+		    worktree_pending[i] == '/';
+		path_end = i == len || path[i] == '/';
+		if (pending_end && path_end)
+			keep = i;
+		if (worktree_pending[i] == '\0' || i == len ||
+		    path[i] != worktree_pending[i])
+			break;
+	}
+	worktree_prune(keep);
+	if (len >= sizeof(worktree_pending)) {
+		/* Too long to note: its directories stay */
+		worktree_pending[0] = '\0';
+		return;
+	}
+	memcpy(worktree_pending, path, len);
+	worktree_pending[len] = '\0';
+}
+
+/* Remove the directories the removals so far left empty */
+void
+worktree_remove_done(void)
+{
+	worktree_prune(0);
+	worktree_pending[0] = '\0';
 }
 
 /* Read attributes again once path, a .gitattributes, was written or removed */
@@ -666,7 +797,10 @@ worktree_attr_changed(const char *path)
 		attr_reset();
 }
 
-/* Remove what the index had at path with mode, and empty directories */
+/*
+ * Remove what the index had at path with mode. A directory it leaves empty
+ * is removed once the removals move on from it, or by worktree_remove_done.
+ */
 void
 worktree_remove(const char *path, unsigned mode)
 {
@@ -688,7 +822,7 @@ worktree_remove(const char *path, unsigned mode)
 		exit(128);
 	}
 	close(fd);
-	worktree_prune(path);
+	worktree_prune_later(path);
 	worktree_attr_changed(path);
 }
 
@@ -777,15 +911,28 @@ worktree_remove_tree(int dirfd, const char *name, const char *path,
 	}
 }
 
+/* Stat what was just made at base in dirfd */
+static void
+worktree_written(int dirfd, const char *base, struct stat *written,
+    const char *path)
+{
+	if (fstatat(dirfd, base, written, AT_SYMLINK_NOFOLLOW) != 0) {
+		fprintf(stderr, "fatal: unable to stat %s: %s\n",
+		    common_quote_path(path), strerror(errno));
+		exit(128);
+	}
+}
+
 /*
  * Put the blob sha at path with mode, as git checks out a file: remove
  * what is there, then create the new one. Never follow a symlink. With
  * replace, a file or symlink where a directory belongs, and a directory
- * with all in it where path belongs, are removed too.
+ * with all in it where path belongs, are removed too. Unless NULL, written
+ * gets the stat of what was made, as git takes it without looking again.
  */
 static void
 worktree_put(const char *path, unsigned mode, const uint8_t *sha,
-    bool replace)
+    bool replace, struct stat *written)
 {
 	char hex[HASH_SIZE + 1];
 	const char *base;
@@ -817,6 +964,8 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 	if (mode == TREE_MODE_GITLINK) {
 		if (mkdirat(dirfd, base, 0777) != 0)
 			worktree_fail(path);
+		if (written != NULL)
+			worktree_written(dirfd, base, written, path);
 		close(dirfd);
 		return;
 	}
@@ -863,6 +1012,8 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 			    "target has a NUL" : strerror(errno));
 			exit(128);
 		}
+		if (written != NULL)
+			worktree_written(dirfd, base, written, path);
 	} else {
 		fd = openat(dirfd, base, O_WRONLY | O_CREAT | O_EXCL |
 		    O_NOFOLLOW | O_CLOEXEC,
@@ -873,6 +1024,11 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 			exit(128);
 		}
 		worktree_write_all(fd, content, size, path);
+		if (written != NULL && fstat(fd, written) != 0) {
+			fprintf(stderr, "fatal: unable to stat %s: %s\n",
+			    common_quote_path(path), strerror(errno));
+			exit(128);
+		}
 		if (close(fd) != 0) {
 			fprintf(stderr, "fatal: unable to write %s: %s\n",
 			    common_quote_path(path), strerror(errno));
@@ -884,16 +1040,24 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 	worktree_attr_changed(path);
 }
 
-/* Write the blob at path, failing if something is in the way */
+/*
+ * Write the blob at path, failing if something is in the way. Unless NULL,
+ * written gets its stat.
+ */
 void
-worktree_write(const char *path, unsigned mode, const uint8_t *sha)
+worktree_write(const char *path, unsigned mode, const uint8_t *sha,
+    struct stat *written)
 {
-	worktree_put(path, mode, sha, false);
+	worktree_put(path, mode, sha, false, written);
 }
 
-/* Write the blob at path as git checkout does, replacing what is in the way */
+/*
+ * Write the blob at path as git checkout does, replacing what is in the
+ * way. Unless NULL, written gets its stat.
+ */
 void
-worktree_checkout(const char *path, unsigned mode, const uint8_t *sha)
+worktree_checkout(const char *path, unsigned mode, const uint8_t *sha,
+    struct stat *written)
 {
-	worktree_put(path, mode, sha, true);
+	worktree_put(path, mode, sha, true, written);
 }

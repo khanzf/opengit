@@ -392,7 +392,6 @@ checkout_write(struct indextree *index, const bool *selected,
 {
 	struct dircleaf *leaf;
 	struct stat st;
-	size_t blocked;
 
 	for (int i = 0; i < index->entries; i++) {
 		leaf = &index->dircleaf[i];
@@ -402,11 +401,9 @@ checkout_write(struct indextree *index, const bool *selected,
 		if (!checkout_intent(leaf) &&
 		    checkout_up_to_date(leaf, index_time, filemode, false))
 			continue;
-		worktree_checkout(leaf->name, leaf->mode, leaf->sha);
+		worktree_checkout(leaf->name, leaf->mode, leaf->sha, &st);
 		(*nupdated)++;
-		if (!checkout_intent(leaf) && leaf->mode != TREE_MODE_GITLINK &&
-		    worktree_lstat(leaf->name, &st, &blocked) ==
-		    WORKTREE_PRESENT)
+		if (!checkout_intent(leaf) && leaf->mode != TREE_MODE_GITLINK)
 			index_set_stat(leaf, &st);
 	}
 }

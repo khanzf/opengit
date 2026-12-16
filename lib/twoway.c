@@ -55,6 +55,16 @@
 /* Files given to a worker at a time: neighbors share directories */
 #define TWOWAY_CHUNK		64
 #define TWOWAY_MAX_WORKERS	16
+
+/* What a worker tells the parent of a file it wrote */
+struct twoway_report {
+	size_t		pos;		/* Its place in the todo list */
+	struct stat	st;
+};
+
+/* One fits in a pipe write, so reports from two workers never mix */
+_Static_assert(sizeof(struct twoway_report) <= PIPE_BUF,
+    "a report must be written atomically");
 /* Without checkout.workers: past this, files are written no faster */
 #define TWOWAY_DEFAULT_WORKERS	4
 
@@ -370,31 +380,25 @@ twoway_path_cmp(const void *first, const void *second)
 	    ((const struct dircleaf *)second)->name));
 }
 
-/* Fill in leaf for the file just written at change's path */
+/* Fill in leaf for the file just written at change's path, with stat st */
 static void
-twoway_index_entry(struct dircleaf *leaf, const struct twoway_change *change)
+twoway_index_entry(struct dircleaf *leaf, const struct twoway_change *change,
+    const struct stat *st)
 {
-	struct stat st;
-	size_t blocked;
-
 	memset(leaf, 0, sizeof(*leaf));
 	strlcpy(leaf->name, change->path, sizeof(leaf->name));
 	leaf->mode = change->newmode;
 	memcpy(leaf->sha, change->newsha, HASH_BIN_SIZE);
-	if (worktree_lstat(change->path, &st, &blocked) != WORKTREE_PRESENT) {
-		fprintf(stderr, "fatal: unable to stat %s\n",
-		    common_quote_path(change->path));
-		exit(128);
-	}
-	index_set_stat(leaf, &st);
+	index_set_stat(leaf, st);
 }
 
 /*
  * Turn the index into the new one: entries removed or written change, every
- * other entry stays as it was, staged changes included
+ * other entry stays as it was, staged changes included. written has the
+ * stat of each change written, by its place in tw->change.
  */
 static void
-twoway_update_index(struct twoway *tw)
+twoway_update_index(struct twoway *tw, const struct stat *written)
 {
 	struct indextree *ix = &tw->index;
 	struct dircleaf *add = NULL, *leaf;
@@ -423,10 +427,10 @@ twoway_update_index(struct twoway *tw)
 			if (leaf != NULL)
 				gone[leaf - ix->dircleaf] = true;
 		} else if (leaf != NULL)
-			twoway_index_entry(leaf, change);
+			twoway_index_entry(leaf, change, &written[i]);
 		else {
 			add = commit_alloc(add, nadd + 1, sizeof(*add));
-			twoway_index_entry(&add[nadd++], change);
+			twoway_index_entry(&add[nadd++], change, &written[i]);
 		}
 	}
 
@@ -519,7 +523,7 @@ twoway_workers(size_t n)
 
 /*
  * In a worker: write every file of todo in this worker's chunks, telling
- * the parent of each with a byte on fd, then end without the parent's
+ * the parent of each and its stat on fd, then end without the parent's
  * atexit handlers
  */
 static void
@@ -527,33 +531,77 @@ twoway_worker(const struct twoway *tw, const size_t *todo, size_t n,
     int worker, int nworkers, int fd)
 {
 	const struct twoway_change *change;
+	struct twoway_report report;
+	ssize_t sent;
 
+	memset(&report, 0, sizeof(report));
 	for (size_t i = 0; i < n; i++) {
 		if ((int)((i / TWOWAY_CHUNK) % nworkers) != worker)
 			continue;
 		change = &tw->change[todo[i]];
-		worktree_write(change->path, change->newmode, change->newsha);
-		while (write(fd, "", 1) == -1 && errno == EINTR)
+		worktree_write(change->path, change->newmode, change->newsha,
+		    &report.st);
+		report.pos = i;
+		while ((sent = write(fd, &report, sizeof(report))) == -1 &&
+		    errno == EINTR)
 			;
+		if (sent != (ssize_t)sizeof(report)) {
+			fprintf(stderr, "fatal: unable to report %s: %s\n",
+			    common_quote_path(change->path),
+			    sent == -1 ? strerror(errno) : "short write");
+			_exit(128);
+		}
 	}
 	_exit(0);
 }
 
 /*
- * Write the files of todo with nworkers processes, counting them on meter.
- * A directory two need is made by whichever comes first, as
- * worktree_write takes one that exists. Exit if a worker failed: it said
- * why.
+ * Take the whole reports at the start of buf, have bytes long, into
+ * written. Return how many bytes were taken, or -1 for a bad report.
+ */
+static ssize_t
+twoway_take_reports(const char *buf, size_t have, const size_t *todo,
+    size_t n, bool *reported, struct stat *written, struct progress *meter,
+    uintmax_t *done)
+{
+	struct twoway_report report;
+	size_t used = 0;
+
+	for (; have - used >= sizeof(report); used += sizeof(report)) {
+		memcpy(&report, buf + used, sizeof(report));
+		if (report.pos >= n || reported[report.pos])
+			return (-1);
+		reported[report.pos] = true;
+		written[todo[report.pos]] = report.st;
+		progress_update(meter, ++*done);
+	}
+	return ((ssize_t)used);
+}
+
+/*
+ * Write the files of todo with nworkers processes, counting them on meter
+ * and putting their stat in written. A directory two need is made by
+ * whichever comes first, as worktree_write takes one that exists. Exit if
+ * a worker failed: it said why.
  */
 static void
 twoway_write_parallel(struct twoway *tw, const size_t *todo, size_t n,
-    int nworkers, struct progress *meter, uintmax_t *done)
+    int nworkers, struct stat *written, struct progress *meter,
+    uintmax_t *done)
 {
 	pid_t pid[TWOWAY_MAX_WORKERS];
-	char buf[4096];
-	ssize_t got;
+	char buf[sizeof(struct twoway_report) * 16];
+	size_t have = 0, nreported;
+	ssize_t got, used = 0;
+	bool *reported;
 	int fds[2], status, started = 0;
 	bool failed = false;
+
+	reported = calloc(n + 1, sizeof(*reported));
+	if (reported == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
 
 	if (pipe(fds) != 0) {
 		fprintf(stderr, "fatal: unable to create a pipe: %s\n",
@@ -576,14 +624,20 @@ twoway_write_parallel(struct twoway *tw, const size_t *todo, size_t n,
 		}
 	}
 	close(fds[1]);
-	while ((got = read(fds[0], buf, sizeof(buf))) != 0) {
+	while (used != -1 &&
+	    (got = read(fds[0], buf + have, sizeof(buf) - have)) != 0) {
 		if (got == -1) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
-		*done += got;
-		progress_update(meter, *done);
+		have += got;
+		used = twoway_take_reports(buf, have, todo, n, reported,
+		    written, meter, done);
+		if (used != -1) {
+			memmove(buf, buf + used, have - used);
+			have -= used;
+		}
 	}
 	close(fds[0]);
 	for (int i = 0; i < started; i++) {
@@ -595,6 +649,16 @@ twoway_write_parallel(struct twoway *tw, const size_t *todo, size_t n,
 		if (status == -1 || !WIFEXITED(status) ||
 		    WEXITSTATUS(status) != 0)
 			failed = true;
+	}
+	/* Every file written must have been told of once */
+	nreported = 0;
+	for (size_t i = 0; i < n; i++)
+		nreported += reported[i];
+	free(reported);
+	if (!failed && (used == -1 || have != 0 || nreported != n)) {
+		fprintf(stderr, "fatal: a worker did not report the files it "
+		    "wrote\n");
+		failed = true;
 	}
 	if (failed)
 		exit(128);
@@ -610,6 +674,7 @@ void
 twoway_apply(struct twoway *tw, struct progress *meter)
 {
 	struct twoway_change *change;
+	struct stat *written;
 	uintmax_t total = 0, done = 0;
 	size_t *todo, ntodo = 0;
 	int nworkers;
@@ -625,33 +690,37 @@ twoway_apply(struct twoway *tw, struct progress *meter)
 		worktree_remove(change->path, change->oldmode);
 		progress_update(meter, ++done);
 	}
+	worktree_remove_done();
 
 	/* Attributes first, so the files after them follow them */
 	todo = commit_alloc(NULL, tw->nchange + 1, sizeof(*todo));
+	written = commit_alloc(NULL, tw->nchange + 1, sizeof(*written));
 	for (size_t i = 0; i < tw->nchange; i++) {
 		change = &tw->change[i];
 		if (change->action != TWOWAY_WRITE)
 			continue;
 		if (twoway_is_attributes(change->path)) {
 			worktree_write(change->path, change->newmode,
-			    change->newsha);
+			    change->newsha, &written[i]);
 			progress_update(meter, ++done);
 		} else
 			todo[ntodo++] = i;
 	}
 	nworkers = twoway_workers(ntodo);
 	if (nworkers > 1)
-		twoway_write_parallel(tw, todo, ntodo, nworkers, meter, &done);
+		twoway_write_parallel(tw, todo, ntodo, nworkers, written,
+		    meter, &done);
 	else
 		for (size_t i = 0; i < ntodo; i++) {
 			change = &tw->change[todo[i]];
 			worktree_write(change->path, change->newmode,
-			    change->newsha);
+			    change->newsha, &written[todo[i]]);
 			progress_update(meter, ++done);
 		}
 	free(todo);
 	progress_done(meter);
-	twoway_update_index(tw);
+	twoway_update_index(tw, written);
+	free(written);
 }
 
 void
