@@ -54,6 +54,10 @@ unsigned long		 zlib_inflate_buf(const unsigned char *src, size_t srclen,
 			     deflated_handler deflated_handler, void *darg,
 			     inflated_handler inflated_handler, void *arg,
 			     unsigned long expected);
+unsigned char		*zlib_inflate_alloc(const unsigned char *src,
+			     size_t srclen, zlib_more *more, void *marg,
+			     deflated_handler deflated_handler, void *darg,
+			     unsigned long expected, unsigned long *used);
 unsigned char		*write_cb(unsigned char *buf, int size, int __unused deflate_bytes, void *arg);
 unsigned char		*buffer_cb(unsigned char *buf, int size, int deflate_size, void *arg);
 int			zlib_update_crc_sha(unsigned char *data, int use, void *darg);

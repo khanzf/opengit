@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include "lib/common.h"
 #include "lib/commit.h"
+#include "lib/diffstat.h"
 #include "lib/index.h"
 #include "lib/ini.h"
 #include "lib/progress.h"
@@ -51,19 +52,24 @@
 #define MERGE_MAX_PEEL		32
 
 enum {
-	MERGE_OPT_FF_ONLY = 256
+	MERGE_OPT_FF_ONLY = 256,
+	MERGE_OPT_STAT,
+	MERGE_OPT_NO_STAT
 };
 
 static struct option long_options[] =
 {
 	{"ff-only",	no_argument,	NULL,	MERGE_OPT_FF_ONLY},
+	{"stat",	no_argument,	NULL,	MERGE_OPT_STAT},
+	{"no-stat",	no_argument,	NULL,	MERGE_OPT_NO_STAT},
 	{NULL, 0, NULL, 0}
 };
 
 static void
 merge_usage(FILE *fp)
 {
-	fprintf(fp, "usage: ogit merge [--ff-only] [<commit>]\n");
+	fprintf(fp, "usage: ogit merge [--ff-only] [-n | --[no-]stat] "
+	    "[<commit>]\n");
 }
 
 /* Follow tags in sha to what they point at. Return its type */
@@ -141,7 +147,6 @@ merge_fast_forward(const char *head, const char *sha,
 	struct twoway tw;
 	int lockfd;
 
-	(void)opts;
 	printf("Updating %.*s..%.*s\n", ref_abbrev(head), head,
 	    ref_abbrev(sha), sha);
 	/* Held from the checks until the new index is in place */
@@ -170,6 +175,8 @@ merge_fast_forward(const char *head, const char *sha,
 	printf("Fast-forward\n");
 	if (!merge_update_head(head, sha))
 		return (128);
+	if (!opts->nostat)
+		diffstat_commits(head, sha);
 	return (0);
 }
 
@@ -264,20 +271,27 @@ merge_run(const char *sha, const struct merge_opts *opts)
 int
 merge_main(int argc, char *argv[])
 {
-	struct merge_opts opts = { MERGE_DIVERGED_MERGE, NULL };
+	struct merge_opts opts = { MERGE_DIVERGED_MERGE, NULL, false };
 	char sha[HASH_SIZE + 1];
 	int ch, type, ret;
 
 	argc--; argv++;
 
 	opterr = 0;	/* Errors are reported below, worded as git does */
-	while ((ch = getopt_long(argc, argv, "h", long_options, NULL)) != -1)
+	while ((ch = getopt_long(argc, argv, "hn", long_options, NULL)) != -1)
 		switch (ch) {
 		case 'h':
 			merge_usage(stdout);
 			return (0);
 		case MERGE_OPT_FF_ONLY:
 			opts.diverged = MERGE_DIVERGED_FAIL;
+			break;
+		case MERGE_OPT_STAT:
+			opts.nostat = false;
+			break;
+		case 'n':
+		case MERGE_OPT_NO_STAT:
+			opts.nostat = true;
 			break;
 		default:
 			if (optopt != 0)

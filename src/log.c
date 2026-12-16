@@ -735,7 +735,9 @@ log_load_commit(const char *sha)
 	}
 	strlcpy(lc->sha, sha, sizeof(lc->sha));
 
-	if (loose_content_handler(lc->sha, buffer_cb, &dobj))
+	/* Packs first, as in CONTENT_HANDLER */
+	if (pack_object_exists(lc->sha) ||
+	    loose_content_handler(lc->sha, buffer_cb, &dobj))
 		pack_content_handler(lc->sha, pack_buffer_cb, &dobj);
 	else {
 		/* A loose object starts with its "commit <size>\0" header */

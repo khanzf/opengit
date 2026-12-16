@@ -399,10 +399,15 @@ ref_object_content(const char *hex, size_t *size)
 	size_t hdr = 0;
 	char *content;
 
-	if (loose_content_handler((char *)hex, buffer_cb, &dobj))
+	/* Packs first, as in CONTENT_HANDLER */
+	if (pack_object_exists(hex) ||
+	    loose_content_handler((char *)hex, buffer_cb, &dobj)) {
+		/* A packed object comes with a NUL after it: no copy */
 		pack_content_handler((char *)hex, pack_buffer_cb, &dobj);
-	else
-		hdr = loose_get_headers(dobj.data, dobj.size, &loosearg);
+		*size = dobj.size;
+		return ((char *)dobj.data);
+	}
+	hdr = loose_get_headers(dobj.data, dobj.size, &loosearg);
 	*size = dobj.size - hdr;
 	content = malloc(*size + 1);
 	if (content == NULL) {
@@ -593,7 +598,7 @@ ref_short(const char *name, char *sha, bool verbose)
 bool
 ref_object_exists(const char *sha)
 {
-	return (loose_object_exists(sha) || pack_object_exists(sha));
+	return (pack_object_exists(sha) || loose_object_exists(sha));
 }
 
 /*

@@ -279,6 +279,73 @@ zlib_inflate_buf(const unsigned char *src, size_t srclen, zlib_more *more,
 	return (in - src);
 }
 
+/*
+ * Inflate the stream at the start of src as zlib_inflate_buf does, but
+ * straight into a new buffer of expected bytes with a NUL after them.
+ * Return it, and in *used how many bytes of src the stream took.
+ */
+unsigned char *
+zlib_inflate_alloc(const unsigned char *src, size_t srclen, zlib_more *more,
+    void *marg, deflated_handler deflated_handler, void *darg,
+    unsigned long expected, unsigned long *used)
+{
+	const unsigned char *in;
+	unsigned char *buf;
+	z_stream strm;
+	unsigned avail, use;
+	int ret = Z_BUF_ERROR;
+
+	if (expected > OGIT_MAX_OBJECT_SIZE) {
+		fprintf(stderr, "fatal: object larger than 1 GiB, which ogit "
+		    "does not support\n");
+		common_exit(128);
+	}
+	/* One byte more shows a stream longer than it said */
+	buf = malloc(expected + 1);
+	if (buf == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		common_exit(ENOMEM);
+	}
+	memset(&strm, 0, sizeof(strm));
+	if (inflateInit(&strm) != Z_OK)
+		zlib_inflate_corrupt("inflateInit failed");
+	strm.next_out = buf;
+	strm.avail_out = expected + 1;
+
+	in = src;
+	do {
+		if ((size_t)(in - src) == srclen && more != NULL)
+			srclen = more(srclen, marg);
+		avail = srclen - (in - src) < CHUNK ? srclen - (in - src) : CHUNK;
+		if (avail == 0)
+			break;
+		strm.next_in = (Bytef *)(uintptr_t)in;
+		strm.avail_in = avail;
+		ret = inflate(&strm, Z_NO_FLUSH);
+		if (ret == Z_NEED_DICT || ret == Z_DATA_ERROR ||
+		    ret == Z_MEM_ERROR) {
+			(void)inflateEnd(&strm);
+			zlib_inflate_corrupt("inflate failed");
+		}
+		if (strm.avail_out == 0)
+			zlib_inflate_corrupt("larger than its declared size");
+		use = (const unsigned char *)strm.next_in - in;
+		if (deflated_handler)
+			deflated_handler((unsigned char *)(uintptr_t)in, use,
+			    darg);
+		in += use;
+	} while (ret != Z_STREAM_END);
+
+	(void)inflateEnd(&strm);
+	if (ret != Z_STREAM_END)
+		zlib_inflate_corrupt("truncated");
+	if (strm.total_out != expected)
+		zlib_inflate_corrupt("smaller than its declared size");
+	buf[expected] = '\0';
+	*used = in - src;
+	return (buf);
+}
+
 int
 deflate_caller(int sourcefd, deflated_handler deflated_handler, void *darg,
     inflated_handler inflated_handler, void *arg)

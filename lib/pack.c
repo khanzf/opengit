@@ -236,6 +236,27 @@ pack_inflate_at(const struct pack_map *pm, unsigned long offset,
 	    deflated_handler, darg, inflated_handler, iarg, expected));
 }
 
+/*
+ * Inflate the zlib stream at offset, exactly expected bytes, into obj's
+ * new buffer, a NUL after it, or die
+ */
+static void
+pack_inflate_alloc(const struct pack_map *pm, unsigned long offset,
+    deflated_handler deflated_handler, void *darg,
+    struct decompressed_object *obj, unsigned long expected)
+{
+	struct pack_more_arg more = { pm, offset };
+	unsigned long used;
+
+	if (!pack_map_need(pm, offset + 1))
+		pack_corrupt("bad object offset");
+	obj->data = zlib_inflate_alloc(pm->data + offset,
+	    pack_map_avail(pm) - offset, pack_inflate_more, &more,
+	    deflated_handler, darg, expected, &used);
+	obj->size = expected;
+	obj->deflated_size = used;
+}
+
 void
 pack_stream_init(struct pack_stream *ps)
 {
@@ -418,11 +439,13 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
 	if (size > OGIT_MAX_OBJECT_SIZE)
 		pack_applypatch_corrupt("result larger than 1 GiB");
 
-	objectinfo->data = malloc(size > 0 ? size : 1);
+	/* A NUL after it, so a reader may take it as a string */
+	objectinfo->data = malloc(size + 1);
 	if (objectinfo->data == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		common_exit(ENOMEM);
 	}
+	objectinfo->data[size] = '\0';
 	objectinfo->isize = size;
 	out = objectinfo->data;
 	outend = out + size;
@@ -1132,9 +1155,11 @@ pack_write_index_files(struct packfileinfo *packfileinfo,
 struct dcache_entry {
 	struct dcache_pack		 pack;
 	unsigned long			 offset;
-	unsigned char			*data;
+	unsigned char			*data;	/* Never changed once in */
 	unsigned long			 size;
 	unsigned long			 deflated_size;
+	int				 refs;	/* Borrowers using data */
+	bool				 cached;	/* Still in the cache */
 	struct dcache_entry		*hnext;
 	TAILQ_ENTRY(dcache_entry)	 lru;
 };
@@ -1188,6 +1213,7 @@ pack_dcache_find(const struct dcache_pack *pack, unsigned long offset)
 	return (NULL);
 }
 
+/* Take an entry out of the cache, freed once no one borrows it */
 static void
 pack_dcache_remove(struct dcache_entry **ep)
 {
@@ -1196,95 +1222,110 @@ pack_dcache_remove(struct dcache_entry **ep)
 	*ep = entry->hnext;
 	TAILQ_REMOVE(&dcache_lru, entry, lru);
 	dcache_bytes -= entry->size;
-
-	free(entry->data);
-	free(entry);
+	entry->cached = false;
+	if (entry->refs == 0) {
+		free(entry->data);
+		free(entry);
+	}
 }
 
 /*
- * On a hit, obj gets a copy of the cached object, for the caller to free.
- * Hold dcache_lock.
+ * The cached object at offset, to read but not change, or NULL. Give it
+ * back with pack_dcache_release: until then it stays whole.
  */
-static bool
-pack_dcache_get_locked(const struct dcache_pack *pack, unsigned long offset,
-    struct decompressed_object *obj)
+static struct dcache_entry *
+pack_dcache_borrow(const struct dcache_pack *pack, unsigned long offset)
 {
-	struct dcache_entry **ep, *entry;
-
-	ep = pack_dcache_find(pack, offset);
-	if (ep == NULL)
-		return (false);
-	entry = *ep;
-	obj->data = malloc(entry->size > 0 ? entry->size : 1);
-	if (obj->data == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
-	memcpy(obj->data, entry->data, entry->size);
-	obj->size = entry->size;
-	obj->deflated_size = entry->deflated_size;
-	TAILQ_REMOVE(&dcache_lru, entry, lru);
-	TAILQ_INSERT_HEAD(&dcache_lru, entry, lru);
-	return (true);
-}
-
-/* pack_dcache_get_locked, taking the lock */
-static bool
-pack_dcache_get(const struct dcache_pack *pack, unsigned long offset,
-    struct decompressed_object *obj)
-{
-	bool hit;
+	struct dcache_entry **ep, *entry = NULL;
 
 	pack_dcache_lock();
-	hit = pack_dcache_get_locked(pack, offset, obj);
+	if ((ep = pack_dcache_find(pack, offset)) != NULL) {
+		entry = *ep;
+		entry->refs++;
+		TAILQ_REMOVE(&dcache_lru, entry, lru);
+		TAILQ_INSERT_HEAD(&dcache_lru, entry, lru);
+	}
 	pack_dcache_unlock();
-	return (hit);
+	return (entry);
 }
 
-/* Caches a copy of obj. Hold dcache_lock */
+/* Give back what pack_dcache_borrow or pack_dcache_adopt lent, or NULL */
 static void
-pack_dcache_put_locked(const struct dcache_pack *pack, unsigned long offset,
-    const struct decompressed_object *obj)
+pack_dcache_release(struct dcache_entry *entry)
+{
+	if (entry == NULL)
+		return;
+	pack_dcache_lock();
+	if (--entry->refs == 0 && !entry->cached) {
+		free(entry->data);
+		free(entry);
+	}
+	pack_dcache_unlock();
+}
+
+/*
+ * Cache obj at offset, taking its data without a copy, and lend it back as
+ * pack_dcache_borrow does. Return NULL if it is not cached: obj keeps it.
+ */
+static struct dcache_entry *
+pack_dcache_adopt(const struct dcache_pack *pack, unsigned long offset,
+    struct decompressed_object *obj)
 {
 	struct dcache_entry **ep, *entry;
 	unsigned bucket;
 
 	if (obj->size > DCACHE_LIMIT / 4)
-		return;		/* Would push out too much else */
+		return (NULL);	/* Would push out too much else */
+	entry = malloc(sizeof(*entry));
+	if (entry == NULL)
+		return (NULL);	/* Only a cache */
+	pack_dcache_lock();
 	if ((ep = pack_dcache_find(pack, offset)) != NULL)
 		pack_dcache_remove(ep);
 	while (dcache_bytes + obj->size > DCACHE_LIMIT &&
 	    !TAILQ_EMPTY(&dcache_lru)) {
-		entry = TAILQ_LAST(&dcache_lru, dcache_lru_head);
-		pack_dcache_remove(pack_dcache_find(&entry->pack,
-		    entry->offset));
+		ep = pack_dcache_find(&TAILQ_LAST(&dcache_lru,
+		    dcache_lru_head)->pack, TAILQ_LAST(&dcache_lru,
+		    dcache_lru_head)->offset);
+		pack_dcache_remove(ep);
 	}
-
-	entry = malloc(sizeof(*entry));
-	if (entry == NULL || (entry->data = malloc(obj->size > 0 ? obj->size : 1)) == NULL) {
-		free(entry);
-		return;		/* Only a cache */
-	}
-	memcpy(entry->data, obj->data, obj->size);
 	entry->pack = *pack;
 	entry->offset = offset;
+	entry->data = obj->data;
 	entry->size = obj->size;
 	entry->deflated_size = obj->deflated_size;
+	entry->refs = 1;
+	entry->cached = true;
 	bucket = pack_dcache_hash(pack, offset);
 	entry->hnext = dcache[bucket];
 	dcache[bucket] = entry;
 	TAILQ_INSERT_HEAD(&dcache_lru, entry, lru);
 	dcache_bytes += entry->size;
+	pack_dcache_unlock();
+	obj->data = NULL;
+	return (entry);
 }
 
-/* pack_dcache_put_locked, taking the lock */
+/* Cache a copy of obj at offset, which the caller keeps */
 static void
-pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
+pack_dcache_put_copy(const struct dcache_pack *pack, unsigned long offset,
     const struct decompressed_object *obj)
 {
-	pack_dcache_lock();
-	pack_dcache_put_locked(pack, offset, obj);
-	pack_dcache_unlock();
+	struct decompressed_object copy = *obj;
+	struct dcache_entry *entry;
+
+	if (obj->size > DCACHE_LIMIT / 4)
+		return;
+	copy.data = malloc(obj->size + 1);
+	if (copy.data == NULL)
+		return;		/* Only a cache */
+	memcpy(copy.data, obj->data, obj->size);
+	copy.data[obj->size] = '\0';
+	entry = pack_dcache_adopt(pack, offset, &copy);
+	if (entry != NULL)
+		pack_dcache_release(entry);
+	else
+		free(copy.data);
 }
 
 /*
@@ -1293,11 +1334,8 @@ pack_dcache_put(const struct dcache_pack *pack, unsigned long offset,
  * It starts from the object nearest the end of the chain that is in the
  * delta base cache, or else by inflating the base object. Then, it loops
  * through each remaining delta by offset, inflates the contents and applies
- * the patch.
- *
- * Note: This is a memory-extensive function, as it requires a copy of the base
- * object and fully patched object in memory at once and I cannot think of any
- * way to only have one object in memory at once.
+ * the patch. A base from the cache is read where it is, not copied, and
+ * each object built on the way is cached as it is.
  *
  * This function also calculates the crc32 value. The code is not as clean as
  * it should be, but this is the best approach I had without using a file-scope
@@ -1308,76 +1346,90 @@ pack_delta_content(struct objectinfo *objectinfo, SHA1_CTX *packctx)
 {
 	struct decompressed_object base_object, delta_object;
 	const struct pack_map *pm = objectinfo->pack;
+	struct dcache_entry *held = NULL;
 	int q, start = -1;
 
-	base_object.data = NULL;
-	base_object.size = 0;
-	base_object.deflated_size = 0;
-
-	/*
-	 * Prevent a potential condition where this
-	 * value is assigned without being used.
-	 */
-	delta_object.deflated_size = 0;
+	memset(&base_object, 0, sizeof(base_object));
+	memset(&delta_object, 0, sizeof(delta_object));
 
 	/*
 	 * Start from the cached object nearest the chain's end. index-pack
 	 * still reads the object's own delta, for its crc32 and SHA.
 	 */
 	for (q = (packctx ? 1 : 0); q < objectinfo->ndeltas; q++) {
-		if (pack_dcache_get(&pm->id, objectinfo->deltas[q],
-		    &base_object)) {
+		held = pack_dcache_borrow(&pm->id, objectinfo->deltas[q]);
+		if (held != NULL) {
 			start = q;
 			break;
 		}
 	}
+	/* The object itself is cached: the caller gets its own copy */
 	if (start == 0) {
-		objectinfo->data = base_object.data;
-		objectinfo->isize = base_object.size;
-		objectinfo->deflated_size = base_object.deflated_size;
+		objectinfo->data = malloc(held->size + 1);
+		if (objectinfo->data == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			common_exit(ENOMEM);
+		}
+		memcpy(objectinfo->data, held->data, held->size);
+		objectinfo->data[held->size] = '\0';
+		objectinfo->isize = held->size;
+		objectinfo->deflated_size = held->deflated_size;
+		pack_dcache_release(held);
 		return;
 	}
 
 	if (start == -1) {
-		if (!pack_dcache_get(&pm->id, objectinfo->ofsbase,
-		    &base_object)) {
-			pack_inflate_at(pm, objectinfo->ofsbase, NULL, NULL,
-			    buffer_cb, &base_object, objectinfo->basesize);
-			pack_dcache_put(&pm->id, objectinfo->ofsbase,
+		held = pack_dcache_borrow(&pm->id, objectinfo->ofsbase);
+		if (held == NULL) {
+			pack_inflate_alloc(pm, objectinfo->ofsbase, NULL, NULL,
+			    &base_object, objectinfo->basesize);
+			held = pack_dcache_adopt(&pm->id, objectinfo->ofsbase,
 			    &base_object);
 		}
 		q = objectinfo->ndeltas - 1;
 	} else
 		q = start - 1;
-	objectinfo->deflated_size = base_object.deflated_size;
 
-	for (;q>=0;q--) {
-		delta_object.data = NULL;
-		delta_object.size = 0;
-		delta_object.deflated_size = 0;
+	for (; q >= 0; q--) {
+		/* Read the base where the cache has it, else our own */
+		if (held != NULL) {
+			base_object.data = held->data;
+			base_object.size = held->size;
+			base_object.deflated_size = held->deflated_size;
+		}
 		/* Only calculate the crc32 for the first iteration */
 		if (q == 0) {
 			struct two_darg two_darg;
 			two_darg.crc =  &objectinfo->crc;
 			two_darg.sha = packctx;
-			pack_inflate_at(pm, objectinfo->deltas[q],
-			    zlib_update_crc_sha, &two_darg, buffer_cb,
-			    &delta_object, objectinfo->deltasizes[q]);
+			pack_inflate_alloc(pm, objectinfo->deltas[q],
+			    zlib_update_crc_sha, &two_darg, &delta_object,
+			    objectinfo->deltasizes[q]);
 		}
 		else
-			pack_inflate_at(pm, objectinfo->deltas[q], NULL, NULL,
-			    buffer_cb, &delta_object, objectinfo->deltasizes[q]);
-
+			pack_inflate_alloc(pm, objectinfo->deltas[q], NULL,
+			    NULL, &delta_object, objectinfo->deltasizes[q]);
 
 		applypatch(&base_object, &delta_object, objectinfo);
-		/* Base object and deltas no longer needed */
-		free(base_object.data);
+		/* The base and the delta are no longer needed */
+		if (held != NULL)
+			pack_dcache_release(held);
+		else
+			free(base_object.data);
+		held = NULL;
 		free(delta_object.data);
 
 		base_object.data = objectinfo->data;
 		base_object.size = objectinfo->isize;
 		base_object.deflated_size = delta_object.deflated_size;
-		pack_dcache_put(&pm->id, objectinfo->deltas[q], &base_object);
+		/* An object on the way is cached as it is, not copied */
+		if (q > 0)
+			held = pack_dcache_adopt(&pm->id, objectinfo->deltas[q],
+			    &base_object);
+		/* index-pack builds on what it built: cache a copy of it */
+		else if (packctx != NULL)
+			pack_dcache_put_copy(&pm->id, objectinfo->deltas[q],
+			    &base_object);
 	}
 
 	/*
@@ -1386,7 +1438,6 @@ pack_delta_content(struct objectinfo *objectinfo, SHA1_CTX *packctx)
 	 * not of the parent deltas.
 	 */
 	objectinfo->deflated_size = delta_object.deflated_size;
-
 }
 
 /* Used by index-pack to compute SHA and get offset bytes */
@@ -2382,12 +2433,10 @@ pack_buffer_cb(struct objectinfo *objectinfo, void *pargs)
 {
 	struct decompressed_object *decompressed_object = pargs;
 
-	if (!pack_is_delta(objectinfo->ptype)) {
-		decompressed_object->size = 0;
-		decompressed_object->data = NULL;
-		decompressed_object->deflated_size = 0;
-		pack_inflate_object(objectinfo, buffer_cb, decompressed_object);
-	}
+	if (!pack_is_delta(objectinfo->ptype))
+		pack_inflate_alloc(objectinfo->pack,
+		    objectinfo->offset + objectinfo->used, NULL, NULL,
+		    decompressed_object, objectinfo->psize);
 	else {
 		pack_delta_content(objectinfo, NULL);
 		free(objectinfo->deltas);

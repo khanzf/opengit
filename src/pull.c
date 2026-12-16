@@ -171,7 +171,7 @@ pull_no_candidates(void)
 int
 pull_main(int argc, char *argv[])
 {
-	struct merge_opts opts = { MERGE_DIVERGED_ASK, NULL };
+	struct merge_opts opts = { MERGE_DIVERGED_ASK, NULL, false };
 	char sha[HASH_SIZE + 1], desc[PULL_LINE_MAX];
 	int ch, nheads, ret;
 

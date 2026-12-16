@@ -111,8 +111,10 @@ extern const char *object_name[];
 #define SOURCE_PACK		0
 #define SOURCE_LOOSE		1
 
+/* Packs first, as most objects are there: a loose miss costs syscalls */
 #define CONTENT_HANDLER(sha, loose_handler, pack_handler, args) do {	\
-	if (loose_content_handler(sha, loose_handler, args))		\
+	if (pack_object_exists(sha) ||					\
+	    loose_content_handler(sha, loose_handler, args))		\
 		pack_content_handler(sha, pack_handler, args);		\
 } while(0)
 

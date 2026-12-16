@@ -41,6 +41,7 @@ enum merge_diverged {
 struct merge_opts {
 	enum merge_diverged	 diverged;
 	const char		*label;	/* What is merged, for messages */
+	bool			 nostat; /* Show no diffstat at the end */
 };
 
 int	merge_main(int argc, char *argv[]);
