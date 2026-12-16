@@ -62,7 +62,7 @@ tree_corrupt(const uint8_t *sha)
 	sha_bin_to_str((uint8_t *)sha, hex);
 	hex[HASH_SIZE] = '\0';
 	fprintf(stderr, "fatal: tree %s is corrupt\n", hex);
-	exit(128);
+	common_exit(128);
 }
 
 /* Compare entries as git sorts them, a tree's name as if it ended in '/' */
@@ -124,7 +124,7 @@ tree_read(const uint8_t *sha, struct tree *tree)
 	hex[HASH_SIZE] = '\0';
 	if (!ref_object_exists(hex) || ref_object_type(hex) != OBJ_TREE) {
 		fprintf(stderr, "fatal: unable to read tree %s\n", hex);
-		exit(128);
+		common_exit(128);
 	}
 	tree->content = ref_object_content(hex, &size);
 	tree->entries = NULL;
@@ -140,7 +140,7 @@ tree_read(const uint8_t *sha, struct tree *tree)
 			    sizeof(*tree->entries));
 			if (tree->entries == NULL) {
 				fprintf(stderr, "Unable to allocate memory\n");
-				exit(ENOMEM);
+				common_exit(ENOMEM);
 			}
 		}
 		entry = &tree->entries[tree->n];
@@ -198,7 +198,7 @@ tree_path_push(char *path, size_t len, const char *name)
 		path[len] = '\0';
 		fprintf(stderr, "fatal: path too long: %s/%s\n",
 		    common_quote_path(path), common_quote_path(name));
-		exit(128);
+		common_exit(128);
 	}
 	return (len + added);
 }

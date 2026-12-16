@@ -77,7 +77,9 @@ static _Thread_local struct {
 	size_t	len[WORKTREE_KEEP_DEPTH + 1];
 	int	fd[WORKTREE_KEEP_DEPTH + 1];
 	int	depth;			/* Deepest kept, -1 for none */
-} worktree_kept = { .depth = -1 };
+	int	lent;			/* Kept one a caller has, or -1 */
+	bool	orphaned;		/* lent was let go while lent */
+} worktree_kept = { .depth = -1, .lent = -1 };
 
 /* The directory whose emptied parts worktree_remove has yet to remove */
 static char worktree_pending[PATH_MAX];
@@ -111,16 +113,37 @@ static void
 worktree_fail(const char *path)
 {
 	fprintf(stderr, "fatal: unable to read %s: %s\n",
-	    common_quote_path(path), strerror(errno));
-	exit(128);
+	    common_quote_path(path), common_strerror(errno));
+	common_exit(128);
 }
 
-/* Close the kept directories deeper than depth */
+/* Close the kept directories deeper than depth, but not one lent out */
 static void
 worktree_kept_trim(int depth)
 {
-	while (worktree_kept.depth > depth)
-		close(worktree_kept.fd[worktree_kept.depth--]);
+	int fd;
+
+	while (worktree_kept.depth > depth) {
+		fd = worktree_kept.fd[worktree_kept.depth--];
+		if (fd == worktree_kept.lent)
+			worktree_kept.orphaned = true;
+		else
+			close(fd);
+	}
+}
+
+/* Give back a directory worktree_open_dirs gave, closing it if not kept */
+static void
+worktree_release(int fd)
+{
+	if (fd != worktree_kept.lent) {
+		close(fd);
+		return;
+	}
+	if (worktree_kept.orphaned)
+		close(fd);
+	worktree_kept.lent = -1;
+	worktree_kept.orphaned = false;
 }
 
 /*
@@ -176,6 +199,7 @@ worktree_kept_push(const char *path, size_t len, int next)
  * a file or a symlink. how says what to change on the way. The directories
  * kept from the last path are used as far as path leads through them.
  * With soft, an error is not fatal: WORKTREE_ERROR says so, errno why.
+ * Give *dirfd back with worktree_release, never close(2).
  */
 static enum worktree_state
 worktree_open_dirs(const char *path, enum worktree_how how, bool soft,
@@ -225,8 +249,8 @@ worktree_open_dirs(const char *path, enum worktree_how how, bool soft,
 			    mkdirat(fd, part, 0777) != 0) {
 				fprintf(stderr, "fatal: unable to create %s: "
 				    "%s\n", common_quote_path(path),
-				    strerror(errno));
-				exit(128);
+				    common_strerror(errno));
+				common_exit(128);
 			}
 			next = openat(fd, part, O_RDONLY | O_DIRECTORY |
 			    O_NOFOLLOW | O_CLOEXEC);
@@ -251,8 +275,10 @@ worktree_open_dirs(const char *path, enum worktree_how how, bool soft,
 			kept = worktree_kept_push(path, slash + 1 - path, next);
 		fd = next;
 	}
-	/* The caller closes its own, as a kept one may be closed meanwhile */
-	if (kept && (fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) == -1) {
+	/* Lend a kept one, copied if one is lent already */
+	if (kept && worktree_kept.lent == -1)
+		worktree_kept.lent = fd;
+	else if (kept && (fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) == -1) {
 		if (soft)
 			return (WORKTREE_ERROR);
 		worktree_fail(path);
@@ -286,7 +312,7 @@ worktree_lstat(const char *path, struct stat *st, size_t *blocked)
 			worktree_fail(path);
 		state = WORKTREE_MISSING;
 	}
-	close(fd);
+	worktree_release(fd);
 	return (state);
 }
 
@@ -308,7 +334,7 @@ worktree_lstat_soft(const char *path, struct stat *st, size_t *blocked)
 	if (fstatat(fd, base, st, AT_SYMLINK_NOFOLLOW) != 0)
 		state = errno == ENOENT ? WORKTREE_MISSING : WORKTREE_ERROR;
 	saved = errno;
-	close(fd);
+	worktree_release(fd);
 	errno = saved;
 	return (state);
 }
@@ -393,7 +419,7 @@ worktree_hash_text(int fd, uintmax_t size, enum attr_eol eol,
 		buf = malloc(size + 1);
 		if (buf == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+			common_exit(ENOMEM);
 		}
 		if (worktree_read_plain(fd, buf, size + 1, path,
 		    failed) != size || (failed != NULL && *failed)) {
@@ -580,7 +606,7 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 	    now.st_dev != wf->st.st_dev || now.st_ino != wf->st.st_ino) {
 		fprintf(stderr, "fatal: %s changed while being read\n",
 		    common_quote_path(path));
-		exit(128);
+		common_exit(128);
 	}
 	wf->st = now;
 	wf->size = now.st_size;
@@ -589,7 +615,7 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 		    true, wf->sha, &wf->data, &wf->size, path, NULL)) {
 			fprintf(stderr, "fatal: %s changed while being read\n",
 			    common_quote_path(path));
-			exit(128);
+			common_exit(128);
 		}
 		close(fd);
 		return;
@@ -600,7 +626,7 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 		wf->data = malloc(wf->size + 1);
 		if (wf->data == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+			common_exit(ENOMEM);
 		}
 		total = worktree_read_all(fd, wf->data, wf->size + 1, &ctx,
 		    path);
@@ -615,7 +641,7 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 	if (total != (uintmax_t)now.st_size) {
 		fprintf(stderr, "fatal: %s changed while being read\n",
 		    common_quote_path(path));
-		exit(128);
+		common_exit(128);
 	}
 	SHA1_Final(wf->sha, &ctx);
 }
@@ -646,7 +672,7 @@ worktree_read_any(const char *path, size_t limit, enum attr_eol eol,
 	if (fstatat(fd, base, &wf->st, AT_SYMLINK_NOFOLLOW) != 0) {
 		if (errno != ENOENT)
 			worktree_fail(path);
-		close(fd);
+		worktree_release(fd);
 		return (WORKTREE_MISSING);
 	}
 	if (S_ISREG(wf->st.st_mode))
@@ -666,11 +692,11 @@ worktree_read_any(const char *path, size_t limit, enum attr_eol eol,
 		wf->data = malloc(len + 1);
 		if (wf->data == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+			common_exit(ENOMEM);
 		}
 		memcpy(wf->data, target, len);
 	}
-	close(fd);
+	worktree_release(fd);
 	return (WORKTREE_PRESENT);
 }
 
@@ -719,7 +745,7 @@ worktree_matches_any(const char *path, unsigned mode, const uint8_t *sha,
 	if (fstatat(fd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
 		if (errno != ENOENT && !soft)
 			worktree_fail(path);
-		close(fd);
+		worktree_release(fd);
 		return (!soft);
 	}
 	if (mode == TREE_MODE_GITLINK)
@@ -736,7 +762,7 @@ worktree_matches_any(const char *path, unsigned mode, const uint8_t *sha,
 		ok = false;
 	else
 		ok = worktree_file_matches(fd, base, &st, sha, path, soft);
-	close(fd);
+	worktree_release(fd);
 	return (ok);
 }
 
@@ -819,7 +845,7 @@ worktree_has_untracked(const char *path, worktree_tracked *tracked, void *arg)
 		return (false);
 	sub = openat(fd, base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
 	    O_CLOEXEC);
-	close(fd);
+	worktree_release(fd);
 	if (sub == -1) {
 		if (errno == ENOENT)
 			return (false);
@@ -846,7 +872,7 @@ worktree_prune(size_t keep)
 		    &blocked) != WORKTREE_PRESENT)
 			break;
 		ret = unlinkat(fd, base, AT_REMOVEDIR);
-		close(fd);
+		worktree_release(fd);
 		if (ret != 0)
 			break;
 		slash = strrchr(worktree_pending, '/');
@@ -933,10 +959,10 @@ worktree_remove(const char *path, unsigned mode)
 			worktree_fail(path);
 	} else if (unlinkat(fd, base, 0) != 0 && errno != ENOENT) {
 		fprintf(stderr, "fatal: unable to remove %s: %s\n",
-		    common_quote_path(path), strerror(errno));
-		exit(128);
+		    common_quote_path(path), common_strerror(errno));
+		common_exit(128);
 	}
-	close(fd);
+	worktree_release(fd);
 	worktree_prune_later(path);
 	worktree_attr_changed(path);
 }
@@ -954,8 +980,9 @@ worktree_write_all(int fd, const char *data, size_t len, const char *path)
 		if (nwritten <= 0) {
 			fprintf(stderr, "fatal: unable to write %s: %s\n",
 			    common_quote_path(path),
-			    nwritten == -1 ? strerror(errno) : "short write");
-			exit(128);
+			    nwritten == -1 ? common_strerror(errno) :
+			    "short write");
+			common_exit(128);
 		}
 		data += nwritten;
 		len -= nwritten;
@@ -979,14 +1006,14 @@ worktree_remove_tree(int dirfd, const char *name, const char *path,
 	if (depth >= WORKTREE_MAX_DEPTH) {
 		fprintf(stderr, "fatal: unable to remove %s: too deep\n",
 		    common_quote_path(path));
-		exit(128);
+		common_exit(128);
 	}
 	fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
 	    O_CLOEXEC);
 	if (fd == -1 || (dirp = fdopendir(fd)) == NULL) {
 		fprintf(stderr, "fatal: unable to remove %s: %s\n",
-		    common_quote_path(path), strerror(errno));
-		exit(128);
+		    common_quote_path(path), common_strerror(errno));
+		common_exit(128);
 	}
 	/* Removing while reading can skip names, so read until none are left */
 	do {
@@ -1002,8 +1029,8 @@ worktree_remove_tree(int dirfd, const char *name, const char *path,
 					continue;
 				fprintf(stderr, "fatal: unable to remove %s: "
 				    "%s\n", common_quote_path(path),
-				    strerror(errno));
-				exit(128);
+				    common_strerror(errno));
+				common_exit(128);
 			}
 			if (S_ISDIR(st.st_mode))
 				worktree_remove_tree(fd, ent->d_name, path,
@@ -1012,8 +1039,8 @@ worktree_remove_tree(int dirfd, const char *name, const char *path,
 			    errno != ENOENT) {
 				fprintf(stderr, "fatal: unable to remove %s: "
 				    "%s\n", common_quote_path(path),
-				    strerror(errno));
-				exit(128);
+				    common_strerror(errno));
+				common_exit(128);
 			}
 			removed = true;
 		}
@@ -1021,8 +1048,8 @@ worktree_remove_tree(int dirfd, const char *name, const char *path,
 	closedir(dirp);
 	if (unlinkat(dirfd, name, AT_REMOVEDIR) != 0) {
 		fprintf(stderr, "fatal: unable to remove %s: %s\n",
-		    common_quote_path(path), strerror(errno));
-		exit(128);
+		    common_quote_path(path), common_strerror(errno));
+		common_exit(128);
 	}
 }
 
@@ -1033,8 +1060,8 @@ worktree_written(int dirfd, const char *base, struct stat *written,
 {
 	if (fstatat(dirfd, base, written, AT_SYMLINK_NOFOLLOW) != 0) {
 		fprintf(stderr, "fatal: unable to stat %s: %s\n",
-		    common_quote_path(path), strerror(errno));
-		exit(128);
+		    common_quote_path(path), common_strerror(errno));
+		common_exit(128);
 	}
 }
 
@@ -1062,7 +1089,7 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 	    WORKTREE_PRESENT) {
 		fprintf(stderr, "fatal: unable to create %s: a leading path is "
 		    "not a directory\n", common_quote_path(path));
-		exit(128);
+		common_exit(128);
 	}
 	if (fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
 		if (replace && S_ISDIR(st.st_mode))
@@ -1070,8 +1097,8 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 		else if (unlinkat(dirfd, base, S_ISDIR(st.st_mode) ?
 		    AT_REMOVEDIR : 0) != 0) {
 			fprintf(stderr, "fatal: unable to remove %s: %s\n",
-			    common_quote_path(path), strerror(errno));
-			exit(128);
+			    common_quote_path(path), common_strerror(errno));
+			common_exit(128);
 		}
 	} else if (errno != ENOENT)
 		worktree_fail(path);
@@ -1082,7 +1109,7 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 			worktree_fail(path);
 		if (written != NULL)
 			worktree_written(dirfd, base, written, path);
-		close(dirfd);
+		worktree_release(dirfd);
 		return;
 	}
 
@@ -1093,13 +1120,13 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 		size = 0;
 		if (content == NULL) {
 			fprintf(stderr, "fatal: out of memory\n");
-			exit(128);
+			common_exit(128);
 		}
 	} else if (!ref_object_exists(hex) ||
 	    ref_object_type(hex) != OBJ_BLOB) {
 		fprintf(stderr, "fatal: unable to read blob %s for %s\n", hex,
 		    common_quote_path(path));
-		exit(128);
+		common_exit(128);
 	} else
 		content = ref_object_content(hex, &size);
 
@@ -1125,8 +1152,8 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 			fprintf(stderr, "fatal: unable to create symlink %s: "
 			    "%s\n", common_quote_path(path),
 			    memchr(content, '\0', size) != NULL ?
-			    "target has a NUL" : strerror(errno));
-			exit(128);
+			    "target has a NUL" : common_strerror(errno));
+			common_exit(128);
 		}
 		if (written != NULL)
 			worktree_written(dirfd, base, written, path);
@@ -1136,23 +1163,23 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 		    mode == TREE_MODE_EXEC ? 0777 : 0666);
 		if (fd == -1) {
 			fprintf(stderr, "fatal: unable to create %s: %s\n",
-			    common_quote_path(path), strerror(errno));
-			exit(128);
+			    common_quote_path(path), common_strerror(errno));
+			common_exit(128);
 		}
 		worktree_write_all(fd, content, size, path);
 		if (written != NULL && fstat(fd, written) != 0) {
 			fprintf(stderr, "fatal: unable to stat %s: %s\n",
-			    common_quote_path(path), strerror(errno));
-			exit(128);
+			    common_quote_path(path), common_strerror(errno));
+			common_exit(128);
 		}
 		if (close(fd) != 0) {
 			fprintf(stderr, "fatal: unable to write %s: %s\n",
-			    common_quote_path(path), strerror(errno));
-			exit(128);
+			    common_quote_path(path), common_strerror(errno));
+			common_exit(128);
 		}
 	}
 	free(content);
-	close(dirfd);
+	worktree_release(dirfd);
 	worktree_attr_changed(path);
 }
 

@@ -58,7 +58,7 @@ static _Noreturn void
 loose_corrupt(const char *sha)
 {
 	fprintf(stderr, "fatal: loose object %s is corrupt\n", sha);
-	exit(128);
+	common_exit(128);
 }
 
 static unsigned char *
@@ -76,7 +76,7 @@ loose_limit_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 		if ((unsigned long)loosearg.size > OGIT_MAX_OBJECT_SIZE) {
 			fprintf(stderr, "fatal: loose object %s is larger than "
 			    "1 GiB, which ogit does not support\n", ll->sha);
-			exit(128);
+			common_exit(128);
 		}
 		ll->expected = hdrlen + loosearg.size;
 		ll->have_header = true;

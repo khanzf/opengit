@@ -34,6 +34,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdbool.h>
 
@@ -138,8 +139,9 @@ git_repository_path()
 
 	dir = getcwd(cwd, sizeof(cwd));
 	if (dir == NULL) {
-		fprintf(stderr, "Unable to get current directory: %s\n", strerror(errno));
-		exit(errno);
+		fprintf(stderr, "Unable to get current directory: %s\n",
+		    common_strerror(errno));
+		common_exit(errno);
 	}
 
 	/* XXX Is there a better way to do this? */
@@ -172,7 +174,7 @@ update_branch_pointer(char repodir, char *ref, char *sha)
 
 	reffile = fopen(ref, "w");
 	if (reffile == NULL) {
-		exit(-1);
+		common_exit(-1);
 	}
 	fclose(reffile);
 }
@@ -304,7 +306,7 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 				sig = realloc(commitcontent->gpgsig, size + 1 + tlen + 1);
 				if (sig == NULL) {
 					fprintf(stderr, "Unable to allocate memory\n");
-					exit(ENOMEM);
+					common_exit(ENOMEM);
 				}
 				commitcontent->gpgsig = sig;
 				sig[size] = '\n';
@@ -321,7 +323,7 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 			if (!strncmp(token, "tree ", 5)) {
 				if (!common_sha_hex_valid(token + 5)) {
 					fprintf(stderr, "fatal: bad tree pointer in commit\n");
-					exit(128);
+					common_exit(128);
 				}
 				strlcpy(commitcontent->treesha, token + 5, HASH_SIZE+1);
 			}
@@ -330,19 +332,19 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 
 				if (!common_sha_hex_valid(token + 7)) {
 					fprintf(stderr, "fatal: bad parent in commit\n");
-					exit(128);
+					common_exit(128);
 				}
 				parents = realloc(commitcontent->parent,
 				    sizeof(char *) * (commitcontent->numparent+1));
 				if (parents == NULL) {
 					fprintf(stderr, "Unable to allocate memory\n");
-					exit(ENOMEM);
+					common_exit(ENOMEM);
 				}
 				commitcontent->parent = parents;
 				commitcontent->parent[commitcontent->numparent] = strdup(token + 7);
 				if (commitcontent->parent[commitcontent->numparent] == NULL) {
 					fprintf(stderr, "Unable to allocate memory\n");
-					exit(ENOMEM);
+					common_exit(ENOMEM);
 				}
 				commitcontent->numparent++;
 			}
@@ -353,7 +355,7 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 				    &commitcontent->author_time,
 				    &commitcontent->author_tz)) {
 					fprintf(stderr, "Author not matched\n");
-					exit(128);
+					common_exit(128);
 				}
 			}
 			else if (!strncmp(token, "committer ", 10)) {
@@ -363,7 +365,7 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 				    &commitcontent->committer_time,
 				    &commitcontent->committer_tz)) {
 					fprintf(stderr, "Committer not matched\n");
-					exit(128);
+					common_exit(128);
 				}
 			}
 			else if (!strncmp(token, "gpgsig ", 7)) {
@@ -509,7 +511,7 @@ common_quote_path(const char *name)
 	out = malloc(need ? strlen(name) * 4 + 3 : strlen(name) + 1);
 	if (out == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	if (!need)
 		return (strcpy(out, name));
@@ -541,4 +543,35 @@ common_quote_path(const char *name)
 	*cursor++ = '"';
 	*cursor = '\0';
 	return (out);
+}
+
+/* Held by the one thread that exits */
+static pthread_mutex_t common_exit_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local bool common_exiting;
+
+/*
+ * exit(3), safe when several threads fail at once: the first exits, the
+ * others wait for it to end the process. exit(3) from two threads at once
+ * is undefined.
+ */
+_Noreturn void
+common_exit(int status)
+{
+	/* An atexit handler of this thread that fails ends it at once */
+	if (common_exiting)
+		_exit(status);
+	common_exiting = true;
+	pthread_mutex_lock(&common_exit_lock);
+	exit(status);
+}
+
+/* strerror(3), safe in a thread: each has its own copy of the message */
+const char *
+common_strerror(int error)
+{
+	static _Thread_local char message[128];
+
+	if (strerror_r(error, message, sizeof(message)) != 0)
+		snprintf(message, sizeof(message), "Unknown error: %d", error);
+	return (message);
 }

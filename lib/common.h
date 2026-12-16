@@ -147,6 +147,8 @@ bool			common_sha_has_prefix(const unsigned char *sha,
 			    const char *hex, size_t len);
 bool			common_ref_name_valid(const char *name);
 char			*common_quote_path(const char *name);
+_Noreturn void		common_exit(int status);
+const char		*common_strerror(int error);
 void			parse_commitcontent(struct commitcontent *commitcontent, char *header,
 			    long len);
 void			free_commitcontent(struct commitcontent *commitcontent);

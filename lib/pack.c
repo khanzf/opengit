@@ -91,8 +91,8 @@ pack_map_open(int fd, const char *name, struct pack_map *pm)
 
 	if (fstat(fd, &sb) != 0) {
 		fprintf(stderr, "fatal: cannot stat %s: %s\n", name,
-		    strerror(errno));
-		exit(128);
+		    common_strerror(errno));
+		common_exit(128);
 	}
 	pm->id.dev = sb.st_dev;
 	pm->id.ino = sb.st_ino;
@@ -107,8 +107,8 @@ pack_map_open(int fd, const char *name, struct pack_map *pm)
 	data = mmap(NULL, pm->size, PROT_READ, MAP_SHARED, fd, 0);
 	if (data == MAP_FAILED) {
 		fprintf(stderr, "fatal: unable to map %s: %s\n", name,
-		    strerror(errno));
-		exit(128);
+		    common_strerror(errno));
+		common_exit(128);
 	}
 	pm->data = data;
 }
@@ -193,7 +193,7 @@ pack_map_need(const struct pack_map *pm, size_t end)
 	if (end > pm->size && written >= end) {
 		fprintf(stderr, "fatal: pack larger than %zu bytes, which ogit "
 		    "does not support\n", pm->size);
-		exit(128);
+		common_exit(128);
 	}
 	ps->seen = written < pm->size ? written : pm->size;
 	return (end <= ps->seen);
@@ -393,7 +393,7 @@ static void
 pack_applypatch_corrupt(const char *what)
 {
 	fprintf(stderr, "fatal: corrupt delta in pack file: %s\n", what);
-	exit(128);
+	common_exit(128);
 }
 
 /* Applies a delta to base into objectinfo->data, bounds checking it all */
@@ -421,7 +421,7 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
 	objectinfo->data = malloc(size > 0 ? size : 1);
 	if (objectinfo->data == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	objectinfo->isize = size;
 	out = objectinfo->data;
@@ -556,7 +556,7 @@ pack_known_add(struct pack_resolver *resolver, int obj)
 	return;
 nomem:
 	fprintf(stderr, "Unable to allocate memory\n");
-	exit(ENOMEM);
+	common_exit(ENOMEM);
 }
 
 /* Make room for entry obj, zeroed, without going past the header's count */
@@ -576,7 +576,7 @@ pack_entries_grow(struct pack_resolver *resolver, int obj)
 	    sizeof(*resolver->entries));
 	if (grown == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	memset(grown + resolver->capentries, 0,
 	    (cap - resolver->capentries) * sizeof(*grown));
@@ -625,7 +625,7 @@ pack_defer(struct pack_resolver *resolver, int obj, const unsigned char *want)
 		    sizeof(*resolver->deferred));
 		if (grown == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+			common_exit(ENOMEM);
 		}
 		resolver->deferred = grown;
 	}
@@ -725,7 +725,7 @@ pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *resolver)
 	queue = reallocarray(NULL, resolver->ndeferred, 2 * sizeof(*queue));
 	if (queue == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 
 	for (i = 0; i < resolver->ndeferred; i++)
@@ -766,7 +766,7 @@ pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *resolver)
 	if (unresolved > 0) {
 		fprintf(stderr, "fatal: pack has %d unresolved delta%s\n",
 		    unresolved, unresolved == 1 ? "" : "s");
-		exit(128);
+		common_exit(128);
 	}
 }
 
@@ -987,13 +987,13 @@ pack_mkstemp(const char *path, const char *template, char *tmp, size_t len,
 	if (snprintf(tmp, len, "%.*s%s", slash ? (int)(slash - path + 1) : 0,
 	    path, template) >= (int)len) {
 		fprintf(stderr, "fatal: path too long: %s\n", path);
-		exit(128);
+		common_exit(128);
 	}
 	fd = mkstemp(tmp);
 	if (fd == -1) {
 		fprintf(stderr, "fatal: unable to create temporary file "
-		    "%s: %s\n", tmp, strerror(errno));
-		exit(128);
+		    "%s: %s\n", tmp, common_strerror(errno));
+		common_exit(128);
 	}
 	/* The fd stays writable */
 	mask = umask(0);
@@ -1008,9 +1008,9 @@ pack_rename(const char *from, const char *to)
 {
 	if (rename(from, to) == -1) {
 		fprintf(stderr, "fatal: unable to rename %s to %s: %s\n", from,
-		    to, strerror(errno));
+		    to, common_strerror(errno));
 		(void)unlink(from);
-		exit(128);
+		common_exit(128);
 	}
 }
 
@@ -1046,7 +1046,7 @@ pack_write_rev(int fd, struct packfileinfo *packfileinfo,
 	table = reallocarray(NULL, nobjects > 0 ? nobjects : 1, sizeof(*table));
 	if (order == NULL || table == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	for (int i = 0; i < nobjects; i++) {
 		order[i].offset = index_entry[i].offset;
@@ -1084,9 +1084,9 @@ pack_finish_tmp(int fd, const char *tmp)
 		pack_write_errno = errno;
 	if (pack_write_errno != 0) {
 		fprintf(stderr, "fatal: unable to write %s: %s\n", tmp,
-		    strerror(pack_write_errno));
+		    common_strerror(pack_write_errno));
 		(void)unlink(tmp);
-		exit(128);
+		common_exit(128);
 	}
 }
 
@@ -1218,7 +1218,7 @@ pack_dcache_get_locked(const struct dcache_pack *pack, unsigned long offset,
 	obj->data = malloc(entry->size > 0 ? entry->size : 1);
 	if (obj->data == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	memcpy(obj->data, entry->data, entry->size);
 	obj->size = entry->size;
@@ -1459,7 +1459,7 @@ pack_list_new(const char *dir, const struct pack_list *old, int room)
 	list = malloc(sizeof(*list) + sizeof(list->pc[0]) * (count + room));
 	if (list == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	strlcpy(list->dir, dir, sizeof(list->dir));
 	list->count = count;
@@ -1507,7 +1507,7 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 	close(fd);
 	if (pc->idxmap == MAP_FAILED) {
 		fprintf(stderr, "mmap(2) error on %s, exiting.\n", idxpath);
-		exit(128);
+		common_exit(128);
 	}
 
 	/* The .idx must hold its header, fan-out, names, CRCs and offsets */
@@ -1529,7 +1529,7 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 	pc->map = malloc(sizeof(*pc->map));
 	if (pc->map == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	/* Mapped once: every read after this is from memory */
 	pack_map_open(fd, packpath, pc->map);
@@ -1619,7 +1619,7 @@ pack_cache_scan(void)
 		if (grown == NULL ||
 		    (grown[nfound] = malloc(sizeof(pc))) == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+			common_exit(ENOMEM);
 		}
 		found = grown;
 		*found[nfound++] = pc;
@@ -1642,7 +1642,7 @@ pack_cache_check_offset(const struct pack_cache *pc, off_t offset)
 	if (offset < 12 || (size_t)offset + HASH_BIN_SIZE + 2 > pc->map->size) {
 		fprintf(stderr, "fatal: index points outside its pack: %s\n",
 		    pc->idxpath);
-		exit(128);
+		common_exit(128);
 	}
 }
 
@@ -1703,7 +1703,7 @@ pack_find_prefix(const char *hex, size_t len,
 	packs = malloc(sizeof(*packs) * (npacks + 1));
 	if (packs == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	memcpy(packs, list->pc, sizeof(*packs) * npacks);
 	pack_list_read_done();
@@ -1793,11 +1793,11 @@ pack_parse_header(const struct pack_map *pm, struct packfileinfo *packfileinfo,
 
 	if (!pack_map_need(pm, 4) || memcmp(pm->data, "PACK", 4)) {
 		fprintf(stderr, "error: bad object header. Git repository may be corrupt.\n");
-		exit(128);
+		common_exit(128);
 	}
 	if (!pack_map_need(pm, 12)) {
 		fprintf(stderr, "fatal: pack file truncated\n");
-		exit(128);
+		common_exit(128);
 	}
 	if (packctx != NULL)
 		SHA1_Update(packctx, pm->data, 12);
@@ -1807,7 +1807,7 @@ pack_parse_header(const struct pack_map *pm, struct packfileinfo *packfileinfo,
 	if (packfileinfo->version != 2) {
 		fprintf(stderr, "error: unsupported version: %d\n",
 		    packfileinfo->version);
-		exit(128);
+		common_exit(128);
 	}
 
 	nobjects = ntohl(nobjects);
@@ -1819,7 +1819,7 @@ pack_parse_header(const struct pack_map *pm, struct packfileinfo *packfileinfo,
 	if (nobjects > INT_MAX || (pm->stream == NULL &&
 	    nobjects > (pm->size >= 32 ? (pm->size - 32) / 9 : 0))) {
 		fprintf(stderr, "fatal: pack claims more objects than it can hold\n");
-		exit(128);
+		common_exit(128);
 	}
 	packfileinfo->nobjects = nobjects;
 
@@ -1848,7 +1848,7 @@ pack_index_objects(int packfd, struct pack_stream *ps,
 	}
 	if (!pack_map_need(&pm, 32)) {
 		fprintf(stderr, "fatal: pack file truncated\n");
-		exit(128);
+		common_exit(128);
 	}
 
 	offset = pack_parse_header(&pm, packfileinfo, packctx);
@@ -1861,7 +1861,7 @@ pack_index_objects(int packfd, struct pack_stream *ps,
 	if ((size_t)offset + HASH_BIN_SIZE != end || !pack_map_need(&pm, end) ||
 	    memcmp(pm.data + offset, packfileinfo->sha, HASH_BIN_SIZE) != 0) {
 		fprintf(stderr, "fatal: pack is corrupted (SHA1 mismatch)\n");
-		exit(128);
+		common_exit(128);
 	}
 	pack_map_close(&pm);
 	return (index_entry);
@@ -1897,7 +1897,7 @@ static _Noreturn void
 pack_corrupt(const char *what)
 {
 	fprintf(stderr, "fatal: corrupt pack: %s\n", what);
-	exit(128);
+	common_exit(128);
 }
 
 /* Read the object header byte at *pos, or die if the pack is cut short */
@@ -2112,7 +2112,7 @@ pack_hmemo_read(const struct pack_map *pm, unsigned long offset,
 	memo = malloc(sizeof(*memo));
 	if (memo == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	*memo = *out;
 	pthread_mutex_lock(&hmemo_lock);
@@ -2198,7 +2198,7 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
 	return;
 nomem:
 	fprintf(stderr, "Unable to allocate memory\n");
-	exit(ENOMEM);
+	common_exit(ENOMEM);
 }
 
 /*
@@ -2263,11 +2263,11 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 	if (idxsize < 8 + sizeof(struct fan) + 40 ||
 	    memcmp(idxmap, "\xff\x74\x4f\x63", 4)) {
 		fprintf(stderr, "Header signature does not match index version 2.\n");
-		exit(128);
+		common_exit(128);
 	}
 	if (idxmap[7] != 2 || idxmap[4] || idxmap[5] || idxmap[6]) {
 		fprintf(stderr, "opengit currently only supports version 2. Exiting.\n");
-		exit(128);
+		common_exit(128);
 	}
 	idx_offset = 8;
 
@@ -2277,7 +2277,7 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 	// Names, CRCs and offsets, then the two checksums, must all be there
 	if (nelements > (idxsize - idx_offset - sizeof(struct fan) - 40) / 28) {
 		fprintf(stderr, "fatal: index file is too small\n");
-		exit(128);
+		common_exit(128);
 	}
 	// Move to SHA entries
 	idx_offset += sizeof(struct fan);
@@ -2323,13 +2323,13 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 	off32 &= 0x7fffffff;
 	if (large_table + ((size_t)off32 + 1) * 8 > idxsize - 40) {
 		fprintf(stderr, "fatal: index file is corrupt (large offset)\n");
-		exit(128);
+		common_exit(128);
 	}
 	memcpy(&off64, idxmap + large_table + (size_t)off32 * 8, 8);
 	off64 = be64toh(off64);
 	if (off64 > INT64_MAX) {
 		fprintf(stderr, "fatal: index file is corrupt (large offset)\n");
-		exit(128);
+		common_exit(128);
 	}
 	return ((off_t)off64);
 }
@@ -2354,7 +2354,7 @@ pack_content_handler(char *sha, packhandler packhandler, void *parg)
 	offset = pack_lookup(sha, &pc);
 	if (offset == -1) {
 		fprintf(stderr, "fatal: ogit: Cannot retrieve %s\n", sha);
-		exit(128);
+		common_exit(128);
 	}
 	/* Also resolves the delta chain, see pack_object_header */
 	pack_object_header(pc->map, offset, &objectinfo, NULL,
@@ -2366,7 +2366,7 @@ pack_content_handler(char *sha, packhandler packhandler, void *parg)
 		base[40] = '\0';
 		fprintf(stderr, "fatal: corrupt pack: delta base %s is not in "
 		    "the pack: %s\n", base, pc->idxpath);
-		exit(128);
+		common_exit(128);
 	}
 
 	packhandler(&objectinfo, parg);

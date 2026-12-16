@@ -34,9 +34,10 @@
 
 #include <sys/param.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,21 +51,12 @@
 #include "worktree.h"
 #include "twoway.h"
 
-/* Fewer files than this are written by one process, as git does */
+/* Fewer files than this are written by one thread, as git does */
 #define TWOWAY_PARALLEL_MIN	100
 /* Files given to a worker at a time: neighbors share directories */
 #define TWOWAY_CHUNK		64
 #define TWOWAY_MAX_WORKERS	16
 
-/* What a worker tells the parent of a file it wrote */
-struct twoway_report {
-	size_t		pos;		/* Its place in the todo list */
-	struct stat	st;
-};
-
-/* One fits in a pipe write, so reports from two workers never mix */
-_Static_assert(sizeof(struct twoway_report) <= PIPE_BUF,
-    "a report must be written atomically");
 /* Without checkout.workers: past this, files are written no faster */
 #define TWOWAY_DEFAULT_WORKERS	4
 
@@ -84,7 +76,7 @@ twoway_list_add(struct twoway_list *list, const char *path, size_t len)
 	list->path[list->n] = strndup(path, len);
 	if (list->path[list->n] == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	list->n++;
 }
@@ -158,7 +150,7 @@ twoway_unseen(struct twoway *tw, const char *path)
 
 	quoted = common_quote_path(path);
 	fprintf(stderr, "error: cannot stat '%s': %s\n", quoted,
-	    strerror(saved));
+	    common_strerror(saved));
 	free(quoted);
 	tw->unseen++;
 }
@@ -233,7 +225,7 @@ twoway_collect(const char *path, const struct tree_entry *old,
 	change->path = strdup(path);
 	if (change->path == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	if (old != NULL) {
 		change->has_old = true;
@@ -367,7 +359,7 @@ twoway_commit_tree(const char *sha, uint8_t *tree)
 
 	if (!commit_read(sha, &cc) || !common_sha_hex_valid(cc.treesha)) {
 		fprintf(stderr, "fatal: unable to read commit %s\n", sha);
-		exit(128);
+		common_exit(128);
 	}
 	sha_str_to_bin_network(cc.treesha, tree);
 	free_commitcontent(&cc);
@@ -475,7 +467,7 @@ twoway_update_index(struct twoway *tw, const struct stat *written)
 	gone = calloc(ix->entries + 1, sizeof(*gone));
 	if (gone == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	for (i = 0; i < tw->nchange; i++) {
 		change = &tw->change[i];
@@ -552,11 +544,11 @@ twoway_workers_check(void)
 	fprintf(stderr, "fatal: bad numeric config value '%s' for "
 	    "'checkout.workers' in file .git/config: %s\n", s->workers_value,
 	    s->workers_error);
-	exit(128);
+	common_exit(128);
 }
 
 /*
- * How many processes to write n files with, 1 for this one alone. git's
+ * How many threads to write n files with, 1 for this one alone. git's
  * checkout.workers says: below 1 one per CPU, else that many. Unset, ogit
  * takes one per CPU up to TWOWAY_DEFAULT_WORKERS, though git takes 1.
  */
@@ -580,154 +572,106 @@ twoway_workers(size_t n)
 	return ((int)MIN(workers, TWOWAY_MAX_WORKERS));
 }
 
+/* What the writing threads share */
+struct twoway_writers {
+	const struct twoway	*tw;
+	const size_t		*todo;		/* The files to write */
+	size_t			 n;
+	struct stat		*written;	/* Each one's stat, by change */
+	atomic_size_t		 next;		/* Start of the next chunk */
+	pthread_mutex_t		 lock;		/* Held for done and running */
+	pthread_cond_t		 changed;	/* Signaled when either changes */
+	size_t			 done;		/* Files written */
+	int			 running;	/* Threads still writing */
+};
+
 /*
- * In a worker: write every file of todo in this worker's chunks, telling
- * the parent of each and its stat on fd, then end without the parent's
- * atexit handlers
+ * In a thread: take chunks of the files in turn and write them, noting
+ * each one's stat. A failure ends the whole process, as without threads.
  */
-static void
-twoway_worker(const struct twoway *tw, const size_t *todo, size_t n,
-    int worker, int nworkers, int fd)
+static void *
+twoway_writer(void *arg)
 {
+	struct twoway_writers *w = arg;
 	const struct twoway_change *change;
-	struct twoway_report report;
-	ssize_t sent;
+	size_t first, last;
 
-	memset(&report, 0, sizeof(report));
-	for (size_t i = 0; i < n; i++) {
-		if ((int)((i / TWOWAY_CHUNK) % nworkers) != worker)
-			continue;
-		change = &tw->change[todo[i]];
-		worktree_write(change->path, change->newmode, change->newsha,
-		    &report.st);
-		report.pos = i;
-		while ((sent = write(fd, &report, sizeof(report))) == -1 &&
-		    errno == EINTR)
-			;
-		if (sent != (ssize_t)sizeof(report)) {
-			fprintf(stderr, "fatal: unable to report %s: %s\n",
-			    common_quote_path(change->path),
-			    sent == -1 ? strerror(errno) : "short write");
-			_exit(128);
+	while ((first = atomic_fetch_add(&w->next, TWOWAY_CHUNK)) < w->n) {
+		last = MIN(first + TWOWAY_CHUNK, w->n);
+		for (size_t i = first; i < last; i++) {
+			change = &w->tw->change[w->todo[i]];
+			worktree_write(change->path, change->newmode,
+			    change->newsha, &w->written[w->todo[i]]);
 		}
+		pthread_mutex_lock(&w->lock);
+		w->done += last - first;
+		pthread_cond_signal(&w->changed);
+		pthread_mutex_unlock(&w->lock);
 	}
-	_exit(0);
+	worktree_forget();
+	pthread_mutex_lock(&w->lock);
+	w->running--;
+	pthread_cond_signal(&w->changed);
+	pthread_mutex_unlock(&w->lock);
+	return (NULL);
 }
 
 /*
- * Take the whole reports at the start of buf, have bytes long, into
- * written. Return how many bytes were taken, or -1 for a bad report.
- */
-static ssize_t
-twoway_take_reports(const char *buf, size_t have, const size_t *todo,
-    size_t n, bool *reported, struct stat *written, struct progress *meter,
-    uintmax_t *done)
-{
-	struct twoway_report report;
-	size_t used = 0;
-
-	for (; have - used >= sizeof(report); used += sizeof(report)) {
-		memcpy(&report, buf + used, sizeof(report));
-		if (report.pos >= n || reported[report.pos])
-			return (-1);
-		reported[report.pos] = true;
-		written[todo[report.pos]] = report.st;
-		progress_update(meter, ++*done);
-	}
-	return ((ssize_t)used);
-}
-
-/*
- * Write the files of todo with nworkers processes, counting them on meter
+ * Write the files of todo with nworkers threads, counting them on meter
  * and putting their stat in written. A directory two need is made by
- * whichever comes first, as worktree_write takes one that exists. Exit if
- * a worker failed: it said why.
+ * whichever comes first, as worktree_write takes one that exists.
  */
 static void
 twoway_write_parallel(struct twoway *tw, const size_t *todo, size_t n,
     int nworkers, struct stat *written, struct progress *meter,
     uintmax_t *done)
 {
-	pid_t pid[TWOWAY_MAX_WORKERS];
-	char buf[sizeof(struct twoway_report) * 16];
-	size_t have = 0, nreported;
-	ssize_t got, used = 0;
-	bool *reported;
-	int fds[2], status, started = 0;
-	bool failed = false;
+	pthread_t thread[TWOWAY_MAX_WORKERS];
+	struct twoway_writers w;
+	int started = 0;
 
-	reported = calloc(n + 1, sizeof(*reported));
-	if (reported == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+	memset(&w, 0, sizeof(w));
+	w.tw = tw;
+	w.todo = todo;
+	w.n = n;
+	w.written = written;
+	atomic_init(&w.next, 0);
+	pthread_mutex_init(&w.lock, NULL);
+	pthread_cond_init(&w.changed, NULL);
+	w.running = nworkers;
+	for (; started < nworkers; started++)
+		if (pthread_create(&thread[started], NULL, twoway_writer,
+		    &w) != 0)
+			break;
+	pthread_mutex_lock(&w.lock);
+	w.running -= nworkers - started;
+	pthread_mutex_unlock(&w.lock);
+	/* With no thread to be had, write them all here */
+	if (started == 0) {
+		w.running = 1;
+		twoway_writer(&w);
 	}
 
-	if (pipe(fds) != 0) {
-		fprintf(stderr, "fatal: unable to create a pipe: %s\n",
-		    strerror(errno));
-		exit(128);
+	/* The meter is this thread's alone */
+	pthread_mutex_lock(&w.lock);
+	while (w.running > 0) {
+		pthread_cond_wait(&w.changed, &w.lock);
+		progress_update(meter, *done + w.done);
 	}
-	/* Nothing buffered may be written twice, once by a child */
-	fflush(NULL);
-	for (; started < nworkers; started++) {
-		pid[started] = fork();
-		if (pid[started] == -1) {
-			fprintf(stderr, "fatal: unable to fork: %s\n",
-			    strerror(errno));
-			failed = true;
-			break;
-		}
-		if (pid[started] == 0) {
-			close(fds[0]);
-			twoway_worker(tw, todo, n, started, nworkers, fds[1]);
-		}
-	}
-	close(fds[1]);
-	while (used != -1 &&
-	    (got = read(fds[0], buf + have, sizeof(buf) - have)) != 0) {
-		if (got == -1) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-		have += got;
-		used = twoway_take_reports(buf, have, todo, n, reported,
-		    written, meter, done);
-		if (used != -1) {
-			memmove(buf, buf + used, have - used);
-			have -= used;
-		}
-	}
-	close(fds[0]);
-	for (int i = 0; i < started; i++) {
-		while (waitpid(pid[i], &status, 0) == -1)
-			if (errno != EINTR) {
-				status = -1;
-				break;
-			}
-		if (status == -1 || !WIFEXITED(status) ||
-		    WEXITSTATUS(status) != 0)
-			failed = true;
-	}
-	/* Every file written must have been told of once */
-	nreported = 0;
-	for (size_t i = 0; i < n; i++)
-		nreported += reported[i];
-	free(reported);
-	if (!failed && (used == -1 || have != 0 || nreported != n)) {
-		fprintf(stderr, "fatal: a worker did not report the files it "
-		    "wrote\n");
-		failed = true;
-	}
-	if (failed)
-		exit(128);
+	pthread_mutex_unlock(&w.lock);
+	for (int i = 0; i < started; i++)
+		pthread_join(thread[i], NULL);
+	*done += w.done;
+	progress_update(meter, *done);
+	pthread_cond_destroy(&w.changed);
+	pthread_mutex_destroy(&w.lock);
 }
 
 /*
  * Change the work tree and then tw's index. Remove first, so a file can
  * take a directory's place, then write. Paths come sorted so directories
  * come before what is in them. Count each file on meter, unless NULL.
- * With enough files, the writing is shared by several processes.
+ * With enough files, the writing is shared by several threads.
  */
 void
 twoway_apply(struct twoway *tw, struct progress *meter)

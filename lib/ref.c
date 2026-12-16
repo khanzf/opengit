@@ -123,12 +123,12 @@ ref_read_packed(void)
 	}
 	if (sb.st_size > REF_PACKED_MAX) {
 		fprintf(stderr, "fatal: %s is too large\n", path);
-		exit(128);
+		common_exit(128);
 	}
 	ref_packed = malloc(sb.st_size + 1);
 	if (ref_packed == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	while (off < (size_t)sb.st_size) {
 		nread = read(fd, ref_packed + off, sb.st_size - off);
@@ -298,7 +298,7 @@ ref_add_match(const unsigned char *sha, void *arg)
 		    HASH_BIN_SIZE);
 		if (grown == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+			common_exit(ENOMEM);
 		}
 		matches->shas = grown;
 	}
@@ -407,7 +407,7 @@ ref_object_content(const char *hex, size_t *size)
 	content = malloc(*size + 1);
 	if (content == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	memcpy(content, (char *)dobj.data + hdr, *size);
 	content[*size] = '\0';
@@ -445,7 +445,7 @@ ref_describe_commit(char *hex)
 	ref_short_date(cc.author_time, cc.author_tz, date, sizeof(date));
 	if (asprintf(&desc, "commit %s - %s", date, subject) == -1) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	free(subject);
 	free_commitcontent(&cc);
@@ -488,7 +488,7 @@ ref_describe_tag(char *hex)
 	ref_short_date(when, NULL, date, sizeof(date));
 	if (asprintf(&desc, "tag %s - %s", date, name) == -1) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	free(content);
 	return (desc);
@@ -521,7 +521,7 @@ ref_print_ambiguous(const char *hex, struct ref_matches *matches)
 	cand = reallocarray(NULL, matches->n, sizeof(*cand));
 	if (cand == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	for (size_t i = 0; i < matches->n; i++) {
 		memcpy(cand[i].sha, matches->shas + i * HASH_BIN_SIZE,
@@ -556,7 +556,7 @@ ref_print_ambiguous(const char *hex, struct ref_matches *matches)
 		}
 		if (desc == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+			common_exit(ENOMEM);
 		}
 		fprintf(stderr, "hint:   %.*s %s\n", ref_abbrev_len(cand[i].sha,
 		    min), sha, desc);
@@ -730,18 +730,19 @@ ref_write_file(const char *name, const char *content)
 			    "file may be stale\n", name, lock);
 		else
 			fprintf(stderr, "error: cannot lock ref '%s': Unable to "
-			    "create '%s': %s\n", name, lock, strerror(errno));
+			    "create '%s': %s\n", name, lock,
+			    common_strerror(errno));
 		return (false);
 	}
 	if (write(fd, content, len) != (ssize_t)len || close(fd) != 0) {
 		fprintf(stderr, "error: cannot update ref '%s': %s\n", name,
-		    strerror(errno));
+		    common_strerror(errno));
 		unlink(lock);
 		return (false);
 	}
 	if (rename(lock, path) != 0) {
 		fprintf(stderr, "error: cannot update ref '%s': %s\n", name,
-		    strerror(errno));
+		    common_strerror(errno));
 		unlink(lock);
 		return (false);
 	}

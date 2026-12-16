@@ -50,12 +50,12 @@ buffer_cb(unsigned char *buf, int size, int deflated_size, void *arg)
 	    (unsigned long)size > OGIT_MAX_OBJECT_SIZE - decompressed_object->size) {
 		fprintf(stderr, "fatal: object larger than 1 GiB, which ogit does "
 		    "not support\n");
-		exit(128);
+		common_exit(128);
 	}
 	grown = realloc(decompressed_object->data, decompressed_object->size + size);
 	if (grown == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	decompressed_object->data = grown;
 	memcpy(decompressed_object->data + decompressed_object->size, buf, size);
@@ -121,7 +121,7 @@ static _Noreturn void
 zlib_inflate_corrupt(const char *what)
 {
 	fprintf(stderr, "fatal: corrupt object in pack: %s\n", what);
-	exit(128);
+	common_exit(128);
 }
 
 /* With strict, the stream must inflate to exactly expected bytes */
@@ -155,7 +155,7 @@ zlib_inflate_stream(int sourcefd, deflated_handler deflated_handler, void *darg,
 			(void)inflateEnd(&strm);
 			perror("read from source file");
 			if (strict)
-				exit(128);
+				common_exit(128);
 			return (Z_ERRNO);
 		}
 		if (strm.avail_in == 0)

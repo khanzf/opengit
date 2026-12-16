@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -110,6 +111,8 @@ static struct attr_file	 *attr_info;	/* .git/info/attributes */
 static struct attr_macro *attr_macros;
 static size_t		  attr_nmacros;
 static bool		  attr_ready;
+/* Held to read or change any of the above, so threads may share them */
+static pthread_mutex_t	  attr_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void *
 attr_alloc(void *ptr, size_t count, size_t size)
@@ -125,7 +128,7 @@ attr_strndup(const char *str, size_t len)
 	copy = strndup(str, len);
 	if (copy == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	return (copy);
 }
@@ -330,7 +333,7 @@ attr_cache_put(struct attr_file *file)
 		attr_cache = calloc(attr_capcache, sizeof(*attr_cache));
 		if (attr_cache == NULL) {
 			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
+			common_exit(ENOMEM);
 		}
 		attr_ncache = 0;
 		for (i = 0; i < oldcap; i++)
@@ -372,7 +375,7 @@ attr_load(const char *dir)
 	file = calloc(1, sizeof(*file));
 	if (file == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	file->dir = attr_strndup(dir, strlen(dir));
 	if ((size_t)snprintf(path, sizeof(path), "%s%s.gitattributes", dir,
@@ -400,7 +403,7 @@ attr_load_info(void)
 	attr_info = calloc(1, sizeof(*attr_info));
 	if (attr_info == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	attr_info->dir = attr_strndup("", 0);
 	snprintf(path, sizeof(path), "%s/info/attributes", dotgitpath);
@@ -415,7 +418,7 @@ attr_load_info(void)
 	data = malloc(st.st_size + 1);
 	if (data == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	while (total < (size_t)st.st_size && (nread = read(fd, data + total,
 	    st.st_size - total)) > 0)
@@ -548,7 +551,7 @@ attr_match_path(const char *pattern, const char *path)
 	can = calloc((size_t)(np + 1) * (ns + 1), sizeof(*can));
 	if (can == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	can[np * (ns + 1) + ns] = true;
 	for (int i = np - 1; i >= 0; i--)
@@ -614,12 +617,9 @@ attr_text(enum attr_state state)
 	}
 }
 
-/*
- * What git does with the line endings of path, a file from the top of the
- * work tree. core.autocrlf and core.eol are taken as unset: LF is native.
- */
-enum attr_eol
-attr_eol(const char *path)
+/* attr_eol, holding attr_lock */
+static enum attr_eol
+attr_eol_locked(const char *path)
 {
 	enum attr_state state[ATTR_COUNT] = { ATTR_UNTOUCHED };
 	char dir[PATH_MAX];
@@ -666,6 +666,21 @@ attr_eol(const char *path)
 	}
 }
 
+/*
+ * What git does with the line endings of path, a file from the top of the
+ * work tree. core.autocrlf and core.eol are taken as unset: LF is native.
+ */
+enum attr_eol
+attr_eol(const char *path)
+{
+	enum attr_eol eol;
+
+	pthread_mutex_lock(&attr_lock);
+	eol = attr_eol_locked(path);
+	pthread_mutex_unlock(&attr_lock);
+	return (eol);
+}
+
 static void
 attr_file_free(struct attr_file *file)
 {
@@ -682,6 +697,7 @@ attr_file_free(struct attr_file *file)
 void
 attr_reset(void)
 {
+	pthread_mutex_lock(&attr_lock);
 	for (size_t i = 0; i < attr_capcache; i++)
 		attr_file_free(attr_cache[i]);
 	free(attr_cache);
@@ -695,6 +711,7 @@ attr_reset(void)
 	attr_macros = NULL;
 	attr_nmacros = 0;
 	attr_ready = false;
+	pthread_mutex_unlock(&attr_lock);
 }
 
 /* Count what buf holds, one chunk of a file after another */
@@ -875,7 +892,7 @@ attr_smudge(const char *buf, size_t len, size_t *outlen)
 	result = malloc(len + extra + 1);
 	if (result == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		common_exit(ENOMEM);
 	}
 	for (size_t i = 0; i < len; i++) {
 		if (buf[i] == '\n' && (i == 0 || buf[i - 1] != '\r'))
