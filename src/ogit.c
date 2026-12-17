@@ -51,7 +51,9 @@ extern int log_main();
 static struct cmd cmds[] = {
 	{"remote",		remote_main},
 	{"init",		init_main},
+#ifdef NOTYET
 	{"hash-object",		hash_object_main},
+#endif
 	{"update-index",	update_index_main},
 	{"cat-file",		cat_file_main},
 	{"log",			log_main},
