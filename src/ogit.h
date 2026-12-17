@@ -31,9 +31,22 @@
 #include <stdbool.h>
 #include <limits.h>
 
+/* What a command is used for, in the order help lists them */
+enum cmd_group {
+	CMD_START,
+	CMD_CHANGE,
+	CMD_EXAMINE,
+	CMD_GROW,
+	CMD_COLLABORATE,
+	CMD_LOW_LEVEL,
+	CMD_UNLISTED			/* Runs, but help does not list it */
+};
+
 struct cmd {
 	const char	*c_arg;
 	int		(*c_func)(int argc, char *argv[]);
+	enum cmd_group	 c_group;
+	const char	*c_help;	/* One line for help */
 };
 
 

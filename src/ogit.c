@@ -49,22 +49,48 @@ extern int remote_main();
 extern int log_main();
 
 static struct cmd cmds[] = {
-	{"remote",		remote_main},
-	{"init",		init_main},
+	{"remote",		remote_main,		CMD_COLLABORATE,
+	    "List or remove the remote repositories"},
+	{"init",		init_main,		CMD_START,
+	    "Create an empty repository, or set up an existing one again"},
 #ifdef NOTYET
-	{"hash-object",		hash_object_main},
+	{"hash-object",		hash_object_main,	CMD_LOW_LEVEL,
+	    "Compute an object's ID, and write the object"},
 #endif
-	{"update-index",	update_index_main},
-	{"cat-file",		cat_file_main},
-	{"log",			log_main},
-	{"clone",		clone_main},
-	{"fetch",		fetch_main},
-	{"index-pack",		index_pack_main},
-	{"merge",		merge_main},
-	{"pull",		pull_main},
-	{"diff",		diff_main},
-	{"checkout",		checkout_main}
+	/* It only reads the index for now */
+	{"update-index",	update_index_main,	CMD_UNLISTED,	NULL},
+	{"cat-file",		cat_file_main,		CMD_LOW_LEVEL,
+	    "Show an object's type, size or contents"},
+	{"log",			log_main,		CMD_EXAMINE,
+	    "Show the commit history"},
+	{"clone",		clone_main,		CMD_START,
+	    "Copy a repository into a new directory"},
+	{"fetch",		fetch_main,		CMD_COLLABORATE,
+	    "Download commits and branches from a remote repository"},
+	{"index-pack",		index_pack_main,	CMD_LOW_LEVEL,
+	    "Build the index file for a pack file"},
+	{"merge",		merge_main,		CMD_GROW,
+	    "Fast-forward the current branch to another commit"},
+	{"pull",		pull_main,		CMD_COLLABORATE,
+	    "Fetch, then fast-forward the current branch"},
+	{"diff",		diff_main,		CMD_EXAMINE,
+	    "Show changes in the work tree, or since a commit"},
+	{"checkout",		checkout_main,		CMD_CHANGE,
+	    "Switch branches, or restore files"}
 };
+
+/* Each group's heading, by enum cmd_group */
+static const char *cmd_groups[] = {
+	"start a working area",
+	"work on the current change",
+	"examine the history and state",
+	"grow the history",
+	"collaborate",
+	"low-level commands"
+};
+
+static const char ogit_usage_line[] =
+    "usage: ogit [-h | --help] <command> [<args>]\n";
 
 bool color = true;
 
@@ -92,33 +118,40 @@ parse_color_opt(const char *optarg)
 	}
 }
 
-static void
-usage()
+static int
+ogit_cmd_cmp(const void *first, const void *second)
 {
-	printf("usage: ogit <command> [<args>]\n\n");
-	printf("These are common OpenGit commands used in various situations:\n\n");
-	printf("start a working area\n");
-	printf("   clone         Clone a repository into a new directory\n");
-	printf("   init          Create an empty Git repository or reinitialize an existing one\n");
-	printf("\n");
-	printf("work on the current change\n");
-	printf("   checkout      Switch branches or restore working tree files\n");
-	printf("\n");
-	printf("Examine the history and state\n");
-	printf("   diff          Show changes between commits, commit and working tree, etc\n");
-	printf("\n");
-	printf("Repository management\n");
-	printf("   fetch         Download objects and refs from another repository\n");
-	printf("   merge         Join two or more development histories together\n");
-	printf("   pull          Fetch from and integrate with another repository or a local branch\n");
-	printf("   remote        Manage set of tracked repositories\n");
-	printf("\n");
-	printf("plumming commands\n");
-	printf("   cat-file      Check object existence or emit object contents\n");
-	printf("   hash-object   Computes object ID and optionally create an object from a file\n");
-	printf("   update-index  Register file contents in the working tree to the index\n");
-	printf("\n");
-	exit(1);
+	return (strcmp((*(const struct cmd * const *)first)->c_arg,
+	    (*(const struct cmd * const *)second)->c_arg));
+}
+
+/* Print the usage line, then the listed commands by group, sorted */
+static void
+ogit_usage(void)
+{
+	const struct cmd *ingroup[nitems(cmds)];
+	size_t nfound;
+	int width = 0;
+
+	for (int i = 0; i < cmd_count; i++)
+		if (cmds[i].c_group != CMD_UNLISTED &&
+		    (int)strlen(cmds[i].c_arg) > width)
+			width = strlen(cmds[i].c_arg);
+	printf("%s\nThese are the ogit commands, by what they are used for:\n",
+	    ogit_usage_line);
+	for (size_t group = 0; group < nitems(cmd_groups); group++) {
+		nfound = 0;
+		for (int i = 0; i < cmd_count; i++)
+			if (cmds[i].c_group == (enum cmd_group)group)
+				ingroup[nfound++] = &cmds[i];
+		if (nfound == 0)
+			continue;
+		qsort(ingroup, nfound, sizeof(ingroup[0]), ogit_cmd_cmp);
+		printf("\n%s\n", cmd_groups[group]);
+		for (size_t i = 0; i < nfound; i++)
+			printf("   %-*s   %s\n", width, ingroup[i]->c_arg,
+			    ingroup[i]->c_help);
+	}
 }
 
 int
@@ -126,18 +159,30 @@ main(int argc, char *argv[])
 {
 	int ch;
 
-	if (argc == 1)
-		usage();
-
-	for (ch = 0; ch < cmd_count; ch++) {
-		if (strncmp(cmds[ch].c_arg, argv[1], strlen(cmds[ch].c_arg)) == 0 &&
-		    strncmp(cmds[ch].c_arg, argv[1], strlen(argv[1])) == 0) {
-			break;
-		}
+	if (argc == 1) {
+		ogit_usage();
+		return (1);
+	}
+	if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0 ||
+	    strcmp(argv[1], "-h") == 0) {
+		ogit_usage();
+		return (0);
+	}
+	/* As git: an option it does not know, then the usage line alone */
+	if (argv[1][0] == '-') {
+		fprintf(stderr, "unknown option: %s\n%s", argv[1],
+		    ogit_usage_line);
+		return (129);
 	}
 
-	if (ch == cmd_count)
-		usage();
+	for (ch = 0; ch < cmd_count; ch++)
+		if (strcmp(cmds[ch].c_arg, argv[1]) == 0)
+			break;
+	if (ch == cmd_count) {
+		fprintf(stderr, "ogit: '%s' is not an ogit command. "
+		    "See 'ogit --help'.\n", argv[1]);
+		return (1);
+	}
 
 	return (cmds[ch].c_func(argc, argv));
 }
