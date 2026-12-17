@@ -33,6 +33,7 @@
 
 #include "lib/common.h"
 #include "update-index.h"
+#include "branch.h"
 #include "hash-object.h"
 #include "index-pack.h"
 #include "cat-file.h"
@@ -76,7 +77,9 @@ static struct cmd cmds[] = {
 	{"diff",		diff_main,		CMD_EXAMINE,
 	    "Show changes in the work tree, or since a commit"},
 	{"checkout",		checkout_main,		CMD_CHANGE,
-	    "Switch branches, or restore files"}
+	    "Switch branches, or restore files"},
+	/* Listed once it does more than say so */
+	{"branch",		branch_main,		CMD_UNLISTED,	NULL}
 };
 
 /* Each group's heading, by enum cmd_group */
