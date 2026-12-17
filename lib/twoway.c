@@ -369,7 +369,8 @@ twoway_commit_tree(const char *sha, uint8_t *tree)
  * Load the index into tw and check that moving from head to sha loses
  * nothing: no local change to a path that changes, nothing untracked where
  * a path is added. Print git's errors and return false if something would
- * be lost. Call with the index locked, and twoway_free after.
+ * be lost. Call with the index locked, and twoway_free after. A NULL head
+ * is no commit at all, as in a clone: every path of sha is added.
  */
 bool
 twoway_check(struct twoway *tw, const char *head, const char *sha,
@@ -394,9 +395,10 @@ twoway_check(struct twoway *tw, const char *head, const char *sha,
 		tw->index_time_known = true;
 	}
 	index_load(&tw->index);
-	twoway_commit_tree(head, old);
+	if (head != NULL)
+		twoway_commit_tree(head, old);
 	twoway_commit_tree(sha, new);
-	tree_diff(old, new, twoway_collect, tw);
+	tree_diff(head != NULL ? old : NULL, new, twoway_collect, tw);
 	for (size_t i = 0; i < tw->nchange; i++)
 		twoway_check_change(tw, &tw->change[i]);
 
@@ -453,7 +455,7 @@ twoway_update_index(struct twoway *tw, const struct stat *written)
 {
 	struct indextree *ix = &tw->index;
 	struct dircleaf *add = NULL, *leaf;
-	size_t nadd = 0, live = 0, i, addpos, dest;
+	size_t nadd = 0, capadd = 0, live = 0, i, addpos, dest;
 	struct twoway_change *change;
 	bool *gone;
 
@@ -480,7 +482,11 @@ twoway_update_index(struct twoway *tw, const struct stat *written)
 		} else if (leaf != NULL)
 			twoway_index_entry(leaf, change, &written[i]);
 		else {
-			add = commit_alloc(add, nadd + 1, sizeof(*add));
+			/* Doubled, as a clone adds every entry */
+			if (nadd + 1 >= capadd) {
+				capadd = capadd > 0 ? capadd * 2 : 64;
+				add = commit_alloc(add, capadd, sizeof(*add));
+			}
 			twoway_index_entry(&add[nadd++], change, &written[i]);
 		}
 	}
@@ -496,6 +502,13 @@ twoway_update_index(struct twoway *tw, const struct stat *written)
 
 	/* Merge in the new ones, both sorted, from the end */
 	qsort(add, nadd, sizeof(*add), twoway_path_cmp);
+	/* With nothing to keep, the new ones are the index, not a copy */
+	if (live == 0 && nadd > 0) {
+		free(ix->dircleaf);
+		ix->dircleaf = add;
+		ix->entries = nadd;
+		return;
+	}
 	ix->dircleaf = commit_alloc(ix->dircleaf, live + nadd + 1,
 	    sizeof(*ix->dircleaf));
 	i = live;

@@ -59,6 +59,7 @@ enum {
 
 static struct option long_options[] =
 {
+	{"quiet",	no_argument,	NULL,	'q'},
 	{"ff-only",	no_argument,	NULL,	MERGE_OPT_FF_ONLY},
 	{"stat",	no_argument,	NULL,	MERGE_OPT_STAT},
 	{"no-stat",	no_argument,	NULL,	MERGE_OPT_NO_STAT},
@@ -68,8 +69,8 @@ static struct option long_options[] =
 static void
 merge_usage(FILE *fp)
 {
-	fprintf(fp, "usage: ogit merge [--ff-only] [-n | --[no-]stat] "
-	    "[<commit>]\n");
+	fprintf(fp, "usage: ogit merge [-q | --quiet] [--ff-only] "
+	    "[-n | --[no-]stat] [<commit>]\n");
 }
 
 /* Follow tags in sha to what they point at. Return its type */
@@ -147,8 +148,9 @@ merge_fast_forward(const char *head, const char *sha,
 	struct twoway tw;
 	int lockfd;
 
-	printf("Updating %.*s..%.*s\n", ref_abbrev(head), head,
-	    ref_abbrev(sha), sha);
+	if (!opts->quiet)
+		printf("Updating %.*s..%.*s\n", ref_abbrev(head), head,
+		    ref_abbrev(sha), sha);
 	/* Held from the checks until the new index is in place */
 	lockfd = index_lock(false);
 	if (lockfd == -1)
@@ -166,16 +168,18 @@ merge_fast_forward(const char *head, const char *sha,
 		return (128);
 	}
 	/* git shows how far it got on a terminal */
-	meter = isatty(STDERR_FILENO) ? progress_new("Updating files") : NULL;
+	meter = !opts->quiet && isatty(STDERR_FILENO) ?
+	    progress_new("Updating files", 0) : NULL;
 	twoway_apply(&tw, meter);
 	progress_free(meter);
 	index_commit(&tw.index, lockfd);
 	twoway_free(&tw);
 
-	printf("Fast-forward\n");
+	if (!opts->quiet)
+		printf("Fast-forward\n");
 	if (!merge_update_head(head, sha))
 		return (128);
-	if (!opts->nostat)
+	if (!opts->nostat && !opts->quiet)
 		diffstat_commits(head, sha);
 	return (0);
 }
@@ -253,7 +257,8 @@ merge_run(const char *sha, const struct merge_opts *opts)
 	}
 
 	if (commit_is_ancestor(theirs, head)) {
-		printf("Already up to date.\n");
+		if (!opts->quiet)
+			printf("Already up to date.\n");
 		return (0);
 	}
 	if (commit_is_ancestor(head, theirs))
@@ -271,18 +276,21 @@ merge_run(const char *sha, const struct merge_opts *opts)
 int
 merge_main(int argc, char *argv[])
 {
-	struct merge_opts opts = { MERGE_DIVERGED_MERGE, NULL, false };
+	struct merge_opts opts = { MERGE_DIVERGED_MERGE, NULL, false, false };
 	char sha[HASH_SIZE + 1];
 	int ch, type, ret;
 
 	argc--; argv++;
 
 	opterr = 0;	/* Errors are reported below, worded as git does */
-	while ((ch = getopt_long(argc, argv, "hn", long_options, NULL)) != -1)
+	while ((ch = getopt_long(argc, argv, "hnq", long_options, NULL)) != -1)
 		switch (ch) {
 		case 'h':
 			merge_usage(stdout);
 			return (0);
+		case 'q':
+			opts.quiet = true;
+			break;
 		case MERGE_OPT_FF_ONLY:
 			opts.diverged = MERGE_DIVERGED_FAIL;
 			break;

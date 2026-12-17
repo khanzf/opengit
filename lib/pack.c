@@ -732,10 +732,12 @@ pack_skip_delta(const struct pack_map *pm, struct objectinfo *objectinfo,
 
 /*
  * Builds the deltas whose base came later in the pack. Each object that
- * becomes known releases the deltas that wait for it, as in git.
+ * becomes known releases the deltas that wait for it, as in git. Each one
+ * built adds to nresolved, shown on the meter resolved.
  */
 static void
-pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *resolver)
+pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *resolver,
+    struct progress *resolved, uintmax_t *nresolved)
 {
 	struct objectinfo objectinfo;
 	struct pack_deferred *deferred = resolver->deferred;
@@ -775,6 +777,7 @@ pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *resolver)
 			digest = resolver->entries[obj].digest;
 			pack_delta_digest(&objectinfo, digest);
 			pack_known_add(resolver, obj);
+			progress_update(resolved, ++*nresolved);
 			if ((next = pack_deferred_find(resolver, digest)) != -1)
 				queue[tail++] = next;
 		}
@@ -802,8 +805,12 @@ static off_t
 pack_get_object_meta(const struct pack_map *pm, off_t offset,
     struct packfileinfo *packfileinfo,
     struct index_entry **entriesp,
-    SHA1_CTX *packctx, SHA1_CTX *idxctx)
+    SHA1_CTX *packctx, SHA1_CTX *idxctx, const struct pack_meters *meters)
 {
+	struct progress *received = meters != NULL ? meters->received : NULL;
+	struct progress *resolved = meters != NULL ? meters->resolved : NULL;
+	uintmax_t ndeltas = 0, nresolved = 0;
+	size_t size;
 	int x;
 	struct index_entry *index_entry;
 	struct objectinfo objectinfo;
@@ -817,6 +824,7 @@ pack_get_object_meta(const struct pack_map *pm, off_t offset,
 	resolver.nobjects = packfileinfo->nobjects;
 	/* Even an empty pack gets an array, which the caller frees */
 	pack_entries_grow(&resolver, 0);
+	progress_start(received, packfileinfo->nobjects);
 
 	for (x = 0; x < packfileinfo->nobjects; x++) {
 		pack_entries_grow(&resolver, x);
@@ -830,12 +838,15 @@ pack_get_object_meta(const struct pack_map *pm, off_t offset,
 		if (objectinfo.missing_base) {
 			offset = pack_skip_delta(pm, &objectinfo, packctx);
 			pack_defer(&resolver, x, objectinfo.missing_sha);
+			ndeltas++;
 		} else if (pack_is_delta(objectinfo.ptype)) {
 			pack_delta_content(&objectinfo, packctx);
 			offset = objectinfo.offset + objectinfo.used +
 			    objectinfo.ofshdrsize + objectinfo.deflated_size;
 			pack_delta_digest(&objectinfo, index_entry[x].digest);
 			pack_known_add(&resolver, x);
+			ndeltas++;
+			nresolved++;
 		} else {
 			offset += objectinfo.used;
 			index_generate_arg.bytes = 0;
@@ -858,10 +869,27 @@ pack_get_object_meta(const struct pack_map *pm, off_t offset,
 		}
 
 		index_entry[x].crc = objectinfo.crc;
+		/* The bytes read, as git counts them, not those downloaded */
+		progress_bytes(received, offset);
+		progress_update(received, x + 1);
 	}
 
+	/* All is received when the stream ends, after the remote's last word */
+	if (received != NULL) {
+		size = pm->stream != NULL ? pack_stream_wait(pm->stream) :
+		    pm->size;
+		if (size < meters->bytes_from)
+			progress_no_bytes(received);
+		progress_bytes(received, size);
+		progress_done(received);
+	}
+
+	/* Most deltas were built as they came: the rest wait for a base */
+	progress_start(resolved, ndeltas);
+	progress_update(resolved, nresolved);
 	if (resolver.ndeferred > 0)
-		pack_resolve_deferred(pm, &resolver);
+		pack_resolve_deferred(pm, &resolver, resolved, &nresolved);
+	progress_done(resolved);
 
 	pack_known_free(&resolver);
 	free(resolver.deferred);
@@ -1878,10 +1906,14 @@ pack_parse_header(const struct pack_map *pm, struct packfileinfo *packfileinfo,
 	return (12);
 }
 
-/* Reads all objects for index entries and checks the trailing SHA-1 */
+/*
+ * Reads all objects for index entries and checks the trailing SHA-1,
+ * showing how far it got on meters, if not NULL
+ */
 struct index_entry *
 pack_index_objects(int packfd, struct pack_stream *ps,
-    struct packfileinfo *packfileinfo, SHA1_CTX *packctx, SHA1_CTX *idxctx)
+    struct packfileinfo *packfileinfo, SHA1_CTX *packctx, SHA1_CTX *idxctx,
+    const struct pack_meters *meters)
 {
 	struct index_entry *index_entry;
 	struct pack_map pm;
@@ -1904,7 +1936,7 @@ pack_index_objects(int packfd, struct pack_stream *ps,
 
 	offset = pack_parse_header(&pm, packfileinfo, packctx);
 	offset = pack_get_object_meta(&pm, offset, packfileinfo, &index_entry,
-	    packctx, idxctx);
+	    packctx, idxctx, meters);
 	SHA1_Final(packfileinfo->sha, packctx);
 
 	/* The objects end where the trailer starts, and nothing follows it */

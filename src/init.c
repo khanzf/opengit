@@ -58,7 +58,7 @@ static struct option long_options[] =
 	{NULL, 0, NULL, 0}
 };
 
-char *init_dirs[] = {
+static char *init_dirs[] = {
 	"objects",
 	"objects/pack",
 	"objects/info",

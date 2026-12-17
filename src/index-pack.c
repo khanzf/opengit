@@ -145,7 +145,7 @@ index_pack_main(int argc, char *argv[])
 	SHA1_Init(&packctx);
 	SHA1_Init(&idxctx);
 	index_entry = pack_index_objects(packfd, NULL, &packfileinfo, &packctx,
-	    &idxctx);
+	    &idxctx, NULL);
 	close(packfd);
 
 	qsort(index_entry, packfileinfo.nobjects, sizeof(struct index_entry),

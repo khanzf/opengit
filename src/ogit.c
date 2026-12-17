@@ -68,7 +68,7 @@ static struct cmd cmds[] = {
 
 bool color = true;
 
-int cmd_count = nitems(cmds);
+static int cmd_count = nitems(cmds);
 
 void
 parse_color_opt(const char *optarg)

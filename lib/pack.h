@@ -34,6 +34,7 @@
 #include <stdint.h>
 #include <zlib.h>
 #include "common.h"
+#include "progress.h"
 #include "zlib-handler.h"
 
 
@@ -127,6 +128,13 @@ struct pack_stream {
 	size_t		 seen;		/* What the reader last saw, its own */
 };
 
+/* Meters for indexing a pack: either may be NULL, for none */
+struct pack_meters {
+	struct progress	*received;	/* Objects, and the bytes read */
+	struct progress	*resolved;	/* Deltas */
+	size_t		 bytes_from;	/* Show bytes for a pack this big */
+};
+
 typedef void 	 packhandler(struct objectinfo *, void *);
 /* Gives the offset of a REF_DELTA base in the same pack, or -1 */
 typedef off_t	 pack_ref_lookup(const unsigned char *sha, void *arg);
@@ -141,7 +149,7 @@ pack_is_delta(unsigned int ptype)
 off_t		 pack_get_packfile_offset(char *sha_str, char *filename);
 struct index_entry *pack_index_objects(int packfd, struct pack_stream *ps,
 		     struct packfileinfo *packfileinfo, SHA1_CTX *packctx,
-		     SHA1_CTX *idxctx);
+		     SHA1_CTX *idxctx, const struct pack_meters *meters);
 void		 pack_stream_init(struct pack_stream *ps);
 void		 pack_stream_wrote(struct pack_stream *ps, size_t nbytes);
 void		 pack_stream_done(struct pack_stream *ps);

@@ -1202,7 +1202,8 @@ checkout_switch(const struct checkout_args *args)
 		return (128);
 	}
 	/* git shows how far it got on a terminal */
-	meter = isatty(STDERR_FILENO) ? progress_new("Updating files") : NULL;
+	meter = isatty(STDERR_FILENO) ? progress_new("Updating files", 0) :
+	    NULL;
 	twoway_apply(&tw, meter);
 	progress_free(meter);
 

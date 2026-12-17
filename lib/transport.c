@@ -43,6 +43,7 @@
 #include <unistd.h>
 #include "common.h"
 #include "pack.h"
+#include "progress.h"
 #include "transport.h"
 
 /* The most ref advertisement a server may send, in bytes */
@@ -144,11 +145,12 @@ transport_sha_cmp(const void *first, const void *second)
 /*
  * Build the request for the nwant objects in want, telling the remote
  * about the nhave commits in have. The first want carries the
- * capabilities, the rest are sorted so each SHA is sent once.
+ * capabilities, the rest are sorted so each SHA is sent once. With quiet,
+ * ask the remote to send no progress, if it can.
  */
 static int
 transport_build_request(const char **want, int nwant, const char **have,
-    int nhave, char **content)
+    int nhave, char **content, bool quiet)
 {
 	char line[256];
 	int content_length;
@@ -158,7 +160,8 @@ transport_build_request(const char **want, int nwant, const char **have,
 
 	content_length = 0;
 
-	snprintf(line, sizeof(line), "want %s %s\n", want[0], capabilities);
+	snprintf(line, sizeof(line), "want %s %s%s\n", want[0], capabilities,
+	    quiet ? " no-progress" : "");
 	content_length += transport_build_pkt(content, &cap, content_length,
 	    line);
 
@@ -293,6 +296,8 @@ again:
 
 	ret = proto_parse_response(response, added, smart_head);
 	free(response);
+	/* What the pack request may ask for */
+	chandler->cap = smart_head->cap;
 	return (ret);
 }
 
@@ -318,11 +323,14 @@ transport_download(void *arg)
  * commits in have, and store the pack it sends, indexed, as
  * pack-<checksum>.pack, .rev and .idx in objects/pack. If objects is not
  * NULL, set it to the pack's object IDs, 20 bytes each. Return how many.
+ * flags are TRANSPORT_*, saying what progress to show.
  */
 int
 transport_receive_pack(struct transport_handler *chandler, const char **want,
-    int nwant, const char **have, int nhave, unsigned char **objects)
+    int nwant, const char **have, int nhave, unsigned char **objects,
+    int flags)
 {
+	struct pack_meters shown = { NULL, NULL, 0 };
 	struct packfileinfo packfileinfo;
 	struct index_entry *index_entry;
 	char path[PATH_MAX], packtmp[PATH_MAX];
@@ -340,7 +348,18 @@ transport_receive_pack(struct transport_handler *chandler, const char **want,
 	packfd = pack_mkstemp(path, "tmp_pack_XXXXXX", packtmp,
 	    sizeof(packtmp), true);
 
-	transport_build_request(want, nwant, have, nhave, &content);
+	transport_build_request(want, nwant, have, nhave, &content,
+	    !(flags & TRANSPORT_PROGRESS) &&
+	    (chandler->cap & PACKPROTO_NO_PROGRESS) != 0);
+	if (flags & TRANSPORT_METERS) {
+		shown.received = progress_new("Receiving objects",
+		    PROGRESS_NOW | PROGRESS_BYTES);
+		shown.resolved = progress_new("Resolving deltas",
+		    PROGRESS_NOW);
+		/* Measured: git clone shows no bytes for a pack this small */
+		if (flags & TRANSPORT_CLONE)
+			shown.bytes_from = 43698;
+	}
 	td.stream = chandler->get_pack_stream(chandler, content);
 	td.packfd = packfd;
 	td.ps = &ps;
@@ -359,7 +378,9 @@ transport_receive_pack(struct transport_handler *chandler, const char **want,
 
 	/* Index every object, checking the pack against its checksum */
 	index_entry = pack_index_objects(packfd, &ps, &packfileinfo, &packctx,
-	    &idxctx);
+	    &idxctx, &shown);
+	progress_free(shown.received);
+	progress_free(shown.resolved);
 	pthread_join(downloader, NULL);
 	pack_stream_destroy(&ps);
 	fclose(td.stream);

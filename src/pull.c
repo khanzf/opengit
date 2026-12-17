@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include "lib/common.h"
 #include "lib/ini.h"
+#include "lib/progress.h"
 #include "lib/ref.h"
 #include "fetch.h"
 #include "merge.h"
@@ -48,11 +49,16 @@
 #define PULL_LINE_MAX		(PATH_MAX * 2)
 
 enum {
-	PULL_OPT_FF_ONLY = 256
+	PULL_OPT_FF_ONLY = 256,
+	PULL_OPT_PROGRESS,
+	PULL_OPT_NO_PROGRESS
 };
 
 static struct option long_options[] =
 {
+	{"quiet",	no_argument,	NULL,	'q'},
+	{"progress",	no_argument,	NULL,	PULL_OPT_PROGRESS},
+	{"no-progress",	no_argument,	NULL,	PULL_OPT_NO_PROGRESS},
 	{"ff-only",	no_argument,	NULL,	PULL_OPT_FF_ONLY},
 	{NULL, 0, NULL, 0}
 };
@@ -60,7 +66,8 @@ static struct option long_options[] =
 static void
 pull_usage(FILE *fp)
 {
-	fprintf(fp, "usage: ogit pull [--ff-only]\n");
+	fprintf(fp, "usage: ogit pull [-q | --quiet] [--[no-]progress] "
+	    "[--ff-only]\n");
 }
 
 /*
@@ -171,18 +178,29 @@ pull_no_candidates(void)
 int
 pull_main(int argc, char *argv[])
 {
-	struct merge_opts opts = { MERGE_DIVERGED_ASK, NULL, false };
+	struct merge_opts opts = { MERGE_DIVERGED_ASK, NULL, false, false };
+	struct fetch_opts fetch = { false, false };
 	char sha[HASH_SIZE + 1], desc[PULL_LINE_MAX];
-	int ch, nheads, ret;
+	int ch, nheads, ret, asked = -1;
 
 	argc--; argv++;
 
 	opterr = 0;	/* Errors are reported below, worded as git does */
-	while ((ch = getopt_long(argc, argv, "h", long_options, NULL)) != -1)
+	while ((ch = getopt_long(argc, argv, "hq", long_options, NULL)) != -1)
 		switch (ch) {
 		case 'h':
 			pull_usage(stdout);
 			return (0);
+		case 'q':
+			opts.quiet = true;
+			fetch.quiet = true;
+			break;
+		case PULL_OPT_PROGRESS:
+			asked = 1;
+			break;
+		case PULL_OPT_NO_PROGRESS:
+			asked = 0;
+			break;
 		case PULL_OPT_FF_ONLY:
 			opts.diverged = MERGE_DIVERGED_FAIL;
 			break;
@@ -216,7 +234,8 @@ pull_main(int argc, char *argv[])
 		return (ret);
 
 	/* git pull exits 1 when the fetch fails */
-	if (fetch_run(NULL) != 0)
+	fetch.progress = progress_wanted(asked, fetch.quiet);
+	if (fetch_run(NULL, &fetch) != 0)
 		return (1);
 
 	nheads = pull_read_fetch_head(sha, desc, sizeof(desc));

@@ -36,7 +36,6 @@ struct cmd {
 	int		(*c_func)(int argc, char *argv[]);
 };
 
-extern int cmd_count;
 
 extern bool color;
 

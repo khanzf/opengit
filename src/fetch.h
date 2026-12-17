@@ -28,7 +28,15 @@
 #ifndef __FETCH_H__
 #define __FETCH_H__
 
+#include <stdbool.h>
+
+/* How fetch_run reports what it does */
+struct fetch_opts {
+	bool	quiet;		/* Say nothing but errors */
+	bool	progress;	/* The remote's progress, ours unless quiet */
+};
+
 int	fetch_main(int argc, char *argv[]);
-int	fetch_run(const char *remote);
+int	fetch_run(const char *remote, const struct fetch_opts *opts);
 
 #endif

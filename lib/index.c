@@ -43,6 +43,7 @@
 #include "tree.h"
 
 static void	index_calculate_tree_ext_size(struct treeleaf *treeleaf);
+static void	index_write(struct indextree *indextree, int indexfd);
 
 /* Write all of data or die */
 static void
@@ -682,7 +683,7 @@ write_tree(SHA1_CTX *indexctx, struct indextree *indextree, int indexfd)
  * Requires a populated indextree and index file descriptor
  * ToFree: Nothing
  */
-void
+static void
 index_write(struct indextree *indextree, int indexfd)
 {
 	struct dircleaf *dircleaf = indextree->dircleaf;

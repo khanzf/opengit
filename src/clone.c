@@ -45,7 +45,9 @@
 #include "lib/index.h"
 #include "lib/ini.h"
 #include "lib/loose.h"
+#include "lib/progress.h"
 #include "lib/transport.h"
+#include "lib/twoway.h"
 #include "lib/zlib-handler.h"
 #include "clone.h"
 #include "init.h"
@@ -160,11 +162,20 @@ clone_prepare_dir(const char *dir)
 static void
 clone_usage(FILE *fp)
 {
-	fprintf(fp, "usage: ogit clone [--] <repo> [<dir>]\n");
+	fprintf(fp, "usage: ogit clone [-q | --quiet] [--[no-]progress] [--] "
+	    "<repo> [<dir>]\n");
 }
+
+enum {
+	CLONE_OPT_PROGRESS = 256,
+	CLONE_OPT_NO_PROGRESS
+};
 
 static struct option long_options[] =
 {
+	{"quiet",	no_argument,	NULL,	'q'},
+	{"progress",	no_argument,	NULL,	CLONE_OPT_PROGRESS},
+	{"no-progress",	no_argument,	NULL,	CLONE_OPT_NO_PROGRESS},
 	{NULL, 0, NULL, 0}
 };
 
@@ -312,133 +323,6 @@ clone_initial_config(char *uri, char *repodir, const char *branchname)
 	close(fd);
 }
 
-/* Description: Whether a tree entry's name is safe to check out */
-static bool
-clone_valid_tree_name(const char *name)
-{
-	if (name[0] == '\0' || strchr(name, '/') != NULL)
-		return (false);
-	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
-		return (false);
-	if (strcasecmp(name, ".git") == 0)
-		return (false);
-	return (true);
-}
-
-/*
- * Description: Creates a work tree directory. An existing one must be a
- * real directory, not a symlink a crafted tree put there.
- */
-static void
-clone_mkdir(const char *path)
-{
-	struct stat sb;
-	int error;
-
-	if (mkdir(path, 0777) == 0)
-		return;
-	error = errno;
-	if (error == EEXIST && lstat(path, &sb) == 0 && S_ISDIR(sb.st_mode))
-		return;
-	if (error == EEXIST) {
-		fprintf(stderr, "fatal: refusing to check out into %s: "
-		    "it exists and is not a directory\n",
-		    common_quote_path(path));
-		exit(128);
-	}
-	fprintf(stderr, "fatal: unable to create %s: %s\n",
-	    common_quote_path(path), strerror(error));
-	exit(128);
-}
-
-/*
- * Description: Used to loop through each tree object and iteratively
- * through each sub-tree object.
- * Handler for iterate_tree
- */
-static void
-generate_tree_item(char *mode, uint8_t type, char *sha, char *filename, void *arg)
-{
-	char *prefix = arg;
-	char *buildpath = prefix;
-	char *fn = prefix + strlen(prefix);
-	long lmode;
-	int added;
-
-	if (!clone_valid_tree_name(filename)) {
-		fprintf(stderr, "fatal: refusing to check out invalid path %s\n",
-		    common_quote_path(filename));
-		exit(128);
-	}
-	/* fn points into prefix, a PATH_MAX buffer */
-	added = snprintf(fn, PATH_MAX - (fn - prefix), "/%s", filename);
-	if (added < 0 || added >= PATH_MAX - (fn - prefix)) {
-		*fn = '\0';
-		fprintf(stderr, "fatal: path too long: %s/%s\n",
-		    common_quote_path(prefix), common_quote_path(filename));
-		exit(128);
-	}
-
-	lmode = strtol(mode, NULL, 8);
-	if (type == OBJ_TREE) {
-		clone_mkdir(buildpath);
-		ITERATE_TREE(sha, generate_tree_item, prefix);
-	}
-	else if (lmode == 0160000) {
-		/* A submodule is checked out as an empty directory, as git does */
-		clone_mkdir(buildpath);
-	}
-	else if (lmode == 0120000) {
-		/* A symlink's blob holds the link target */
-		struct decompressed_object target = { NULL, 0, 0 };
-		unsigned char *nul;
-		char *link;
-
-		CONTENT_HANDLER(sha, buffer_cb, pack_buffer_cb, &target);
-		link = (char *)target.data;
-		/* A loose object still has its "blob <size>\0" header */
-		if (target.data != NULL &&
-		    (nul = memchr(target.data, '\0', target.size)) != NULL) {
-			link = (char *)nul + 1;
-			target.size -= (nul + 1) - target.data;
-		}
-		link = strndup(link ? link : "", target.size);
-		if (link == NULL || symlink(link, buildpath) != 0) {
-			const char *why = strerror(errno);
-
-			fprintf(stderr, "fatal: unable to create symlink %s: %s\n",
-			    common_quote_path(buildpath), why);
-			exit(128);
-		}
-		free(link);
-		free(target.data);
-	}
-	else {
-		struct writer_args writer_args;
-		int buildfd;
-
-		/*
-		 * O_EXCL
-		 * O_NOFOLLOW: refuse duplicate entries and symlinks
-		 */
-		buildfd = open(buildpath, O_CREAT|O_WRONLY|O_EXCL|O_NOFOLLOW,
-		    (lmode & 0111) ? 0755 : 0644);
-		if (buildfd == -1) {
-			const char *why = strerror(errno);
-
-			fprintf(stderr, "fatal: unable to create %s: %s\n",
-			    common_quote_path(buildpath), why);
-			exit(128);
-		}
-		writer_args.fd = buildfd;
-		writer_args.sent = 0;
-
-		CONTENT_HANDLER(sha, write_cb, write_pack_cb, &writer_args);
-		close(buildfd);
-	}
-	*fn = '\0';
-}
-
 /* Description: Whether a ref is cloned: branches and tags, not peeled */
 static bool
 clone_wanted_ref(const struct ref *ref)
@@ -455,8 +339,10 @@ clone_wanted_ref(const struct ref *ref)
 }
 
 /* Want the remote HEAD and every branch and tag, so the refs are complete */
+/* flags are TRANSPORT_*, saying what progress to show */
 static void
-clone_get_pack(struct transport_handler *chandler, struct smart_head *smart_head)
+clone_get_pack(struct transport_handler *chandler,
+    struct smart_head *smart_head, int flags)
 {
 	const char **want;
 	int nwant = 0;
@@ -470,7 +356,7 @@ clone_get_pack(struct transport_handler *chandler, struct smart_head *smart_head
 	for (int x = 0; x < smart_head->refcount; x++)
 		if (clone_wanted_ref(&smart_head->refs[x]))
 			want[nwant++] = smart_head->refs[x].sha;
-	transport_receive_pack(chandler, want, nwant, NULL, 0, NULL);
+	transport_receive_pack(chandler, want, nwant, NULL, 0, NULL, flags);
 	free(want);
 }
 
@@ -529,32 +415,82 @@ write_refs_head_sha(struct smart_head *s_head, char *repodir,
 	close(fd);
 }
 
+/*
+ * Check out commit sha in the new work tree and write its index, as a
+ * checkout from no commit at all, counting the files on meter.
+ * Inspired by GNU git, checkout() in builtin/clone.c:
+ * https://github.com/git/git/blob/master/builtin/clone.c
+ */
+static void
+clone_checkout(const char *sha, struct progress *meter)
+{
+	const struct twoway_words words = { "clone", "clone" };
+	struct indexpath indexpath;
+	struct twoway tw;
+	uint8_t tree[HASH_BIN_SIZE];
+	char treesha[HASH_SIZE + 1];
+	int lockfd;
+
+	/* The config just written says how files are written */
+	if (config_parser() != 0)
+		exit(128);
+	lockfd = index_lock(true);
+	if (lockfd == -1)
+		exit(128);
+	/* Nothing is there yet, so this fails only on what it cannot see */
+	if (!twoway_check(&tw, NULL, sha, &words))
+		exit(128);
+	twoway_apply(&tw, meter);
+
+	/* Fill in the cached trees, as git does after a clone */
+	twoway_commit_tree(sha, tree);
+	sha_bin_to_str(tree, treesha);
+	treesha[HASH_SIZE] = '\0';
+	tw.index.treeleaf = calloc(1, sizeof(*tw.index.treeleaf));
+	if (tw.index.treeleaf == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	memcpy(tw.index.treeleaf->sha, tree, HASH_BIN_SIZE);
+	memset(&indexpath, 0, sizeof(indexpath));
+	indexpath.indextree = &tw.index;
+	ITERATE_TREE(treesha, index_generate_treedata, &indexpath);
+
+	index_commit(&tw.index, lockfd);
+	twoway_free(&tw);
+}
+
 int
 clone_main(int argc, char *argv[])
 {
 	struct smart_head smart_head;
 	char *repodir;
 	char *uri;
-	char inodepath[PATH_MAX];
 	struct transport_handler *chandler;
-	struct indextree indextree;
-	struct indexpath indexpath;
-	struct treeleaf treeleaf;
-	struct decompressed_object decompressed_object;
-	struct commitcontent commitcontent;
+	struct progress *meter;
 	int ret = 0;
-	int packfd;
 	int ch;
-	int rootlen;
+	int asked = -1;		/* --progress or --no-progress */
+	int flags = 0;
+	bool quiet = false;
 
 	argc--; argv++;
 
 	opterr = 0;	/* Errors are reported below, worded as git does */
-	while ((ch = getopt_long(argc, argv, "h", long_options, NULL)) != -1)
+	while ((ch = getopt_long(argc, argv, "hq", long_options, NULL)) != -1)
 		switch (ch) {
 		case 'h':
 			clone_usage(stdout);
 			return (0);
+		case 'q':
+			quiet = true;
+			break;
+		case CLONE_OPT_PROGRESS:
+			asked = 1;
+			break;
+		case CLONE_OPT_NO_PROGRESS:
+			asked = 0;
+			break;
 		default:
 			if (optopt != 0)
 				fprintf(stderr, "error: unknown switch `%c'\n",
@@ -630,7 +566,10 @@ clone_main(int argc, char *argv[])
 	}
 	if (ret != 0)
 		goto out;
-	clone_get_pack(chandler, &smart_head);
+	/* The remote's progress, and unless quiet our own */
+	if (progress_wanted(asked, quiet))
+		flags = TRANSPORT_PROGRESS | (quiet ? 0 : TRANSPORT_METERS);
+	clone_get_pack(chandler, &smart_head, flags | TRANSPORT_CLONE);
 
 	/* Populate .git/pack-refs */
 	populate_packed_refs(repodir, &smart_head);
@@ -644,53 +583,11 @@ clone_main(int argc, char *argv[])
 	write_refs_head_sha(&smart_head, repodir,
 	    clone_head_branch_name(&smart_head));
 
-	/* Retrieve the commit header and parse it out */
-	decompressed_object.data = NULL;
-	decompressed_object.size = 0;
-	decompressed_object.deflated_size = 0;
-	CONTENT_HANDLER(smart_head.sha, buffer_cb, pack_buffer_cb,
-		&decompressed_object);
-	parse_commitcontent(&commitcontent, (char *)decompressed_object.data,
-		decompressed_object.size);
-
-	strlcpy(inodepath, repodir, PATH_MAX);
-	ITERATE_TREE(commitcontent.treesha, generate_tree_item, inodepath);
-
-	indextree.version = INDEX_VERSION_2;
-	indextree.entries = 0;
-	indexpath.indextree = &indextree;
-	rootlen = snprintf(inodepath, PATH_MAX, "%s/", repodir);
-	indexpath.fullpath = inodepath;
-	indexpath.path = (char *)inodepath + rootlen;
-
-	indextree.dircleaf = NULL;
-	indextree.treeleaf = &treeleaf;
-
-	/* Terminate the string */
-	indexpath.path[0] = '\0';
-
-	ITERATE_TREE(commitcontent.treesha, index_generate_indextree, &indexpath);
-
-	treeleaf.entry_count = 0;
-	treeleaf.local_tree_count = 0;
-	treeleaf.total_tree_count = 0;
-	treeleaf.subtree = NULL;
-	/* The cache-tree extension stores the sha as-is, in network order */
-	sha_str_to_bin_network(commitcontent.treesha, treeleaf.sha);
-
-	indexpath.current_position = 0;
-
-	ITERATE_TREE(commitcontent.treesha, index_generate_treedata, &indexpath);
-
-
-	strlcpy(inodepath, dotgitpath, PATH_MAX);
-	strlcat(inodepath, "/index", PATH_MAX);
-	packfd = open(inodepath, O_CREAT|O_RDWR, 0666);
-	if (packfd == -1) {
-		fprintf(stderr, "fatal: unable to create %s: %s\n", inodepath, strerror(errno));
-		exit(128);
-	}
-	index_write(&indextree, packfd);
+	/* git counts the files unless quiet, into a pipe only when done */
+	meter = quiet ? NULL : progress_new("Updating files",
+	    isatty(STDERR_FILENO) ? 0 : PROGRESS_LAST);
+	clone_checkout(smart_head.sha, meter);
+	progress_free(meter);
 
 out:
 	/* The clone is complete: keep it */
@@ -699,7 +596,6 @@ out:
 	else
 		clone_cleanup();
 	free(repodir);
-//	free(treeleaf.subtree); /* Allocated by index_generate_treedata */
 
 	return (ret);
 }

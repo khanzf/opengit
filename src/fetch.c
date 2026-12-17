@@ -44,6 +44,7 @@
 #include "lib/common.h"
 #include "lib/commit.h"
 #include "lib/ini.h"
+#include "lib/progress.h"
 #include "lib/ref.h"
 #include "lib/transport.h"
 #include "fetch.h"
@@ -75,15 +76,24 @@ struct fetch_refmap {
 	size_t		 cap;
 };
 
+enum {
+	FETCH_OPT_PROGRESS = 256,
+	FETCH_OPT_NO_PROGRESS
+};
+
 static struct option long_options[] =
 {
+	{"quiet",	no_argument,	NULL,	'q'},
+	{"progress",	no_argument,	NULL,	FETCH_OPT_PROGRESS},
+	{"no-progress",	no_argument,	NULL,	FETCH_OPT_NO_PROGRESS},
 	{NULL, 0, NULL, 0}
 };
 
 static void
 fetch_usage(FILE *fp)
 {
-	fprintf(fp, "usage: ogit fetch [<repository>]\n");
+	fprintf(fp, "usage: ogit fetch [-q | --quiet] [--[no-]progress] "
+	    "[<repository>]\n");
 }
 
 static void *
@@ -476,12 +486,14 @@ fetch_find_section(enum section_types type, const char *name)
 	return (NULL);
 }
 
-/* Print one line of what changed, git's "From" line first */
+/* Print one line of what changed, git's "From" line first, unless quiet */
 static void
-fetch_display(const char *url, bool *shown_url, char code, int width,
-    int refcol, const char *summary, const char *remote, const char *local,
-    const char *error)
+fetch_display(const struct fetch_opts *opts, const char *url, bool *shown_url,
+    char code, int width, int refcol, const char *summary, const char *remote,
+    const char *local, const char *error)
 {
+	if (opts->quiet)
+		return;
 	if (!*shown_url) {
 		fprintf(stderr, "From %s\n", url);
 		*shown_url = true;
@@ -499,7 +511,7 @@ fetch_display(const char *url, bool *shown_url, char code, int width,
  * Return git's exit status
  */
 int
-fetch_run(const char *remote)
+fetch_run(const char *remote, const struct fetch_opts *opts)
 {
 	struct smart_head smart_head;
 	struct transport_handler *handler;
@@ -692,7 +704,9 @@ fetch_run(const char *remote)
 	if (nwant > 0) {
 		nhave = fetch_collect_haves(&have);
 		nobjects = transport_receive_pack(handler, want, nwant,
-		    (const char **)have, nhave, &objects);
+		    (const char **)have, nhave, &objects,
+		    (opts->progress ? TRANSPORT_PROGRESS : 0) |
+		    (opts->progress && !opts->quiet ? TRANSPORT_METERS : 0));
 		/* A ref must never name something that is not all here */
 		for (int x = 0; x < nrefs; x++)
 			if (!ref_object_exists(refs[x].sha))
@@ -803,8 +817,8 @@ fetch_run(const char *remote)
 		fprintf(fetch_head, "%s\n", display_url);
 
 		if (entry->local == NULL) {
-			fetch_display(display_url, &shown_url, '*', width,
-			    refcol, *kind != '\0' ? kind : "branch",
+			fetch_display(opts, display_url, &shown_url, '*',
+			    width, refcol, *kind != '\0' ? kind : "branch",
 			    *kind != '\0' ? what : "HEAD", "FETCH_HEAD", NULL);
 			continue;
 		}
@@ -816,8 +830,8 @@ fetch_run(const char *remote)
 			entry->error = "unable to update local ref";
 			lock_failed = true;
 		}
-		fetch_display(display_url, &shown_url, entry->code, width,
-		    refcol,
+		fetch_display(opts, display_url, &shown_url, entry->code,
+		    width, refcol,
 		    entry->summary, fetch_pretty(entry->remote),
 		    fetch_pretty(entry->local),
 		    entry->error);
@@ -864,16 +878,26 @@ out:
 int
 fetch_main(int argc, char *argv[])
 {
-	int ch;
+	struct fetch_opts opts = { false, false };
+	int ch, asked = -1;
 
 	argc--; argv++;
 
 	opterr = 0;	/* Errors are reported below, worded as git does */
-	while ((ch = getopt_long(argc, argv, "h", long_options, NULL)) != -1)
+	while ((ch = getopt_long(argc, argv, "hq", long_options, NULL)) != -1)
 		switch (ch) {
 		case 'h':
 			fetch_usage(stdout);
 			return (0);
+		case 'q':
+			opts.quiet = true;
+			break;
+		case FETCH_OPT_PROGRESS:
+			asked = 1;
+			break;
+		case FETCH_OPT_NO_PROGRESS:
+			asked = 0;
+			break;
 		default:
 			if (optopt != 0)
 				fprintf(stderr, "error: unknown switch `%c'\n",
@@ -900,5 +924,6 @@ fetch_main(int argc, char *argv[])
 	if (config_parser() != 0)
 		return (128);
 
-	return (fetch_run(argc == 1 ? argv[0] : NULL));
+	opts.progress = progress_wanted(asked, opts.quiet);
+	return (fetch_run(argc == 1 ? argv[0] : NULL, &opts));
 }

@@ -36,6 +36,7 @@
 #include <unistd.h>
 #include "common.h"
 #include "pack.h"
+#include "progress.h"
 #include "protocol.h"
 
 
@@ -52,6 +53,8 @@ proto_write_stderr(const char *data, size_t len)
 {
 	ssize_t nwritten;
 
+	/* A meter drawn by another thread waits for the line */
+	progress_lock();
 	while (len > 0) {
 		nwritten = write(STDERR_FILENO, data, len);
 		if (nwritten == -1 && errno == EINTR)
@@ -61,6 +64,7 @@ proto_write_stderr(const char *data, size_t len)
 		data += nwritten;
 		len -= nwritten;
 	}
+	progress_unlock();
 }
 
 /* Write out what the line holds */
