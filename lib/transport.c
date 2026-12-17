@@ -417,7 +417,8 @@ transport_receive_pack(struct transport_handler *chandler, const char **want,
 			exit(ENOMEM);
 		}
 		for (int x = 0; x < packfileinfo.nobjects; x++)
-			memcpy(*objects + x * HASH_BIN_SIZE, index_entry[x].digest, HASH_BIN_SIZE);
+			memcpy(*objects + (x * HASH_BIN_SIZE),
+			    index_entry[x].digest, HASH_BIN_SIZE);
 	}
 	free(index_entry);
 	return (packfileinfo.nobjects);

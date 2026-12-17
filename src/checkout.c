@@ -484,8 +484,8 @@ checkout_refresh_fresh(const struct indextree *index, const bool *selected,
 		part[t].index_time = index_time;
 		part[t].filemode = filemode;
 		part[t].fresh = fresh;
-		part[t].first = (int)((long)index->entries * t / nthreads);
-		part[t].last = (int)((long)index->entries * (t + 1) /
+		part[t].first = (int)(((long)index->entries * t) / nthreads);
+		part[t].last = (int)(((long)index->entries * (t + 1)) /
 		    nthreads);
 	}
 	/* This thread takes the first part, and any a thread cannot */

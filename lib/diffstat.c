@@ -338,7 +338,7 @@ diffstat_scale(uintmax_t part, int graph, uintmax_t most)
 {
 	if (part == 0)
 		return (0);
-	return (1 + part * (graph - 1) / most);
+	return (1 + ((part * (graph - 1)) / most));
 }
 
 static void
@@ -444,8 +444,8 @@ diffstat_print_stat(const struct diffstat *ds)
 		graph = binwidth - 4;
 	if ((intmax_t)namewidth + numberwidth + 6 + graph > width) {
 		/* The graph gets 3/8 of the line at most, 6 at least */
-		if (graph > width * 3 / 8 - numberwidth - 6) {
-			graph = width * 3 / 8 - numberwidth - 6;
+		if (graph > ((width * 3) / 8) - numberwidth - 6) {
+			graph = ((width * 3) / 8) - numberwidth - 6;
 			if (graph < 6)
 				graph = 6;
 		}

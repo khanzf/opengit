@@ -208,7 +208,7 @@ loose_get_headers(unsigned char *buf, int size, void *arg)
 	for (p = sp + 1; p < nul; p++) {
 		if (*p < '0' || *p > '9' || objsize > (LONG_MAX - 9) / 10)
 			return (0);
-		objsize = objsize * 10 + (*p - '0');
+		objsize = (objsize * 10) + (*p - '0');
 	}
 
 	namelen = sp - buf;

@@ -191,7 +191,7 @@ sha_bin_to_str(uint8_t *bin, char *str)
 
 	for (int x = 0; x < HASH_BIN_SIZE; x++) {
 		str[x * 2] = digits[bin[x] >> 4];
-		str[x * 2 + 1] = digits[bin[x] & 0x0f];
+		str[(x * 2) + 1] = digits[bin[x] & 0x0f];
 	}
 	str[HASH_SIZE] = '\0';
 }
@@ -508,7 +508,7 @@ common_quote_path(const char *name)
 	for (p = (const unsigned char *)name; *p != '\0'; p++)
 		if (*p < 0x20 || *p >= 0x7f || *p == '"' || *p == '\\')
 			need = true;
-	out = malloc(need ? strlen(name) * 4 + 3 : strlen(name) + 1);
+	out = malloc(need ? (strlen(name) * 4) + 3 : strlen(name) + 1);
 	if (out == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		common_exit(ENOMEM);

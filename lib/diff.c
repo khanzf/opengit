@@ -418,7 +418,7 @@ diff_anchor(struct diff_work *w, const struct diff_box *box, size_t *nstack)
 		lo = 0;
 		hi = len;
 		while (lo < hi) {
-			mid = lo + (hi - lo) / 2;
+			mid = lo + ((hi - lo) / 2);
 			if (w->anchors[w->tails[mid]].j < w->anchors[x].j)
 				lo = mid + 1;
 			else
@@ -458,7 +458,7 @@ diff_bisect(struct diff_work *work, const uint32_t *text1, long text1_length,
     const uint32_t *text2, long text2_length, long *px, long *py)
 {
 	long max_d = (text1_length + text2_length + 1) / 2;
-	long v_offset = max_d + 1, v_length = 2 * max_d + 3;
+	long v_offset = max_d + 1, v_length = (2 * max_d) + 3;
 	long delta = text1_length - text2_length, cost = 0;
 	long k1start = 0, k1end = 0, k2start = 0, k2end = 0;
 	long k1_offset, k2_offset, x1, y1, x2, y2, start;
@@ -635,10 +635,11 @@ diff_search(struct diff_result *res, const size_t *ncand)
 			    box.lo2 + splitnew);
 		} else if (oldlen >= 2 && newlen >= 2) {
 			/* No progress either way: split it down the middle */
-			diff_push(work, &nstack, box.lo1 + oldlen / 2, box.hi1,
-			    box.lo2 + newlen / 2, box.hi2);
-			diff_push(work, &nstack, box.lo1, box.lo1 + oldlen / 2,
-			    box.lo2, box.lo2 + newlen / 2);
+			diff_push(work, &nstack, box.lo1 + (oldlen / 2),
+			    box.hi1, box.lo2 + (newlen / 2), box.hi2);
+			diff_push(work, &nstack, box.lo1,
+			    box.lo1 + (oldlen / 2), box.lo2,
+			    box.lo2 + (newlen / 2));
 		} else
 			diff_mark(res, &box);
 	}

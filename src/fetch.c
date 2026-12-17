@@ -62,7 +62,7 @@ struct fetch_ref {
 	bool		 for_merge;
 	bool		 force;
 	char		 code;			/* git's, \0 if it is unchanged */
-	char		 summary[2 * HASH_SIZE + 4];
+	char		 summary[(2 * HASH_SIZE) + 4];
 	const char	*error;
 };
 
@@ -248,7 +248,7 @@ fetch_check_objects(const unsigned char *objects, int nobjects)
 	int type;
 
 	for (int x = 0; ok && x < nobjects; x++) {
-		sha_bin_to_str((uint8_t *)objects + x * HASH_BIN_SIZE, sha);
+		sha_bin_to_str((uint8_t *)objects + (x * HASH_BIN_SIZE), sha);
 		sha[HASH_SIZE] = '\0';
 		type = ref_object_type(sha);
 		switch (type) {
@@ -781,7 +781,7 @@ fetch_run(const char *remote, const struct fetch_opts *opts)
 		if (abbrev > width)
 			width = abbrev;
 	}
-	width = 2 * width + 3;
+	width = (2 * width) + 3;
 	/* git pads nothing when a fetch rejects a ref */
 	if (rejected)
 		width = 1;

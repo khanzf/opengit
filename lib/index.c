@@ -116,7 +116,7 @@ index_tree_count(const unsigned char *indexmap, off_t *offset, off_t end,
 	if (pos >= end || indexmap[pos] < '0' || indexmap[pos] > '9')
 		index_tree_corrupt();
 	while (pos < end && indexmap[pos] >= '0' && indexmap[pos] <= '9') {
-		value = value * 10 + (indexmap[pos] - '0');
+		value = (value * 10) + (indexmap[pos] - '0');
 		if (value > INT_MAX)
 			index_tree_corrupt();
 		pos++;
@@ -603,7 +603,7 @@ index_find(const struct indextree *indextree, const char *path)
 	int lo = 0, hi = indextree->entries, mid;
 
 	while (lo < hi) {
-		mid = lo + (hi - lo) / 2;
+		mid = lo + ((hi - lo) / 2);
 		if (strcmp(indextree->dircleaf[mid].name, path) < 0)
 			lo = mid + 1;
 		else

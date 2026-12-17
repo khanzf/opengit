@@ -103,9 +103,9 @@ progress_ticks(const struct timespec *then, const struct timespec *now)
 {
 	intmax_t nsec, ticks;
 
-	nsec = (intmax_t)(now->tv_sec - then->tv_sec) * 1000000000 +
+	nsec = ((intmax_t)(now->tv_sec - then->tv_sec) * 1000000000) +
 	    (now->tv_nsec - then->tv_nsec);
-	ticks = nsec * 1024 / 1000000000;
+	ticks = (nsec * 1024) / 1000000000;
 	return (ticks > 0 ? (uintmax_t)ticks : 1);
 }
 
@@ -139,8 +139,8 @@ progress_size(char *buf, size_t len, uintmax_t bytes, const char *per)
 		i++;
 	}
 	/* Rounded to two places */
-	hundredths = bytes / unit * 100 +
-	    (bytes % unit * 100 + unit / 2) / unit;
+	hundredths = ((bytes / unit) * 100) +
+	    ((((bytes % unit) * 100) + (unit / 2)) / unit);
 	snprintf(buf, len, "%ju.%02ju %s%s", hundredths / 100,
 	    hundredths % 100, units[i], per);
 }
@@ -171,7 +171,7 @@ progress_sample(struct progress *meter, const struct timespec *now)
 	uintmax_t moved;
 
 	moved = meter->bytes - meter->samples[oldest].bytes;
-	progress_set_rate(meter, moved * 1024 /
+	progress_set_rate(meter, (moved * 1024) /
 	    progress_ticks(&meter->samples[oldest].when, now));
 	meter->samples[slot].when = *now;
 	meter->samples[slot].bytes = meter->bytes;
@@ -271,7 +271,7 @@ progress_update(struct progress *meter, uintmax_t count)
 		return;
 	meter->count = count;
 	percent = count >= meter->total ? 100 :
-	    (unsigned)(count * 100 / meter->total);
+	    (unsigned)((count * 100) / meter->total);
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	due = progress_reached(&now, &meter->tick);
 	/* The next timed redraw is a second on from the last */
@@ -305,10 +305,10 @@ progress_done(struct progress *meter)
 	if (meter == NULL || !meter->shown)
 		return;
 	meter->percent = meter->count >= meter->total ? 100 :
-	    (unsigned)(meter->count * 100 / meter->total);
+	    (unsigned)((meter->count * 100) / meter->total);
 	if (meter->flags & PROGRESS_BYTES) {
 		clock_gettime(CLOCK_MONOTONIC, &now);
-		progress_set_rate(meter, meter->bytes * 1024 /
+		progress_set_rate(meter, (meter->bytes * 1024) /
 		    progress_ticks(&meter->started, &now));
 	}
 	progress_draw(meter, ", done.\n");

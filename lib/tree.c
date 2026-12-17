@@ -99,7 +99,7 @@ tree_mode(const char *str, size_t len, unsigned *mode)
 	for (size_t i = 0; i < len; i++) {
 		if (str[i] < '0' || str[i] > '7')
 			return (false);
-		value = value * 8 + (str[i] - '0');
+		value = (value * 8) + (str[i] - '0');
 	}
 	if ((value & 0170000) == 0100000 && (value & ~0170777) == 0)
 		*mode = (value & 0100) ? TREE_MODE_EXEC : TREE_MODE_FILE;

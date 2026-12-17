@@ -354,7 +354,8 @@ log_load_object_names(void)
 			fprintf(stderr, "Unable to allocate memory\n");
 			exit(ENOMEM);
 		}
-		if (fread(packed_shas + npacked_shas * HASH_BIN_SIZE, HASH_BIN_SIZE, nobjects, fp) == nobjects) {
+		if (fread(packed_shas + (npacked_shas * HASH_BIN_SIZE),
+		    HASH_BIN_SIZE, nobjects, fp) == nobjects) {
 			npacked_shas += nobjects;
 			count += nobjects;
 		}
@@ -380,7 +381,7 @@ log_common_hex(const unsigned char *left, const unsigned char *right)
 		;
 	if (i == HASH_BIN_SIZE)
 		return (40);
-	return (i * 2 + ((left[i] >> 4) == (right[i] >> 4) ? 1 : 0));
+	return ((i * 2) + ((left[i] >> 4) == (right[i] >> 4) ? 1 : 0));
 }
 
 static int
@@ -399,20 +400,25 @@ log_abbrev_len(const char *sha)
 	while (lo < hi) {
 		size_t mid = (lo + hi) / 2;
 
-		if (memcmp(packed_shas + mid * HASH_BIN_SIZE, bin, HASH_BIN_SIZE) < 0)
+		if (memcmp(packed_shas + (mid * HASH_BIN_SIZE), bin,
+		    HASH_BIN_SIZE) < 0)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
 	for (size_t i = lo; i > 0; i--) {
-		if (memcmp(packed_shas + (i - 1) * HASH_BIN_SIZE, bin, HASH_BIN_SIZE) != 0) {
-			common = log_common_hex(packed_shas + (i - 1) * HASH_BIN_SIZE, bin);
+		if (memcmp(packed_shas + ((i - 1) * HASH_BIN_SIZE), bin,
+		    HASH_BIN_SIZE) != 0) {
+			common = log_common_hex(packed_shas +
+			    ((i - 1) * HASH_BIN_SIZE), bin);
 			break;
 		}
 	}
 	for (size_t i = lo; i < npacked_shas; i++) {
-		if (memcmp(packed_shas + i * HASH_BIN_SIZE, bin, HASH_BIN_SIZE) != 0) {
-			c = log_common_hex(packed_shas + i * HASH_BIN_SIZE, bin);
+		if (memcmp(packed_shas + (i * HASH_BIN_SIZE), bin,
+		    HASH_BIN_SIZE) != 0) {
+			c = log_common_hex(packed_shas + (i * HASH_BIN_SIZE),
+			    bin);
 			if (c > common)
 				common = c;
 			break;
@@ -456,7 +462,7 @@ log_format_date(time_t when, const char *tz, char *buf, size_t bufsize)
 
 	if (tz != NULL)
 		tzval = strtol(tz, NULL, 10);	/* e.g. -0500 or +0530 */
-	off = (labs(tzval) / 100) * 3600 + (labs(tzval) % 100) * 60;
+	off = ((labs(tzval) / 100) * 3600) + ((labs(tzval) % 100) * 60);
 	local = when + (tzval < 0 ? -off : off);
 	gmtime_r(&local, &tm);
 

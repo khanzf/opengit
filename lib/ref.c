@@ -302,7 +302,8 @@ ref_add_match(const unsigned char *sha, void *arg)
 		}
 		matches->shas = grown;
 	}
-	memcpy(matches->shas + matches->n * HASH_BIN_SIZE, sha, HASH_BIN_SIZE);
+	memcpy(matches->shas + (matches->n * HASH_BIN_SIZE), sha,
+	    HASH_BIN_SIZE);
 	matches->n++;
 }
 
@@ -326,9 +327,11 @@ ref_find_prefix(const char *hex, size_t len, struct ref_matches *matches)
 	qsort(matches->shas, matches->n, HASH_BIN_SIZE, ref_sha_cmp);
 	for (size_t i = 0; i < matches->n; i++)
 		if (nfound == 0 ||
-		    memcmp(matches->shas + (nfound - 1) * HASH_BIN_SIZE,
-		    matches->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE) != 0)
-			memmove(matches->shas + nfound++ * HASH_BIN_SIZE, matches->shas + i * HASH_BIN_SIZE, HASH_BIN_SIZE);
+		    memcmp(matches->shas + ((nfound - 1) * HASH_BIN_SIZE),
+		    matches->shas + (i * HASH_BIN_SIZE), HASH_BIN_SIZE) != 0)
+			memmove(matches->shas + (nfound++ * HASH_BIN_SIZE),
+			    matches->shas + (i * HASH_BIN_SIZE),
+			    HASH_BIN_SIZE);
 	matches->n = nfound;
 }
 
@@ -427,7 +430,7 @@ ref_short_date(time_t when, const char *tz, char *buf, size_t bufsize)
 	long tzval = tz != NULL ? strtol(tz, NULL, 10) : 0, off;
 	struct tm tm;
 
-	off = (labs(tzval) / 100) * 3600 + (labs(tzval) % 100) * 60;
+	off = ((labs(tzval) / 100) * 3600) + ((labs(tzval) % 100) * 60);
 	when += tzval < 0 ? -off : off;
 	if (gmtime_r(&when, &tm) == NULL ||
 	    strftime(buf, bufsize, "%Y-%m-%d", &tm) == 0)
@@ -529,7 +532,7 @@ ref_print_ambiguous(const char *hex, struct ref_matches *matches)
 		common_exit(ENOMEM);
 	}
 	for (size_t i = 0; i < matches->n; i++) {
-		memcpy(cand[i].sha, matches->shas + i * HASH_BIN_SIZE,
+		memcpy(cand[i].sha, matches->shas + (i * HASH_BIN_SIZE),
 		    HASH_BIN_SIZE);
 		sha_bin_to_str(cand[i].sha, sha);
 		sha[HASH_SIZE] = '\0';

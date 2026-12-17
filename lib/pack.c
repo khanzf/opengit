@@ -674,7 +674,7 @@ pack_deferred_find(const struct pack_resolver *resolver,
 	int lo = 0, hi = resolver->ndeferred, mid;
 
 	while (lo < hi) {
-		mid = lo + (hi - lo) / 2;
+		mid = lo + ((hi - lo) / 2);
 		if (memcmp(resolver->deferred[mid].want, sha,
 		    HASH_BIN_SIZE) < 0)
 			lo = mid + 1;
@@ -1224,7 +1224,7 @@ pack_dcache_same_pack(const struct dcache_pack *left,
 static unsigned
 pack_dcache_hash(const struct dcache_pack *pack, unsigned long offset)
 {
-	return ((unsigned)(((unsigned long)pack->ino * 31 + offset) *
+	return ((unsigned)((((unsigned long)pack->ino * 31) + offset) *
 	    2654435761UL) % DCACHE_BUCKETS);
 }
 
@@ -1535,7 +1535,8 @@ pack_list_new(const char *dir, const struct pack_list *old, int room)
 	struct pack_list *list;
 	int count = old != NULL ? old->count : 0;
 
-	list = malloc(sizeof(*list) + sizeof(list->pc[0]) * (count + room));
+	list = malloc(sizeof(*list) +
+	    (sizeof(list->pc[0]) * (count + room)));
 	if (list == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
 		common_exit(ENOMEM);
@@ -1571,7 +1572,7 @@ pack_cache_has(const struct pack_list *list, const char *idxpath)
 static size_t
 pack_idx_fanout(const unsigned char *idxmap, unsigned int i)
 {
-	return (be32dec(idxmap + 8 + i * 4));
+	return (be32dec(idxmap + 8 + (i * 4)));
 }
 
 /* Maps a version 2 .idx and opens its .pack. Returns false to skip it. */
@@ -1601,7 +1602,8 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 
 	/* The .idx must hold its header, fan-out, names, CRCs and offsets */
 	nobjects = pack_idx_fanout(pc->idxmap, 255);
-	if (pc->idxsize < 8 + PACK_IDX_FANOUT_SIZE + nobjects * 28 + 40) {
+	if (pc->idxsize <
+	    8 + PACK_IDX_FANOUT_SIZE + (nobjects * 28) + 40) {
 		fprintf(stderr, "error: index file %s is too small\n", idxpath);
 		munmap(pc->idxmap, pc->idxsize);
 		return (false);
@@ -1808,8 +1810,9 @@ pack_find_prefix(const char *hex, size_t len,
 		if (hi > nobjects)
 			hi = nobjects;
 		for (size_t j = lo; j < hi; j++)
-			if (common_sha_has_prefix(names + j * HASH_BIN_SIZE, hex, len))
-				cb(names + j * HASH_BIN_SIZE, arg);
+			if (common_sha_has_prefix(names + (j * HASH_BIN_SIZE),
+			    hex, len))
+				cb(names + (j * HASH_BIN_SIZE), arg);
 	}
 	free(packs);
 }
@@ -2134,7 +2137,7 @@ static pthread_mutex_t hmemo_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned
 pack_hmemo_hash(const struct dcache_pack *pack, unsigned long offset)
 {
-	return ((unsigned)((((unsigned long)pack->ino * 31 + offset) *
+	return ((unsigned)(((((unsigned long)pack->ino * 31) + offset) *
 	    0x9E3779B97F4A7C15UL) >> 40) % HMEMO_BUCKETS);
 }
 
@@ -2383,8 +2386,8 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 			hi = nelements;
 		found = -1;
 		while (lo < hi) {
-			mid = lo + (hi - lo) / 2;
-			cmp = memcmp(names + mid * HASH_BIN_SIZE, sha,
+			mid = lo + ((hi - lo) / 2);
+			cmp = memcmp(names + (mid * HASH_BIN_SIZE), sha,
 			    HASH_BIN_SIZE);
 			if (cmp == 0) {
 				found = mid;
@@ -2401,19 +2404,19 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 		return (-1);
 
 	// Skip the names and the CRCs to the 32-bit offsets
-	idx_offset += nelements * HASH_BIN_SIZE + nelements * 4;
-	off32 = be32dec(idxmap + idx_offset + (size_t)found * 4);
+	idx_offset += (nelements * HASH_BIN_SIZE) + (nelements * 4);
+	off32 = be32dec(idxmap + idx_offset + ((size_t)found * 4));
 	if (!(off32 & 0x80000000))
 		return ((off_t)off32);
 
 	/* A large offset: an index into the 64-bit offset table */
-	large_table = idx_offset + nelements * 4;
+	large_table = idx_offset + (nelements * 4);
 	off32 &= 0x7fffffff;
-	if (large_table + ((size_t)off32 + 1) * 8 > idxsize - 40) {
+	if (large_table + (((size_t)off32 + 1) * 8) > idxsize - 40) {
 		fprintf(stderr, "fatal: index file is corrupt (large offset)\n");
 		common_exit(128);
 	}
-	memcpy(&off64, idxmap + large_table + (size_t)off32 * 8, 8);
+	memcpy(&off64, idxmap + large_table + ((size_t)off32 * 8), 8);
 	off64 = be64toh(off64);
 	if (off64 > INT64_MAX) {
 		fprintf(stderr, "fatal: index file is corrupt (large offset)\n");

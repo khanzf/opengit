@@ -553,21 +553,24 @@ attr_match_path(const char *pattern, const char *path)
 		fprintf(stderr, "Unable to allocate memory\n");
 		common_exit(ENOMEM);
 	}
-	can[np * (ns + 1) + ns] = true;
+	can[(np * (ns + 1)) + ns] = true;
 	for (int i = np - 1; i >= 0; i--)
 		for (int j = ns; j >= 0; j--) {
-			bool *cell = &can[i * (ns + 1) + j];
+			bool *cell = &can[(i * (ns + 1)) + j];
 
 			if (plen[i] == 2 && ppart[i][0] == '*' &&
 			    ppart[i][1] == '*') {
 				/* Zero parts, unless last, or one more */
-				*cell = (i < np - 1 && can[(i + 1) * (ns + 1) +
-				    j]) || (j < ns && (can[(i + 1) * (ns + 1) +
-				    j + 1] || can[i * (ns + 1) + j + 1]));
+				*cell = (i < np - 1 &&
+				    can[((i + 1) * (ns + 1)) + j]) ||
+				    (j < ns &&
+				    (can[((i + 1) * (ns + 1)) + j + 1] ||
+				    can[(i * (ns + 1)) + j + 1]));
 			} else
-				*cell = j < ns && can[(i + 1) * (ns + 1) +
-				    j + 1] && attr_glob(ppart[i], plen[i],
-				    spart[j], slen[j]);
+				*cell = j < ns &&
+				    can[((i + 1) * (ns + 1)) + j + 1] &&
+				    attr_glob(ppart[i], plen[i], spart[j],
+				    slen[j]);
 		}
 	ok = can[0];
 	free(can);
