@@ -1564,6 +1564,16 @@ pack_cache_has(const struct pack_list *list, const char *idxpath)
 	return (false);
 }
 
+/* A .idx's fan-out table, after its 8-byte header: 256 counts of 4 bytes */
+#define PACK_IDX_FANOUT_SIZE	(256 * 4)
+
+/* Return count i of the fan-out table of the .idx mapped at idxmap */
+static size_t
+pack_idx_fanout(const unsigned char *idxmap, unsigned int i)
+{
+	return (be32dec(idxmap + 8 + i * 4));
+}
+
 /* Maps a version 2 .idx and opens its .pack. Returns false to skip it. */
 static bool
 pack_cache_open(const char *idxpath, struct pack_cache *pc)
@@ -1577,7 +1587,7 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 	fd = open(idxpath, O_RDONLY | O_CLOEXEC);
 	if (fd == -1)
 		return (false);
-	if (fstat(fd, &sb) != 0 || sb.st_size < 8 + (off_t)sizeof(struct fan)) {
+	if (fstat(fd, &sb) != 0 || sb.st_size < 8 + PACK_IDX_FANOUT_SIZE) {
 		close(fd);
 		return (false);
 	}
@@ -1590,8 +1600,8 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 	}
 
 	/* The .idx must hold its header, fan-out, names, CRCs and offsets */
-	nobjects = ntohl(((struct fan *)(pc->idxmap + 8))->count[255]);
-	if (pc->idxsize < 8 + sizeof(struct fan) + nobjects * 28 + 40) {
+	nobjects = pack_idx_fanout(pc->idxmap, 255);
+	if (pc->idxsize < 8 + PACK_IDX_FANOUT_SIZE + nobjects * 28 + 40) {
 		fprintf(stderr, "error: index file %s is too small\n", idxpath);
 		munmap(pc->idxmap, pc->idxsize);
 		return (false);
@@ -1768,7 +1778,6 @@ pack_find_prefix(const char *hex, size_t len,
 	struct pack_cache **packs;
 	struct pack_list *list;
 	const unsigned char *names;
-	struct fan *fans;
 	size_t lo, hi, nobjects;
 	unsigned int first;
 	int npacks;
@@ -1790,12 +1799,12 @@ pack_find_prefix(const char *hex, size_t len,
 		/* pack_cache_open checked the size, check the header */
 		if (memcmp(packs[i]->idxmap, "\377tOc\0\0\0\2", 8) != 0)
 			continue;
-		fans = (struct fan *)(packs[i]->idxmap + 8);
-		names = packs[i]->idxmap + 8 + sizeof(struct fan);
-		nobjects = ntohl(fans->count[255]);
+		names = packs[i]->idxmap + 8 + PACK_IDX_FANOUT_SIZE;
+		nobjects = pack_idx_fanout(packs[i]->idxmap, 255);
 		/* The fan-out gives the names starting with that first byte */
-		lo = first == 0 ? 0 : ntohl(fans->count[first - 1]);
-		hi = ntohl(fans->count[first]);
+		lo = first == 0 ? 0 :
+		    pack_idx_fanout(packs[i]->idxmap, first - 1);
+		hi = pack_idx_fanout(packs[i]->idxmap, first);
 		if (hi > nobjects)
 			hi = nobjects;
 		for (size_t j = lo; j < hi; j++)
@@ -1815,8 +1824,7 @@ pack_count_objects(void)
 	pack_cache_scan();
 	list = pack_list_read();
 	for (int i = 0; i < list->count; i++)
-		count += ntohl(((struct fan *)
-		    (list->pc[i]->idxmap + 8))->count[255]);
+		count += pack_idx_fanout(list->pc[i]->idxmap, 255);
 	pack_list_read_done();
 	return (count);
 }
@@ -2335,15 +2343,13 @@ pack_object_header(const struct pack_map *pm, unsigned long offset,
 static off_t
 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 {
-	struct fan *fans;
-	struct entry *entries;
-	struct offset *offsets;
+	const unsigned char *names;
 	size_t idx_offset, large_table, nelements;
 	uint32_t off32;
 	uint64_t off64;
 	int found;
 
-	if (idxsize < 8 + sizeof(struct fan) + 40 ||
+	if (idxsize < 8 + PACK_IDX_FANOUT_SIZE + 40 ||
 	    memcmp(idxmap, "\xff\x74\x4f\x63", 4)) {
 		fprintf(stderr, "Header signature does not match index version 2.\n");
 		common_exit(128);
@@ -2354,32 +2360,32 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 	}
 	idx_offset = 8;
 
-	// Get the fan table and capture last element
-	fans = (struct fan *)(idxmap + idx_offset);
-	nelements = ntohl(fans->count[255]);
+	// The fan-out table's last count is the number of objects
+	nelements = pack_idx_fanout(idxmap, 255);
 	// Names, CRCs and offsets, then the two checksums, must all be there
-	if (nelements > (idxsize - idx_offset - sizeof(struct fan) - 40) / 28) {
+	if (nelements >
+	    (idxsize - idx_offset - PACK_IDX_FANOUT_SIZE - 40) / 28) {
 		fprintf(stderr, "fatal: index file is too small\n");
 		common_exit(128);
 	}
-	// Move to SHA entries
-	idx_offset += sizeof(struct fan);
-	// Point to SHA entries
-	entries = (struct entry *)(idxmap + idx_offset);
+	// Move to the object names, sorted, HASH_BIN_SIZE bytes each
+	idx_offset += PACK_IDX_FANOUT_SIZE;
+	names = idxmap + idx_offset;
 
 	/* Binary search within the fan-out range */
 	{
 		size_t lo, hi, mid;
 		int cmp;
 
-		lo = (sha[0] == 0) ? 0 : ntohl(fans->count[sha[0] - 1]);
-		hi = ntohl(fans->count[sha[0]]);
+		lo = (sha[0] == 0) ? 0 : pack_idx_fanout(idxmap, sha[0] - 1);
+		hi = pack_idx_fanout(idxmap, sha[0]);
 		if (hi > nelements)
 			hi = nelements;
 		found = -1;
 		while (lo < hi) {
 			mid = lo + (hi - lo) / 2;
-			cmp = memcmp(entries[mid].sha, sha, HASH_BIN_SIZE);
+			cmp = memcmp(names + mid * HASH_BIN_SIZE, sha,
+			    HASH_BIN_SIZE);
 			if (cmp == 0) {
 				found = mid;
 				break;
@@ -2395,9 +2401,8 @@ pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap, size_t idxsize)
 		return (-1);
 
 	// Skip the names and the CRCs to the 32-bit offsets
-	idx_offset += (sizeof(struct entry) * nelements) + (nelements * 4);
-	offsets = (struct offset *)(idxmap + idx_offset);
-	off32 = ntohl(offsets[found].addr);
+	idx_offset += nelements * HASH_BIN_SIZE + nelements * 4;
+	off32 = be32dec(idxmap + idx_offset + (size_t)found * 4);
 	if (!(off32 & 0x80000000))
 		return ((off_t)off32);
 
