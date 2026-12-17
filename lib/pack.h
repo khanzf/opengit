@@ -37,33 +37,6 @@
 #include "progress.h"
 #include "zlib-handler.h"
 
-
-/*
-Header source Documentation/technical/multi-pack-index.txt
-*/
-
-/*
- * GPL git has at least 2 things called "index" in Git.
- * These are for files located in .git/objects/pack/[*].idx
-*/
-
-// idx file headers
-struct offset {
-	unsigned int	addr;
-};
-
-struct checksum {
-	unsigned int	val;
-};
-
-struct entry {
-	unsigned char	sha[HASH_BIN_SIZE];
-};
-
-struct fan {
-	int		count[256];
-};
-
 // pack file headers
 struct packfileinfo {
 	int		version;
