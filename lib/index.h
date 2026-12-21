@@ -28,17 +28,13 @@
 #ifndef INDEX_H
 #define INDEX_H
 
+#include <sys/stat.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "common.h"
 
 /* Header source Documentation/technical/index-format.txt */
-
-#define	NULLCHAR	1
-#define SPACECHAR	1
-#define NEWLINE		1
-#define EXT_SIZE_FIXED	NULLCHAR + SPACECHAR + NEWLINE + HASH_SIZE/2
 
 struct indexhdr {
 	char			sig[4];		/* Cache type */
@@ -57,13 +53,15 @@ struct dircentry {
 	uint32_t		uid;
 	uint32_t		gid;
 	uint32_t		size;
-	uint8_t			sha[HASH_SIZE/2];
+	uint8_t			sha[HASH_BIN_SIZE];
 	uint16_t		flags;
 #define DIRCENTRYSIZE		70
 	char			name[1];
 } __packed;
 
 #define DIRC_EXT_FLAG		BIT(14)
+#define DIRC_SKIP_WORKTREE	BIT(14)	/* In flags2 */
+#define DIRC_INTENT_TO_ADD	BIT(13)	/* In flags2, from git add -N */
 
 struct dircextentry {
 	uint32_t		ctime_sec;
@@ -76,7 +74,7 @@ struct dircextentry {
 	uint32_t		uid;
 	uint32_t		gid;
 	uint32_t		size;
-	uint8_t			sha[20];
+	uint8_t			sha[HASH_BIN_SIZE];
 	uint16_t		flags;
 	uint16_t		flags2;
 #define DIRCEXTENTRYSIZE	72
@@ -95,7 +93,7 @@ struct dircleaf {
 	uint32_t		 uid;
 	uint32_t		 gid;
 	uint32_t		 size;
-	uint8_t			 sha[HASH_SIZE/2];
+	uint8_t			 sha[HASH_BIN_SIZE];
 	uint16_t		 flags;
 	uint16_t		 flags2; /* Only for the extended type */
 	char			 name[PATH_MAX];
@@ -103,21 +101,24 @@ struct dircleaf {
 
 struct subtree {
 	char			path[PATH_MAX];
-	uint8_t			sha[HASH_SIZE/2];
+	uint8_t			sha[HASH_BIN_SIZE];
 	int			entries;
 	int			sub_count;
 };
 
 struct treeleaf {
 	int			ext_size;
-	uint8_t			sha[HASH_SIZE/2];
-	unsigned int		entry_count;
-	unsigned int		local_tree_count;
-	unsigned int		total_tree_count;
+	uint8_t			sha[HASH_BIN_SIZE];
+	int			entry_count;		/* -1: invalidated */
+	int			local_tree_count;
+	int			total_tree_count;
 	struct			subtree *subtree;
 };
 
 #define INDEX_VERSION_2		0x2
+
+/* An entry's merge stage, 0 unless it is unmerged */
+#define INDEX_STAGE(d)		(((d)->flags >> 12) & 0x3)
 
 struct indextree {
 	int			 version;
@@ -138,10 +139,20 @@ struct indexpath {
 	int current_position;
 };
 
+void		index_load(struct indextree *indextree);
+int		index_lock(bool fatal);
+void		index_unlock(int fd);
+void		index_commit(struct indextree *indextree, int fd);
+void		index_set_stat(struct dircleaf *leaf, const struct stat *st);
+bool		index_stat_clean(const struct dircleaf *leaf,
+		    const struct stat *st, const struct timespec *index_time);
+bool		index_stat_match(const struct dircleaf *leaf,
+		    const struct stat *st, bool filemode);
+void		index_free(struct indextree *indextree);
+struct dircleaf	*index_find(const struct indextree *indextree, const char *path);
+bool		index_has_unmerged(const struct indextree *indextree);
 void		index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsize);
-void		index_write(struct indextree *indextree, int indexfd);
 void		index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, void *arg);
 void		index_generate_treedata(char *mode, uint8_t type, char *sha, char *filename, void *arg);
-void		index_calculate_tree_ext_size(struct treeleaf *treeleaf);
 
 #endif

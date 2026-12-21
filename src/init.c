@@ -42,17 +42,23 @@
 
 int longopt;
 
+/* Values returned by getopt_long(3) for options without a short form */
+#define OPT_BARE		256
+#define OPT_TEMPLATE		257
+#define OPT_SEPARATE_GIT_DIR	258
+#define OPT_SHARED		259
+
 static struct option long_options[] =
 {
 	{"quiet", no_argument, NULL, 'q'},
-	{"bare", no_argument, &longopt, INIT_BARE},
-	{"template", required_argument, NULL, 0},
-	{"separate-git-dir", required_argument, NULL, 0},
-	{"shared", required_argument, NULL, 0},
+	{"bare", no_argument, NULL, OPT_BARE},
+	{"template", required_argument, NULL, OPT_TEMPLATE},
+	{"separate-git-dir", required_argument, NULL, OPT_SEPARATE_GIT_DIR},
+	{"shared", optional_argument, NULL, OPT_SHARED},
 	{NULL, 0, NULL, 0}
 };
 
-char *init_dirs[] = {
+static char *init_dirs[] = {
 	"objects",
 	"objects/pack",
 	"objects/info",
@@ -63,7 +69,7 @@ char *init_dirs[] = {
 	"hooks",
 };
 
-void
+static void
 init_usage()
 {
 	printf("usage: ogit init [-q | --quiet] [--bare] [--template=<template-directory>] [--shared[=<permissions>]] [<directory>]\n\n");
@@ -147,12 +153,12 @@ init_main(int argc, char *argv[])
 	struct section core;
 	int reinit;
 	int fd;
-	int q = 0;
 	int ch;
 	struct stat sb;
 	char *directory = NULL;
 	uint8_t flags = 0;
 	char path[PATH_MAX];
+	char shown[PATH_MAX];
 
 	argc--; argv++;
 
@@ -161,21 +167,25 @@ init_main(int argc, char *argv[])
 		case 'q':
 			flags |= INIT_QUIET;
 			break;
-		case 0:
+		case OPT_BARE:
 			flags |= INIT_BARE;
 			break;
+		case OPT_TEMPLATE:
+		case OPT_SEPARATE_GIT_DIR:
+		case OPT_SHARED:
+			fprintf(stderr, "ogit init: --%s is currently not "
+			    "implemented\n", ch == OPT_TEMPLATE ? "template" :
+			    ch == OPT_SHARED ? "shared" : "separate-git-dir");
+			exit(EXIT_INVALID_COMMAND);
 		default:
 			init_usage();
 			break;
 		}
-		q++;
 	}
 
-	argc = argc - q;
-	argv = argv + q;
-
-	if (argc >= 2)
-		directory = argv[1];
+	/* optind counts argv[0], the "init" command itself */
+	if (optind < argc)
+		directory = argv[optind];
 
 	if (directory) {
 		strlcpy(repodir, directory, PATH_MAX);
@@ -192,8 +202,8 @@ init_main(int argc, char *argv[])
 
 	/* Create .git or a bare repo directory */
 	if (!(flags & INIT_BARE)) {
-		strncpy(dotgitpath, repodir, PATH_MAX);
-		strncat(dotgitpath, ".git/", PATH_MAX);
+		strlcpy(dotgitpath, repodir, PATH_MAX);
+		strlcat(dotgitpath, ".git/", PATH_MAX);
 		if (stat(dotgitpath, &sb)) {
 			if (mkdir(dotgitpath, 0755)) {
 				fprintf(stderr, "2 Unable to create %s\n", dotgitpath);
@@ -202,7 +212,7 @@ init_main(int argc, char *argv[])
 		}
 	}
 	else
-		strlcat(dotgitpath, repodir, PATH_MAX);
+		strlcpy(dotgitpath, repodir, PATH_MAX);
 
 
 	reinit = init_dirinit(flags);
@@ -228,9 +238,12 @@ init_main(int argc, char *argv[])
 		core.logallrefupdates = TRUE;
 		core.next = NULL;
 		ini_write_config(fd, &core);
+		close(fd);
 	}
 
-	getcwd((char *)&path, PATH_MAX);
+	/* Report where the repository really is, not the current directory */
+	if (realpath(dotgitpath[0] ? dotgitpath : ".", shown) == NULL)
+		strlcpy(shown, dotgitpath, sizeof(shown));
 
 	/* Construct the trailing message */
 	if (!(flags & INIT_QUIET)) {
@@ -238,11 +251,7 @@ init_main(int argc, char *argv[])
 			printf("Reinitialized existing ");
 		else
 			printf("Initialized empty ");
-		printf("Git repository in %s", path);
-		if (!(flags & INIT_BARE))
-			printf("/.git/\n");
-		else
-			printf("/\n");
+		printf("Git repository in %s/\n", shown);
 	}
 
 	return (EXIT_SUCCESS);

@@ -31,6 +31,7 @@
 #include <sys/mman.h>
 #include <dirent.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,7 @@
 #include "lib/loose.h"
 #include "lib/pack.h"
 #include "lib/ini.h"
+#include "lib/ref.h"
 #include "cat-file.h"
 
 static struct option long_options[] =
@@ -52,16 +54,16 @@ static struct option long_options[] =
 	{NULL, 0, NULL, 0}
 };
 
-int
+static int
 cat_file_usage(int type)
 {
-	fprintf(stderr, "usage: git cat-file (-t [--allow-unknown-type] | -s [--allow-unknown-type] | -e | -p | <type> | --textconv | --filters) [--path=<path>] <object>\n");
+	fprintf(stderr, "usage: ogit cat-file (-t [--allow-unknown-type] | -s [--allow-unknown-type] | -e | -p | <type> | --textconv | --filters) [--path=<path>] <object>\n");
 	fprintf(stderr, "\n");
 	exit(type);
 }
 
 /* Just print object type */
-void
+static void
 cat_file_print_type_by_id(int object_type)
 {
 	if (object_type <= 0 || object_type >= 8) {
@@ -72,7 +74,7 @@ cat_file_print_type_by_id(int object_type)
 }
 
 /* Handles loose object the callback, used by cat_file_get_content */
-unsigned char *
+static unsigned char *
 cat_loose_object_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 {
 	struct loosearg *loosearg = arg;
@@ -81,6 +83,11 @@ cat_loose_object_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 	if (loosearg->step == 0) {
 		loosearg->step++;
 		hdr_offset = loose_get_headers(buf, size, arg);
+		if (loosearg->type == OBJ_UNKNOWN) {
+			fprintf(stderr, "fatal: loose object %s is corrupt\n",
+			    loosearg->sha);
+			exit(128);
+		}
 		switch(loosearg->cmd) {
 		case CAT_FILE_TYPE:
 			loose_get_headers(buf, size, loosearg);
@@ -115,25 +122,29 @@ cat_loose_object_cb(unsigned char *buf, int size, int deflated_bytes, void *arg)
 static void
 print_tree(char *mode, uint8_t type, char *sha, char *filename, void *args)
 {
-	printf("%06d %s %s\t%s\n", atoi(mode), object_name[type], sha, filename);
+	char *quoted = common_quote_path(filename);
+
+	/* Quoted as git prints it: a name may hold control characters */
+	printf("%06d %s %s\t%s\n", atoi(mode), common_object_type_name(type),
+	    sha, quoted);
+	free(quoted);
 }
 
 /* Print out content of pack objects */
 static void
-print_content(int packfd, struct objectinfo *objectinfo, char *sha)
+print_content(struct objectinfo *objectinfo, char *sha)
 {
 	if (objectinfo->ftype == OBJ_TREE) {
 		ITERATE_TREE(sha, print_tree, NULL);
 	}
-	else if (objectinfo->ptype != OBJ_OFS_DELTA) {
+	else if (!pack_is_delta(objectinfo->ptype)) {
 		struct writer_args writer_args;
 		writer_args.fd = STDOUT_FILENO;
 		writer_args.sent = 0;
-		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		deflate_caller(packfd, NULL, NULL, write_cb, &writer_args);
+		pack_inflate_object(objectinfo, write_cb, &writer_args);
 	}
 	else {
-		pack_delta_content(packfd, objectinfo, NULL);
+		pack_delta_content(objectinfo, NULL);
 		write(STDOUT_FILENO, objectinfo->data, objectinfo->isize);
 		free(objectinfo->data);
 		free(objectinfo->deltas);
@@ -141,19 +152,21 @@ print_content(int packfd, struct objectinfo *objectinfo, char *sha)
 }
 
 /* Print out the size of pack objects */
-void
-print_size(int packfd, struct objectinfo *objectinfo)
+static void
+print_size(struct objectinfo *objectinfo)
 {
-	if (objectinfo->ptype != OBJ_OFS_DELTA) {
+	if (!pack_is_delta(objectinfo->ptype)) {
 		struct decompressed_object decompressed_object;
 		decompressed_object.size = 0;
 		decompressed_object.data = NULL;
-		lseek(packfd, objectinfo->offset + objectinfo->used, SEEK_SET);
-		deflate_caller(packfd, NULL, NULL, buffer_cb, &decompressed_object);
+		decompressed_object.deflated_size = 0;
+		pack_inflate_object(objectinfo, buffer_cb,
+		    &decompressed_object);
 		printf("%lu\n", decompressed_object.size);
+		free(decompressed_object.data);
 	}
 	else {
-		pack_delta_content(packfd, objectinfo, NULL);
+		pack_delta_content(objectinfo, NULL);
 		printf("%lu\n", objectinfo->isize);
 		free(objectinfo->data);
 		free(objectinfo->deltas);
@@ -161,17 +174,17 @@ print_size(int packfd, struct objectinfo *objectinfo)
 }
 
 /* Used by pack_content_handler to output packfile by flags */
-void
-cat_file_pack_handler(int packfd, struct objectinfo *objectinfo, void *pargs)
+static void
+cat_file_pack_handler(struct objectinfo *objectinfo, void *pargs)
 {
 	struct loosearg *loosearg = pargs;
 
 	switch(loosearg->cmd) {
 		case CAT_FILE_PRINT:
-			print_content(packfd, objectinfo, loosearg->sha);
+			print_content(objectinfo, loosearg->sha);
 			break;
 		case CAT_FILE_SIZE:
-			print_size(packfd, objectinfo);
+			print_size(objectinfo);
 			break;
 		case CAT_FILE_TYPE:
 			cat_file_print_type_by_id(objectinfo->ftype);
@@ -186,7 +199,7 @@ cat_file_pack_handler(int packfd, struct objectinfo *objectinfo, void *pargs)
  * member. Afterwards, the object is printed using iterate_tree (not ITERATE_TREE). This
  * is a special case to prevent unnecessarily double-reading a loose object's header.
  */
-void
+static void
 cat_file_get_content(char *sha_str, uint8_t flags)
 {
 	struct loosearg loosearg;
@@ -196,9 +209,15 @@ cat_file_get_content(char *sha_str, uint8_t flags)
 	loosearg.step = 0;
 	loosearg.sent = 0;
 	loosearg.sha = sha_str;
+	/* Only set by the loose handler, a packed object leaves it unknown */
+	loosearg.type = OBJ_UNKNOWN;
+	loosearg.decompressed_object.data = NULL;
+	loosearg.decompressed_object.size = 0;
+	loosearg.decompressed_object.deflated_size = 0;
 
 	CONTENT_HANDLER(sha_str, cat_loose_object_cb, cat_file_pack_handler, &loosearg);
-	if (loosearg.type == OBJ_TREE) {
+	/* A loose tree printed with -p was buffered by cat_loose_object_cb */
+	if (flags == CAT_FILE_PRINT && loosearg.type == OBJ_TREE) {
 		iterate_tree(&loosearg.decompressed_object, print_tree, NULL);
 	}
 }
@@ -208,7 +227,8 @@ cat_file_main(int argc, char *argv[])
 {
 	int ret = 0;
 	int ch;
-	char *sha_str;
+	char *sha_str = NULL;
+	char sha[HASH_SIZE + 1];
 	uint8_t flags = 0;
 
 	argc--; argv++;
@@ -216,38 +236,51 @@ cat_file_main(int argc, char *argv[])
 	while((ch = getopt_long(argc, argv, "p:t:s:", long_options, NULL)) != -1)
 		switch(ch) {
 		case 'p':
-			argc--;
-			argv++;
-			sha_str = argv[1];
+			sha_str = optarg;
 			flags = CAT_FILE_PRINT;
 			break;
 		case 't':
-			argc--;
-			argv++;
-			sha_str = argv[1];
+			sha_str = optarg;
 			flags = CAT_FILE_TYPE;
 			break;
 		case 's':
-			argc--;
-			argv++;
-			sha_str = argv[1];
+			sha_str = optarg;
 			flags = CAT_FILE_SIZE;
 			break;
 		default:
 			printf("cat-file: Currently not implemented\n");
-			cat_file_usage(0);
+			cat_file_usage(EXIT_INVALID_COMMAND);
 		}
 
-	if (git_repository_path() == -1) {
-		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git");
-		exit(0);
+	if (flags == 0)
+		cat_file_usage(EXIT_INVALID_COMMAND);
+
+	if (git_repository_path() != 0) {
+		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git\n");
+		exit(128);
+	}
+
+	/* A full or short object ID, or a ref */
+	if (!ref_resolve(sha_str, sha)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", sha_str);
+		exit(128);
+	}
+	/* A full object ID is taken as is, so it may not exist */
+	if (!ref_object_exists(sha)) {
+		if (flags == CAT_FILE_PRINT)
+			fprintf(stderr, "fatal: Not a valid object name %s\n",
+			    sha_str);
+		else
+			fprintf(stderr, "fatal: ogit cat-file: could not get "
+			    "object info\n");
+		exit(128);
 	}
 
 	switch(flags) {
 		case CAT_FILE_PRINT:
 		case CAT_FILE_TYPE:
 		case CAT_FILE_SIZE:
-			cat_file_get_content(sha_str, flags);
+			cat_file_get_content(sha, flags);
 	}
 
 	return (ret);

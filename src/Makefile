@@ -8,12 +8,13 @@ CFLAGS+=	-DNDEBUG -g -Wall -Wunreachable-code -Werror -O0
 CFLAGS+=	-Wall -I${.CURDIR}/..
 # Currently statically linking against libogit.a library
 LDADD+=		${.OBJDIR}/../lib/libogit.a
-LDFLAGS+=	-lmd -lz -lfetch
+LDFLAGS+=	-lmd -lz -lfetch -lpthread
 
 PROG=		ogit
 
 SRCS=		ogit.c remote.c init.c hash-object.c update-index.c log.c \
-		cat-file.c clone.c clone_http.c clone_ssh.c index-pack.c
+		cat-file.c clone.c fetch.c index-pack.c merge.c pull.c \
+		diff.c pager.c checkout.c branch.c
 
 CLEANFILES+=	${PROG}.core
 
@@ -25,3 +26,6 @@ SUBDIR.yes+=	tests
 .endif
 
 .include <bsd.prog.mk>
+
+# Relink when the library changes
+${PROG_FULL}: ${.OBJDIR}/../lib/libogit.a

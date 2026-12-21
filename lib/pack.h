@@ -29,46 +29,26 @@
 #define PACK_H
 
 #include <sys/types.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <zlib.h>
 #include "common.h"
-
-
-/*
-Header source Documentation/technical/multi-pack-index.txt
-*/
-
-/*
- * GPL git has at least 2 things called "index" in Git.
- * These are for files located in .git/objects/pack/[*].idx
-*/
-
-// idx file headers
-struct offset {
-	unsigned int	addr;
-};
-
-struct checksum {
-	unsigned int	val;
-};
-
-struct entry {
-	unsigned char	sha[20];
-};
-
-struct fan {
-	int		count[256];
-};
+#include "progress.h"
+#include "zlib-handler.h"
 
 // pack file headers
 struct packfileinfo {
 	int		version;
 	int		nobjects;
-	unsigned char	sha[20];
-	unsigned char	ctx[20];
+	unsigned char	sha[HASH_BIN_SIZE];
+	unsigned char	ctx[HASH_BIN_SIZE];
 };
 
+struct pack_map;
+
 struct objectinfo {
+	const struct pack_map *pack;	// The mapped pack it is read from
 	unsigned long	offset;		// The object header from the file's start
 	uLong		crc;
 
@@ -83,7 +63,13 @@ struct objectinfo {
 	unsigned long	ofsbase;	// Offset of object + object hdr
 	unsigned long	ofshdrsize;	// The sizeof the ofs hdr 
 	unsigned long	*deltas;	// Offset of deltas + delta hdrs
+	unsigned long	*deltasizes;	// Their declared sizes, in the same block
+	unsigned long	basesize;	// Declared size of the chain's base
 	int		ndeltas;	// Number of deltas
+
+	/* Set when a REF_DELTA base is not known yet: see pack_object_header */
+	int		missing_base;
+	unsigned char	missing_sha[HASH_BIN_SIZE];	// That base's SHA
 
 	unsigned char	*data;		// Pointer to inflated data
 
@@ -91,10 +77,10 @@ struct objectinfo {
 
 /* Used to store object information when creating the index */
 struct index_entry {
-	int		offset;
+	off_t		offset;
 	int		type;
 	uLong		crc;
-	unsigned char	digest[20];
+	unsigned char	digest[HASH_BIN_SIZE];
 };
 
 /* Used in the callback to get index information */
@@ -103,29 +89,61 @@ struct index_generate_arg {
 	SHA1_CTX	shactx;
 };
 
-typedef void 	 packhandler(int, struct objectinfo *, void *);
+/*
+ * A pack file that is still being written, by another thread. The writer
+ * reports each write, so that it can be indexed as it arrives.
+ */
+struct pack_stream {
+	pthread_mutex_t	 lock;
+	pthread_cond_t	 cond;
+	size_t		 written;	/* Bytes in the file so far */
+	bool		 done;		/* Nothing more will be written */
+	size_t		 seen;		/* What the reader last saw, its own */
+};
 
-ssize_t		 sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx);
-int		 pack_find_sha_offset(unsigned char *sha, unsigned char *idxmap);
-int		 pack_get_packfile_offset(char *sha_str, char *filename);
-int		 pack_parse_header(int packfd, struct packfileinfo *packfileinfo, SHA1_CTX *packctx);
-void		 pack_object_header(int packfd, int offset, struct objectinfo *objectinfo, SHA1_CTX *packctx);
-int		 pack_get_object_meta(int packfd, int offset, struct packfileinfo *packfileinfo, struct index_entry *index_entry,
-		     SHA1_CTX *packctx, SHA1_CTX *idxctx);
-unsigned char	*pack_get_index_bytes_cb(unsigned char *buf, int size, int deflated_bytes, void *arg);
-void		 pack_delta_content(int packfd, struct objectinfo *objectinfo, SHA1_CTX *packctx);
-void		 write_index_header(int idxfd, SHA1_CTX *idxctx);
-void		 write_hash_count(int idxfd, struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 write_hashes(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 write_crc_table(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 write_32bit_table(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
-void		 write_checksums(int idxfd, struct packfileinfo *packfileinfo, SHA1_CTX *idxctx);
-void		 pack_build_index(int idxfd, struct packfileinfo *packfileinfo, struct index_entry *index_entry, SHA1_CTX *idxctx);
-int		 sortindexentry(const void *a, const void *b);
-int		 read_sha_update(void *buf, size_t count, void *arg);
+/* Meters for indexing a pack: either may be NULL, for none */
+struct pack_meters {
+	struct progress	*received;	/* Objects, and the bytes read */
+	struct progress	*resolved;	/* Deltas */
+	size_t		 bytes_from;	/* Show bytes for a pack this big */
+};
+
+typedef void 	 packhandler(struct objectinfo *, void *);
+/* Gives the offset of a REF_DELTA base in the same pack, or -1 */
+typedef off_t	 pack_ref_lookup(const unsigned char *sha, void *arg);
+
+/* OFS_DELTA and REF_DELTA objects are built from a base and a delta */
+static inline int
+pack_is_delta(unsigned int ptype)
+{
+	return (ptype == OBJ_OFS_DELTA || ptype == OBJ_REF_DELTA);
+}
+
+off_t		 pack_get_packfile_offset(char *sha_str, char *filename);
+struct index_entry *pack_index_objects(int packfd, struct pack_stream *ps,
+		     struct packfileinfo *packfileinfo, SHA1_CTX *packctx,
+		     SHA1_CTX *idxctx, const struct pack_meters *meters);
+void		 pack_stream_init(struct pack_stream *ps);
+void		 pack_stream_wrote(struct pack_stream *ps, size_t nbytes);
+void		 pack_stream_done(struct pack_stream *ps);
+void		 pack_stream_destroy(struct pack_stream *ps);
+void		 pack_delta_content(struct objectinfo *objectinfo, SHA1_CTX *packctx);
+void		 pack_inflate_object(struct objectinfo *objectinfo,
+		     inflated_handler inflated_handler, void *arg);
+int		 pack_mkstemp(const char *path, const char *template, char *tmp,
+		     size_t len, bool umasked);
+void		 pack_rename(const char *from, const char *to);
+void		 pack_write_index_files(struct packfileinfo *packfileinfo,
+		     struct index_entry *index_entry, SHA1_CTX *idxctx,
+		     const char *idxpath, const char *revpath, bool umasked);
+int		 sortindexentry(const void *first, const void *second);
 void		 pack_content_handler(char *sha, packhandler packhandler, void *args);
-void		 pack_buffer_cb(int packfd, struct objectinfo *objectinfo, void *pargs);
-void		 get_type_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs);
-void		 write_pack_cb(int packfd, struct objectinfo *objectinfo, void *pargs);
+void		 pack_find_prefix(const char *hex, size_t len,
+		     void (*cb)(const unsigned char *, void *), void *arg);
+unsigned long	 pack_count_objects(void);
+bool		 pack_object_exists(const char *sha);
+void		 pack_buffer_cb(struct objectinfo *objectinfo, void *pargs);
+void		 get_type_pack_cb(struct objectinfo *objectinfo, void *pargs);
+void		 write_pack_cb(struct objectinfo *objectinfo, void *pargs);
 
 #endif

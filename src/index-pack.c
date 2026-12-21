@@ -29,6 +29,7 @@
 #include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <errno.h>
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -61,82 +62,103 @@ sha_write(int fd, const void *buf, size_t nbytes, SHA1_CTX *idxctx)
 }
 */
 
-void
+static void
 index_pack_usage(int type)
 {
-	fprintf(stderr, "usage: ogit index-pack [-v] [-o <index-file>] [--keep | --keep=<msg>] [--verify] [--strict] (<pack-file> | --stdin [--fix-thin] [<pack-file>])\n");
-	exit(128);
+	fprintf(stderr,
+	    "usage: ogit index-pack [-o <index-file>] <pack-file>\n");
+	exit(129);
+}
+
+/* name with its suffix "from" (which it must end in) replaced by "to" */
+static char *
+index_pack_rename_suffix(const char *name, const char *from, const char *to)
+{
+	size_t len = strlen(name), flen = strlen(from);
+	char *out;
+
+	if (len < flen || strcmp(name + len - flen, from) != 0)
+		return (NULL);
+	if (asprintf(&out, "%.*s%s", (int)(len - flen), name, to) == -1) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	return (out);
 }
 
 int
 index_pack_main(int argc, char *argv[])
 {
-	int ret = 0;
-	int ch;
-	int q = 0;
+	struct packfileinfo packfileinfo;
+	struct index_entry *index_entry;
+	SHA1_CTX packctx, idxctx;
+	char *idxpath = NULL, *revpath;
+	int ch, packfd;
 
 	argc--; argv++;
 
-	while((ch = getopt_long(argc, argv, "", long_options, NULL)) != -1)
-		switch(ch) {
-		case 0:
-			break;
-		case 1:
+	opterr = 0;	/* git prints only its usage line */
+	while ((ch = getopt_long(argc, argv, "o:", long_options, NULL)) != -1)
+		switch (ch) {
+		case 'o':
+			idxpath = optarg;
 			break;
 		default:
-			printf("Currently not implemented\n");
-			return (-1);
+			index_pack_usage(0);
 		}
-	argc = argc - q;
-	argv = argv + q;
+	/* argv[0] stays the command name */
+	argc -= optind - 1;
+	argv += optind - 1;
 
-	if (strncmp(".pack", argv[1] + strlen(argv[1])-5, 5) != 0) {
-		fprintf(stderr, "fatal: packfile name '%s' does not end with '.pack'\n", argv[1]);
+	if (argc != 2)
+		index_pack_usage(0);
+
+	/* The .idx and .rev go next to the pack unless -o names the .idx */
+	if (idxpath != NULL) {
+		revpath = index_pack_rename_suffix(idxpath, ".idx", ".rev");
+		if (revpath == NULL) {
+			fprintf(stderr, "fatal: packfile name '%s' does not end "
+			    "with '.idx'\n", idxpath);
+			exit(128);
+		}
+		idxpath = strdup(idxpath);
+	} else {
+		idxpath = index_pack_rename_suffix(argv[1], ".pack", ".idx");
+		revpath = index_pack_rename_suffix(argv[1], ".pack", ".rev");
+	}
+	if (index_pack_rename_suffix(argv[1], ".pack", "") == NULL) {
+		fprintf(stderr, "fatal: packfile name '%s' does not end with "
+		    "'.pack'\n", argv[1]);
 		exit(128);
 	}
+	if (idxpath == NULL || revpath == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
 
-	int packfd;
-	int idxfd;
-	struct packfileinfo packfileinfo;
-	struct index_entry *index_entry;
-	int offset;
-	int x;
-	SHA1_CTX packctx;
-	SHA1_CTX idxctx;
-	SHA1_Init(&packctx);
-	SHA1_Init(&idxctx);
-
-	/* Parse the pack file */
 	packfd = open(argv[1], O_RDONLY);
 	if (packfd == -1) {
-		fprintf(stderr, "fatal: cannot open packfile '%s'\n", argv[1]);
+		fprintf(stderr, "fatal: could not open '%s' for reading: %s\n",
+		    argv[1], strerror(errno));
 		exit(128);
 	}
-	offset = pack_parse_header(packfd, &packfileinfo, &packctx);
-	index_entry = malloc(sizeof(struct index_entry) * packfileinfo.nobjects);
-//	offset = pack_get_object_meta(packfd, offset, &packfileinfo, index_entry, &packctx, &idxctx);
-	(void)pack_get_object_meta(packfd, offset, &packfileinfo, index_entry, &packctx, &idxctx);
+	SHA1_Init(&packctx);
+	SHA1_Init(&idxctx);
+	index_entry = pack_index_objects(packfd, NULL, &packfileinfo, &packctx,
+	    &idxctx, NULL);
 	close(packfd);
-	SHA1_Final(packfileinfo.sha, &packctx);
 
-	/* Sort the index_entry */
-	qsort(index_entry, packfileinfo.nobjects,
-	    sizeof(struct index_entry), sortindexentry);
-
-	/* Build out the Index File */
-	idxfd = open("packout.idx", O_RDWR | O_CREAT | O_TRUNC, 0666);
-	if (idxfd == -1) {
-		fprintf(stderr, "Unable to open packout.idx for writing\n");
-		exit(idxfd);
-	}
-	pack_build_index(idxfd, &packfileinfo, index_entry, &idxctx);
-	close(idxfd);
-
+	qsort(index_entry, packfileinfo.nobjects, sizeof(struct index_entry),
+	    sortindexentry);
+	pack_write_index_files(&packfileinfo, index_entry, &idxctx, idxpath,
+	    revpath, false);
 	free(index_entry);
-	/* Output the SHA to the terminal */
-	for(x=0;x<20;x++)
+	free(idxpath);
+	free(revpath);
+
+	/* The pack's checksum, which git names packs by */
+	for (int x = 0; x < HASH_BIN_SIZE; x++)
 		printf("%02x", packfileinfo.sha[x]);
-
-	return (ret);
+	printf("\n");
+	return (0);
 }
-

@@ -28,10 +28,13 @@
 #ifndef _INI_H_
 #define _INI_H_
 
+#include <stdbool.h>
+
 enum section_types {
 	CORE = 1,
 	REMOTE = 2,
 	BRANCH = 3,
+	CHECKOUT = 4,
 	OTHER = 99
 };
 
@@ -60,6 +63,12 @@ struct section {
 	char *			remote;
 	char *			merge;
 
+	/* Used by checkout */
+	int			workers;
+	bool			workers_set;
+	char *			workers_value;	/* As written, for errors */
+	const char *		workers_error;	/* Why it is bad, or NULL */
+
 	/* Other */
 	char *			other_header_name;
 	char *			other_variable;
@@ -71,7 +80,6 @@ struct section {
 extern struct section		*sections;
 
 int	config_parser();
-void	ini_init_regex();
 void	ini_write_config(int fd, struct section *sections);
 
 #endif

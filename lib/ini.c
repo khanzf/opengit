@@ -25,34 +25,89 @@
  * SUCH DAMAGE.
  */
 
+#include <sys/param.h>
 #include <assert.h>
+#include <ctype.h>
+#include <stdbool.h>
 #include <regex.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <limits.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <inttypes.h>
 
 #include "common.h"
 #include "ini.h"
 
+static void	ini_init_regex();
+static void	ini_parse_workers(struct section *, char *);
+
 static regex_t re_core_header;
 static regex_t re_remote_header;
+static regex_t re_branch_header;
+static regex_t re_checkout_header;
 static regex_t re_variable;
 
 struct section *sections = NULL;
+
+/*
+ * Keep checkout.workers, taking value as git does: a number in any base C
+ * reads, times 1024 per k, m or g after it. A bad value is kept with why,
+ * for the command that needs it to refuse.
+ */
+static void
+ini_parse_workers(struct section *section, char *value)
+{
+	intmax_t number, factor = 1;
+	char *end;
+
+	free(section->workers_value);
+	section->workers_value = value;
+	section->workers_error = NULL;
+	section->workers_set = true;
+	errno = 0;
+	number = strtoimax(value, &end, 0);
+	if (errno == ERANGE) {
+		section->workers_error = "out of range";
+		return;
+	}
+	if (end == value) {
+		section->workers_error = "invalid unit";
+		return;
+	}
+	if (strcasecmp(end, "k") == 0)
+		factor = 1024;
+	else if (strcasecmp(end, "m") == 0)
+		factor = 1024 * 1024;
+	else if (strcasecmp(end, "g") == 0)
+		factor = 1024 * 1024 * 1024;
+	else if (*end != '\0') {
+		section->workers_error = "invalid unit";
+		return;
+	}
+	if (imaxabs(number) > INT_MAX / factor) {
+		section->workers_error = "out of range";
+		return;
+	}
+	section->workers = (int)(number * factor);
+}
 
 int
 config_parser()
 {
 	FILE* fp;
-	char line[1000];
+	/* Any length: a long line must not be split into two */
+	char *line = NULL;
+	size_t linecap = 0;
 	regmatch_t pmatch[10];
 	struct section *current_section = sections;
 	struct section *new_section;
 	char ini_file[PATH_MAX];
 	int sz;
+	bool skipping = false;
 
 	char tmp[1000];
 	char tmpvar[1000];
@@ -67,15 +122,25 @@ config_parser()
 		return (-1);
 	}
 
-	while (fgets(line, sizeof(line), fp) != NULL) {
-		line[strlen(line)-1] = '\0'; // chomp()
+	while (getline(&line, &linecap, fp) != -1) {
+		line[strcspn(line, "\n")] = '\0'; // chomp()
 
 		if (regexec(&re_core_header, line, 2, pmatch, 0) != REG_NOMATCH ||
-		    regexec(&re_remote_header, line, 4, pmatch, 0) != REG_NOMATCH) {
+		    regexec(&re_remote_header, line, 4, pmatch, 0) != REG_NOMATCH ||
+		    regexec(&re_branch_header, line, 4, pmatch, 0) != REG_NOMATCH ||
+		    regexec(&re_checkout_header, line, 2, pmatch, 0) !=
+		    REG_NOMATCH) {
 			new_section = calloc(1, sizeof(struct section));
+			if (new_section == NULL) {
+				fprintf(stderr, "Unable to allocate memory\n");
+				exit(ENOMEM);
+			}
 			new_section->logallrefupdates = 0xFF;
+			skipping = false;
 
-			strlcpy(tmp, line + pmatch[1].rm_so, pmatch[1].rm_eo - pmatch[1].rm_so);
+			/* strlcpy(3)'s size includes the terminating NUL */
+			strlcpy(tmp, line + pmatch[1].rm_so,
+			    MIN(sizeof(tmp), (size_t)(pmatch[1].rm_eo - pmatch[1].rm_so) + 1));
 			if (strncmp(tmp, "core", 4) == 0) {
 				new_section->type = CORE;
 			}
@@ -85,6 +150,18 @@ config_parser()
 				new_section->repo_name = malloc(sz + 1);
 				strlcpy(new_section->repo_name, line + pmatch[2].rm_so,
 				   sz + 1);
+			}
+			else if (strcasecmp(tmp, "checkout") == 0)
+				new_section->type = CHECKOUT;
+			else if (strncmp(tmp, "branch", 6) == 0) {
+				new_section->type = BRANCH;
+				sz = pmatch[2].rm_eo - pmatch[2].rm_so;
+				new_section->repo_name = strndup(line +
+				    pmatch[2].rm_so, sz);
+				if (new_section->repo_name == NULL) {
+					fprintf(stderr, "Unable to allocate memory\n");
+					exit(ENOMEM);
+				}
 			}
 
 			new_section->next = NULL;
@@ -97,65 +174,124 @@ config_parser()
 
 			continue;
 		}
+		/* Any other section ([branch], [user], ...) is not tracked */
+		else if (line[strspn(line, " \t")] == '[') {
+			skipping = true;
+			continue;
+		}
 		/* Capture variables */
 		else if (regexec(&re_variable, line, 3, pmatch, 0) != REG_NOMATCH) {
+			size_t varlen, vallen;
 
+			if (skipping)
+				continue;
 			if (current_section == NULL) {
 				fprintf(stderr,
 				    "Parsing error, file did not start with a "
 				    "section header\n");
 				exit(1);
 			}
-		
-			strlcpy(tmpvar,
-			    line + pmatch[1].rm_so,
-			    pmatch[1].rm_eo - pmatch[1].rm_so);
 
-			tmpval = malloc(pmatch[2].rm_eo - pmatch[2].rm_so + 1);
-			strlcpy(tmpval,
-			    line + pmatch[2].rm_so,
-			    pmatch[2].rm_eo - pmatch[2].rm_so);
+			/* strlcpy(3)'s size includes the terminating NUL */
+			varlen = pmatch[1].rm_eo - pmatch[1].rm_so;
+			strlcpy(tmpvar, line + pmatch[1].rm_so,
+			    MIN(sizeof(tmpvar), varlen + 1));
 
-			tmpval[pmatch[2].rm_eo - pmatch[2].rm_so] = '\0';
+			vallen = pmatch[2].rm_eo - pmatch[2].rm_so;
+			tmpval = malloc(vallen + 1);
+			if (tmpval == NULL) {
+				fprintf(stderr, "Unable to allocate memory\n");
+				exit(ENOMEM);
+			}
+			memcpy(tmpval, line + pmatch[2].rm_so, vallen);
+			tmpval[vallen] = '\0';
 
 			/* Matches for Core */
-			if (!strncmp(tmpvar, "repositoryformatversion", 23)) {
+			if (!strcmp(tmpvar, "repositoryformatversion")) {
 				current_section->repositoryformatversion = atoi(tmpval);
 				free(tmpval);
 			}
-			else if (!strncmp("filemode", tmpvar, 8)) {
-				if (!strncmp(tmpval, "true", 4))
+			else if (!strcmp(tmpvar, "filemode")) {
+				if (!strcmp(tmpval, "true"))
 					current_section->filemode = TRUE;
-				else if (!strncmp(tmpval, "false", 5))
-					current_section->filemode = FALSE; 
+				else if (!strcmp(tmpval, "false"))
+					current_section->filemode = FALSE;
 				free(tmpval);
 			}
-			else if (!strncmp(tmpvar, "bare", 4)) {
-				if (!strncmp(tmpval, "true", 4))
+			else if (!strcmp(tmpvar, "bare")) {
+				if (!strcmp(tmpval, "true"))
 					current_section->bare = TRUE;
-				else if (!strncmp(tmpval, "false", 5))
-					current_section->bare = TRUE;
+				else if (!strcmp(tmpval, "false"))
+					current_section->bare = FALSE;
 				free(tmpval);
 			}
-			else if (!strncmp("logallrefupdates", tmpvar, 16)) {
-				if (!strncmp(tmpval, "true", 4))
+			else if (!strcmp(tmpvar, "logallrefupdates")) {
+				if (!strcmp(tmpval, "true"))
 					current_section->logallrefupdates = TRUE;
-				else if (!strncmp(tmpval, "false", 5))
+				else if (!strcmp(tmpval, "false"))
 					current_section->logallrefupdates = FALSE;
 				free(tmpval);
 			}
+			/* checkout.workers, git's names being any case */
+			else if (current_section->type == CHECKOUT &&
+			    strcasecmp(tmpvar, "workers") == 0)
+				ini_parse_workers(current_section, tmpval);
 			/* Matches for Remote */
-			else if (strncmp("url", tmpvar, 3) == 0)
+			else if (!strcmp(tmpvar, "url"))
 				current_section->url = tmpval;
-			else if (strncmp("fetch", tmpvar, 5) == 0)
+			else if (!strcmp(tmpvar, "fetch"))
 				current_section->fetch = tmpval;
+			/* Matches for Branch */
+			else if (!strcmp(tmpvar, "remote"))
+				current_section->remote = tmpval;
+			else if (!strcmp(tmpvar, "merge"))
+				current_section->merge = tmpval;
 			else
 				free(tmpval);
 			continue;
 		}
 	}
 
+	fclose(fp);
+	free(line);
 	return (0);
+}
+
+/* Writes a subsection name, escaping '"' and '\' as git does */
+static void
+ini_write_subsection(int fd, const char *section, const char *name)
+{
+	dprintf(fd, "[%s \"", section);
+	for (const char *c = name; *c != '\0'; c++) {
+		if (*c == '"' || *c == '\\')
+			dprintf(fd, "\\");
+		dprintf(fd, "%c", *c);
+	}
+	dprintf(fd, "\"]\n");
+}
+
+/* Writes "\t<key> = <value>\n", quoting the value as git does */
+static void
+ini_write_value(int fd, const char *key, const char *value)
+{
+	size_t len = strlen(value);
+	bool quote;
+
+	quote = strpbrk(value, "#;\"\\") != NULL || (len > 0 &&
+	    (isspace((unsigned char)value[0]) ||
+	    isspace((unsigned char)value[len - 1])));
+	dprintf(fd, "\t%s = %s", key, quote ? "\"" : "");
+	for (const char *c = value; *c != '\0'; c++) {
+		if (*c == '"' || *c == '\\')
+			dprintf(fd, "\\%c", *c);
+		else if (*c == '\n')
+			dprintf(fd, "\\n");
+		else if (*c == '\t')
+			dprintf(fd, "\\t");
+		else
+			dprintf(fd, "%c", *c);
+	}
+	dprintf(fd, "%s\n", quote ? "\"" : "");
 }
 
 void
@@ -180,27 +316,30 @@ ini_write_config(int fd, struct section *sections)
 				    (cur_section->logallrefupdates == TRUE ? "true" : "false"));
 		}
 		else if (cur_section->type == REMOTE) {
-			dprintf(fd, "[remote \"%s\"]\n", cur_section->repo_name);
+			ini_write_subsection(fd, "remote", cur_section->repo_name);
 			if (cur_section->url)
-				dprintf(fd, "\turl = %s\n", cur_section->url);
+				ini_write_value(fd, "url", cur_section->url);
 			if (cur_section->fetch)
-				dprintf(fd, "\tfetch = %s\n", cur_section->fetch);
+				ini_write_value(fd, "fetch", cur_section->fetch);
 		}
 		else if (cur_section->type == BRANCH) {
-			dprintf(fd, "[branch \"%s\"]\n", cur_section->repo_name);
+			ini_write_subsection(fd, "branch", cur_section->repo_name);
 			if (cur_section->remote)
-				dprintf(fd, "\tremote = %s\n", cur_section->remote);
+				ini_write_value(fd, "remote", cur_section->remote);
 			if (cur_section->merge)
-				dprintf(fd, "\tmerge = %s\n", cur_section->merge);
+				ini_write_value(fd, "merge", cur_section->merge);
 		}
 	cur_section = cur_section->next;
 	}
 }
 
-void
+static void
 ini_init_regex()
 {
 	regcomp(&re_core_header, "^\\[(core)\\]", REG_EXTENDED);
-	regcomp(&re_remote_header, "^\\[(remote) \"([a-zA-Z0-9_]+)\"\\]", REG_EXTENDED);
+	regcomp(&re_remote_header, "^\\[(remote) \"([a-zA-Z0-9_.-]+)\"\\]", REG_EXTENDED);
+	regcomp(&re_branch_header, "^\\[(branch) \"([^\"]+)\"\\]", REG_EXTENDED);
+	regcomp(&re_checkout_header, "^\\[(checkout)\\]",
+	    REG_EXTENDED | REG_ICASE);
 	regcomp(&re_variable, "([A-Za-z0-9_]+)[\\s ]*=[\\s ]*([A-Za-z0-9_$&+,:;=?@#|'<>.^*()%!-/]+)", REG_EXTENDED);
 }

@@ -2,6 +2,7 @@ ogit
 *.debug
 *.full
 *.o
+*.pieo
 *.core
 .depend*
 cscope.out

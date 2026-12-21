@@ -28,10 +28,14 @@
 #define __COMMON_H__
 
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #define EXIT_SUCCESS		0	/* Success */
 #define EXIT_INVALID_COMMAND	129	/* Invalid command */
+
+/* Largest object ogit holds in memory, since sizes come from the network */
+#define OGIT_MAX_OBJECT_SIZE	(1UL << 30)
 
 /* Portability */
 #if defined(__FreeBSD__)
@@ -58,7 +62,8 @@
 #define OBJ_REF_DELTA		7
 #define OBJ_UNKNOWN		8 // OpenGit addition
 
-#define HASH_SIZE	40
+#define HASH_SIZE	40	/* Hex digits in a SHA-1 */
+#define HASH_BIN_SIZE	20	/* Bytes in a binary SHA-1 */
 
 /*
  * Used to recover a full object in a single buffer
@@ -106,16 +111,18 @@ extern const char *object_name[];
 #define SOURCE_PACK		0
 #define SOURCE_LOOSE		1
 
-#define CONTENT_HANDLER(sha, loose_handler, pack_handler, args) {	\
-	if (loose_content_handler(sha, loose_handler, args))		\
+/* Packs first, as most objects are there: a loose miss costs syscalls */
+#define CONTENT_HANDLER(sha, loose_handler, pack_handler, args) do {	\
+	if (pack_object_exists(sha) ||					\
+	    loose_content_handler(sha, loose_handler, args))		\
 		pack_content_handler(sha, pack_handler, args);		\
 } while(0)
 
 // XXX This may need to be migrated to a generic "object.h" or the like
 #include "loose.h"
 #include "pack.h"
-#define ITERATE_TREE(treesha, tree_handler, args) {					\
-	struct decompressed_object decompressed_object;					\
+#define ITERATE_TREE(treesha, tree_handler, args) do {					\
+	struct decompressed_object decompressed_object = { NULL, 0, 0 };		\
 	CONTENT_HANDLER(treesha, buffer_cb, pack_buffer_cb, &decompressed_object);	\
 	iterate_tree(&decompressed_object, tree_handler, args);				\
 } while(0)
@@ -135,9 +142,15 @@ int			git_repository_path();
 
 void			iterate_tree(struct decompressed_object *decompressed_object, tree_handler tree_handler, void *args);
 void			sha_bin_to_str(uint8_t *bin, char *str);
-void			sha_str_to_bin(char *str, uint8_t *bin);
 void			sha_str_to_bin_network(char *str, uint8_t *bin);
-int			count_digits(int check);
+const char		*common_object_type_name(int type);
+bool			common_sha_hex_valid(const char *str);
+bool			common_sha_has_prefix(const unsigned char *sha,
+			    const char *hex, size_t len);
+bool			common_ref_name_valid(const char *name);
+char			*common_quote_path(const char *name);
+_Noreturn void		common_exit(int status);
+const char		*common_strerror(int error);
 void			parse_commitcontent(struct commitcontent *commitcontent, char *header,
 			    long len);
 void			free_commitcontent(struct commitcontent *commitcontent);

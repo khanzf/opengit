@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <errno.h>
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -50,11 +51,11 @@ static struct option long_options[] =
 int
 update_index_usage(int type)
 {
-	fprintf(stderr, "usage: git update-index [<options>] [--] [<file>...]\n");
+	fprintf(stderr, "usage: ogit update-index [<options>] [--] [<file>...]\n");
 	return (0);
 }
 
-int
+static int
 update_index_open_index(FILE **indexptr)
 {
 	char indexpath[PATH_MAX];
@@ -62,19 +63,28 @@ update_index_open_index(FILE **indexptr)
 	snprintf(indexpath, sizeof(indexpath), "%s/index", dotgitpath);
 	printf("File: %s\n", indexpath);
 
-	*indexptr = fopen(indexpath, "rw");
+	/* The index is only read here, and "rw" is not a valid fopen(3) mode */
+	*indexptr = fopen(indexpath, "r");
+	if (*indexptr == NULL) {
+		fprintf(stderr, "Unable to open %s: %s\n", indexpath,
+		    strerror(errno));
+		exit(128);
+	}
 
 	return (0);
 }
 
-int
+static int
 update_index_parse(FILE **indexptr)
 {
 	struct indextree indextree;
 	unsigned char *indexmap;
 	struct stat sb;
 
-	fstat(fileno(*indexptr), &sb);
+	if (fstat(fileno(*indexptr), &sb) != 0 || sb.st_size == 0) {
+		fprintf(stderr, "Unable to read index file\n");
+		exit(1);
+	}
 
 	indexmap = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fileno(*indexptr), 0);
 	if (indexmap == MAP_FAILED) {
@@ -83,6 +93,7 @@ update_index_parse(FILE **indexptr)
 	}
 
 	index_parse(&indextree, indexmap, sb.st_size);
+	munmap(indexmap, sb.st_size);
 	return (0);
 }
 
@@ -91,7 +102,6 @@ update_index_main(int argc, char *argv[])
 {
 	int ret = 0;
 	int ch;
-	int q = 0;
 
 	argc--; argv++;
 
@@ -107,12 +117,10 @@ update_index_main(int argc, char *argv[])
 			printf("Currently not implemented\n");
 			return (-1);
 		}
-	argc = argc - q;
-	argv = argv + q;
 
-	if (git_repository_path() == -1) {
-		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git");
-		exit(0);
+	if (git_repository_path() != 0) {
+		fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git\n");
+		exit(128);
 	}
 	config_parser();
 
@@ -120,6 +128,7 @@ update_index_main(int argc, char *argv[])
 
 	update_index_open_index(&indexptr);
 	update_index_parse(&indexptr);
+	fclose(indexptr);
 
 	return (ret);
 }

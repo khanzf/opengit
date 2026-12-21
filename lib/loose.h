@@ -29,6 +29,7 @@
 #ifndef LOOSE_H
 #define LOOSE_H
 
+#include <stdbool.h>
 #include "zlib-handler.h"
 
 struct loosearg {
@@ -46,6 +47,9 @@ struct loosearg {
 
 int		 loose_get_headers(unsigned char *buf, int size, void *arg);
 int 		 loose_content_handler(char *sha, inflated_handler inflated_handler, void *iarg);
+void		 loose_find_prefix(const char *hex, size_t len,
+		     void (*cb)(const unsigned char *, void *), void *arg);
+bool		 loose_object_exists(const char *sha);
 unsigned char	*get_type_loose_cb(unsigned char *buf, int size, int __unused deflated_bytes, void *arg);
 
 #endif
