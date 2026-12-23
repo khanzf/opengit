@@ -328,17 +328,36 @@ diffstat_columns(void)
 	return (DIFFSTAT_COLUMNS);
 }
 
-/*
- * Scale part of a change to the graph, 1 at least if part is not 0
- * Inspired by GNU git, scale_linear() in diff.c:
- * https://github.com/git/git/blob/master/diff.c
- */
+/* Marks for count lines when most must fit graph, never 0 for a change */
 static uintmax_t
-diffstat_scale(uintmax_t part, int graph, uintmax_t most)
+diffstat_shrink(uintmax_t count, int graph, uintmax_t most)
 {
-	if (part == 0)
-		return (0);
-	return (1 + ((part * (graph - 1)) / most));
+	return (((count * (uintmax_t)(graph - 1)) / most) + (count != 0));
+}
+
+/*
+ * The + and - marks for a file's lines, graph wide when most lines
+ * changed in one file. Drawn as is if most fits. Otherwise the side with
+ * fewer lines, deletions on a tie, is shrunk alone and the other side
+ * gets the rest of the pair's share, 2 at least when both changed.
+ */
+static void
+diffstat_marks(uintmax_t added, uintmax_t deleted, int graph,
+    uintmax_t most, uintmax_t *plus, uintmax_t *minus)
+{
+	uintmax_t share, *fewer, *other;
+
+	*plus = added;
+	*minus = deleted;
+	if (most <= (uintmax_t)graph)
+		return;
+	share = diffstat_shrink(added + deleted, graph, most);
+	if (added != 0 && deleted != 0 && share < 2)
+		share = 2;
+	fewer = added < deleted ? plus : minus;
+	other = fewer == plus ? minus : plus;
+	*fewer = diffstat_shrink(*fewer, graph, most);
+	*other = share - *fewer;
 }
 
 static void
@@ -354,7 +373,7 @@ diffstat_line(const struct diffstat_file *file, int namewidth,
     int numberwidth, int graph, uintmax_t most)
 {
 	const char *name = file->name, *more = "", *slash;
-	uintmax_t add = file->added, del = file->deleted, total;
+	uintmax_t add = file->added, del = file->deleted, plus, minus;
 	int room = namewidth, pad;
 	size_t len = strlen(name);
 
@@ -375,22 +394,10 @@ diffstat_line(const struct diffstat_file *file, int namewidth,
 		putchar('\n');
 		return;
 	}
-	if ((uintmax_t)graph <= most) {
-		total = diffstat_scale(add + del, graph, most);
-		if (total < 2 && add != 0 && del != 0)
-			total = 2;
-		if (add < del) {
-			add = diffstat_scale(add, graph, most);
-			del = total - add;
-		} else {
-			del = diffstat_scale(del, graph, most);
-			add = total - del;
-		}
-	}
-	printf("%*ju%s", numberwidth, file->added + file->deleted,
-	    file->added + file->deleted != 0 ? " " : "");
-	diffstat_repeat('+', add);
-	diffstat_repeat('-', del);
+	diffstat_marks(add, del, graph, most, &plus, &minus);
+	printf("%*ju%s", numberwidth, add + del, add + del != 0 ? " " : "");
+	diffstat_repeat('+', plus);
+	diffstat_repeat('-', minus);
 	putchar('\n');
 }
 
