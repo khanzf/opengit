@@ -34,19 +34,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/*
- * Git's eqiuvalent of an empty commit
- * printf "blob 0\0" | shasum
- */
-#define WORKTREE_EMPTY_BLOB	"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-
-/* A text file this large is read twice rather than kept */
-#define WORKTREE_TEXT_KEEP	((size_t)1024 * 1024)
-
-/* Come on man! */
-#define WORKTREE_MAX_DEPTH	1024
-#define WORKTREE_KEEP_DEPTH	32
-
 enum worktree_state {
 	WORKTREE_MISSING,	/* Nothing is there */
 	WORKTREE_PRESENT,	/* Something is, its stat filled in */
