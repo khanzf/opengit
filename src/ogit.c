@@ -43,6 +43,7 @@
 #include "diff.h"
 #include "merge.h"
 #include "pull.h"
+#include "upload-pack.h"
 #include "ogit.h"
 #include "init.h"
 
@@ -161,6 +162,10 @@ int
 main(int argc, char *argv[])
 {
 	int ch;
+
+	/* Started as ogit-upload-pack, serve a repository */
+	if (strcmp(getprogname(), "ogit-upload-pack") == 0)
+		return (upload_pack_main(argc, argv));
 
 	if (argc == 1) {
 		ogit_usage();
