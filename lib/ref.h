@@ -31,6 +31,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/* What goes before and after a short name to make a full ref */
+struct ref_rule {
+	const char	*pre;
+	const char	*post;
+};
+
 typedef void (*ref_foreach_cb)(const char *name, const char *sha, void *arg);
 
 bool	 ref_object_exists(const char *sha);

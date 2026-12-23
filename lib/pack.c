@@ -307,11 +307,7 @@ pack_inflate_object(struct objectinfo *objectinfo,
 static int pack_write_errno;
 
 /* The .idx or .rev being written, gathered into large writes */
-static struct {
-	int		 fd;
-	size_t		 len;
-	unsigned char	 buf[64 * 1024];
-} pack_wbuf = { -1, 0, { 0 } };
+static struct pack_wbuf pack_wbuf = { -1, 0, { 0 } };
 
 /* Write all of buf, noting a failure for pack_finish_tmp() to report */
 static void

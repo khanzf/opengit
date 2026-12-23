@@ -42,6 +42,12 @@
 /* Throughput samples kept, so the speed is over the last few seconds */
 #define PROGRESS_SAMPLES	8
 
+/* The bytes read by a time, a sample for the rate */
+struct progress_point {
+	struct timespec	 when;
+	uintmax_t	 bytes;
+};
+
 /* A meter on stderr such as "Updating files:  45% (16796/37324)" */
 struct progress {
 	const char	*title;
@@ -56,10 +62,7 @@ struct progress {
 	uintmax_t	 bytes;		/* So far */
 	struct timespec	 started;
 	struct timespec	 sample;	/* When to take the next sample */
-	struct {
-		struct timespec	 when;
-		uintmax_t	 bytes;
-	}		 samples[PROGRESS_SAMPLES];
+	struct progress_point	 samples[PROGRESS_SAMPLES];
 	unsigned	 nsamples;	/* Taken in all: the ring wraps */
 	char		 rate[64];	/* ", 1.33 GiB | 5.60 MiB/s" or "" */
 };

@@ -45,6 +45,12 @@ struct loosearg {
 	struct decompressed_object decompressed_object;
 };
 
+/* An object type's name in a loose object's header */
+struct loose_type {
+	const char	*name;
+	int		 type;
+};
+
 int		 loose_get_headers(unsigned char *buf, int size, void *arg);
 int 		 loose_content_handler(char *sha, inflated_handler inflated_handler, void *iarg);
 void		 loose_find_prefix(const char *hex, size_t len,

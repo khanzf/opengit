@@ -68,10 +68,7 @@ struct fetch_ref {
 
 /* Every local ref and its object, read once, open addressing */
 struct fetch_refmap {
-	struct fetch_refmap_slot {
-		char	*name;
-		char	 sha[HASH_SIZE + 1];
-	}		*slot;
+	struct fetch_refmap_slot	*slot;
 	size_t		 n;
 	size_t		 cap;
 };

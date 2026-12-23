@@ -34,12 +34,15 @@
 #include <time.h>
 #include "common.h"
 
+/* An object ID and its flags, one slot of a commit_set */
+struct commit_slot {
+	char		 sha[HASH_SIZE + 1];
+	unsigned	 flags;
+};
+
 /* A set of object IDs with flags, open addressing */
 struct commit_set {
-	struct commit_slot {
-		char		 sha[HASH_SIZE + 1];
-		unsigned	 flags;
-	}		*slot;
+	struct commit_slot	*slot;
 	size_t		 n;
 	size_t		 cap;
 };

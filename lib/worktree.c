@@ -61,25 +61,11 @@
 /* A directory this deep is not removed */
 #define WORKTREE_MAX_DEPTH	1024
 
-/* Directories kept open this deep, those below are opened each time */
-#define WORKTREE_KEEP_DEPTH	32
-
-/*
- * The directories leading to the last path looked at: fd[0] is the root,
- * fd[i] the one the first len[i] bytes of prefix name. Each was opened by
- * worktree_open_dirs as a real directory, none through a symlink. A path
- * looked at closes those it does not lead through, so what is removed in
- * the work tree is never one of them. Each thread keeps its own.
- */
-static _Thread_local struct {
-	char	root[PATH_MAX];
-	char	prefix[PATH_MAX];
-	size_t	len[WORKTREE_KEEP_DEPTH + 1];
-	int	fd[WORKTREE_KEEP_DEPTH + 1];
-	int	depth;			/* Deepest kept, -1 for none */
-	int	lent;			/* Kept one a caller has, or -1 */
-	bool	orphaned;		/* lent was let go while lent */
-} worktree_kept = { .depth = -1, .lent = -1 };
+/* The directories kept open, each thread its own */
+static _Thread_local struct worktree_kept worktree_kept = {
+	.depth = -1,
+	.lent = -1
+};
 
 /* The directory whose emptied parts worktree_remove has yet to remove */
 static char worktree_pending[PATH_MAX];
