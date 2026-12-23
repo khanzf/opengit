@@ -254,10 +254,7 @@ ref_read_ref(const char *name, char *sha, int *flags)
 static int
 ref_dwim_ref(const char *name, char *sha)
 {
-	static const struct {
-		const char	*pre;
-		const char	*post;
-	} rules[] = {
+	static const struct ref_rule rules[] = {
 		{ "", "" },
 		{ "refs/", "" },
 		{ "refs/tags/", "" },

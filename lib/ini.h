@@ -77,6 +77,12 @@ struct section {
 	struct section		*next;
 };
 
+/* A unit a number may end in, and the power of 2 it multiplies by */
+struct ini_unit {
+	char	letter;
+	int	shift;
+};
+
 extern struct section		*sections;
 
 int	config_parser();

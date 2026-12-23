@@ -29,11 +29,18 @@
 #define __FETCH_H__
 
 #include <stdbool.h>
+#include "lib/common.h"
 
 /* How fetch_run reports what it does */
 struct fetch_opts {
 	bool	quiet;		/* Say nothing but errors */
 	bool	progress;	/* The remote's progress, ours unless quiet */
+};
+
+/* A local ref and its object, one slot of a fetch_refmap */
+struct fetch_refmap_slot {
+	char	*name;
+	char	 sha[HASH_SIZE + 1];
 };
 
 int	fetch_main(int argc, char *argv[]);

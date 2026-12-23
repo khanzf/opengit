@@ -54,10 +54,7 @@ static regex_t re_variable;
 struct section *sections = NULL;
 
 /* The units a number may end in, each a power of 1024 */
-static const struct {
-	char	letter;
-	int	shift;
-} ini_units[] = {
+static const struct ini_unit ini_units[] = {
 	{ 'k', 10 },
 	{ 'm', 20 },
 	{ 'g', 30 },

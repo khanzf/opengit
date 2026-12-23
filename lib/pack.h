@@ -101,6 +101,13 @@ struct pack_stream {
 	size_t		 seen;		/* What the reader last saw, its own */
 };
 
+/* A file being written, gathered into large writes */
+struct pack_wbuf {
+	int		 fd;
+	size_t		 len;
+	unsigned char	 buf[64 * 1024];
+};
+
 /* Meters for indexing a pack: either may be NULL, for none */
 struct pack_meters {
 	struct progress	*received;	/* Objects, and the bytes read */

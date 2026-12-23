@@ -180,10 +180,7 @@ int
 loose_get_headers(unsigned char *buf, int size, void *arg)
 {
 	struct loosearg *loosearg = arg;
-	static const struct {
-		const char	*name;
-		int		 type;
-	} types[] = {
+	static const struct loose_type types[] = {
 		{ "commit", OBJ_COMMIT },
 		{ "tree", OBJ_TREE },
 		{ "blob", OBJ_BLOB },
