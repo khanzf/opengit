@@ -53,46 +53,62 @@ static regex_t re_variable;
 
 struct section *sections = NULL;
 
+/* The units a number may end in, each a power of 1024 */
+static const struct {
+	char	letter;
+	int	shift;
+} ini_units[] = {
+	{ 'k', 10 },
+	{ 'm', 20 },
+	{ 'g', 30 },
+};
+
 /*
- * Keep checkout.workers, taking value as git does: a number in any base C
- * reads, times 1024 per k, m or g after it. A bad value is kept with why,
- * for the command that needs it to refuse.
+ * Keep checkout.workers as git reads it: blanks, a sign and a C integer in
+ * any base, then at most one k, m or g. It must fit an int once scaled. A
+ * bad value is kept with why, for the command that needs it to refuse.
  */
 static void
 ini_parse_workers(struct section *section, char *value)
 {
-	intmax_t number, factor = 1;
-	char *end;
+	const char *why = NULL;
+	intmax_t number, scaled = 0;
+	char *rest;
+	int shift = -1;
 
 	free(section->workers_value);
 	section->workers_value = value;
-	section->workers_error = NULL;
 	section->workers_set = true;
+
 	errno = 0;
-	number = strtoimax(value, &end, 0);
-	if (errno == ERANGE) {
-		section->workers_error = "out of range";
-		return;
+	number = strtoimax(value, &rest, 0);
+	if (rest == value)
+		shift = -1;
+	else if (*rest == '\0')
+		shift = 0;
+	else if (rest[1] == '\0')
+		for (size_t i = 0; i < nitems(ini_units); i++)
+			if (tolower((unsigned char)*rest) ==
+			    ini_units[i].letter)
+				shift = ini_units[i].shift;
+
+	/* Too big to read wins over a bad unit, as in git */
+	if (errno == ERANGE)
+		why = "out of range";
+	else if (shift == -1)
+		why = "invalid unit";
+	else {
+		/* In an int's range first, so scaling cannot overflow */
+		if (number >= INT_MIN && number <= INT_MAX)
+			scaled = number * ((intmax_t)1 << shift);
+		if (number < INT_MIN || number > INT_MAX ||
+		    scaled < INT_MIN || scaled > INT_MAX)
+			why = "out of range";
 	}
-	if (end == value) {
-		section->workers_error = "invalid unit";
-		return;
-	}
-	if (strcasecmp(end, "k") == 0)
-		factor = 1024;
-	else if (strcasecmp(end, "m") == 0)
-		factor = 1024 * 1024;
-	else if (strcasecmp(end, "g") == 0)
-		factor = 1024 * 1024 * 1024;
-	else if (*end != '\0') {
-		section->workers_error = "invalid unit";
-		return;
-	}
-	if (imaxabs(number) > INT_MAX / factor) {
-		section->workers_error = "out of range";
-		return;
-	}
-	section->workers = (int)(number * factor);
+
+	section->workers_error = why;
+	if (why == NULL)
+		section->workers = (int)scaled;
 }
 
 int
