@@ -30,9 +30,13 @@
  */
 
 #include <getopt.h>
+#include <limits.h>
 #include <stdio.h>
 #include <unistd.h>
 #include "lib/common.h"
+#include "lib/index.h"
+#include "lib/ini.h"
+#include "lib/worktree.h"
 #include "commit.h"
 
 static struct option long_options[] =
@@ -51,8 +55,10 @@ commit_usage(FILE *fp)
 int
 commit_main(int argc, char *argv[])
 {
+	struct indextree index;
+	char prefix[PATH_MAX];
 	const char *message = NULL;
-	int ch;
+	int ch, lockfd;
 
 	argc--; argv++;
 
@@ -78,6 +84,31 @@ commit_main(int argc, char *argv[])
 
 	(void)message;
 
+	if (git_repository_path() != 0) {
+		fprintf(stderr, "fatal: not a git repository (or any of the "
+		    "parent directories): .git\n");
+		return (128);
+	}
+	if (config_parser() != 0)
+		return (128);
+	if (!worktree_require())
+		return (128);
+	/* Inside .git there is no work tree to commit */
+	if (!worktree_prefix(prefix, sizeof(prefix))) {
+		fprintf(stderr, "fatal: this operation must be run in a work "
+		    "tree\n");
+		return (128);
+	}
+
+	/* Take the lock first, as git does, so the index cannot change */
+	lockfd = index_lock(true);
+	if (lockfd == -1)
+		return (128);
+	index_load(&index);
+
+	/* Nothing is written yet, so leave the index as it was */
+	index_free(&index);
+	index_unlock(lockfd);
 	fprintf(stderr, "ogit commit: currently not implemented\n");
 	return (EXIT_INVALID_COMMAND);
 }
