@@ -43,6 +43,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "common.h"
+#include "mem.h"
 #include "commit.h"
 #include "index.h"
 #include "ini.h"
@@ -70,14 +71,10 @@ twoway_list_add(struct twoway_list *list, const char *path, size_t len)
 		return;
 	if (list->n == list->cap) {
 		list->cap = list->cap > 0 ? list->cap * 2 : 16;
-		list->path = commit_alloc(list->path, list->cap,
+		list->path = mem_reallocarray(list->path, list->cap,
 		    sizeof(*list->path));
 	}
-	list->path[list->n] = strndup(path, len);
-	if (list->path[list->n] == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	list->path[list->n] = mem_strndup(path, len);
 	list->n++;
 }
 
@@ -217,16 +214,12 @@ twoway_collect(const char *path, const struct tree_entry *old,
 
 	if (tw->nchange == tw->capchange) {
 		tw->capchange = tw->capchange > 0 ? tw->capchange * 2 : 64;
-		tw->change = commit_alloc(tw->change, tw->capchange,
+		tw->change = mem_reallocarray(tw->change, tw->capchange,
 		    sizeof(*tw->change));
 	}
 	change = &tw->change[tw->nchange++];
 	memset(change, 0, sizeof(*change));
-	change->path = strdup(path);
-	if (change->path == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	change->path = mem_strdup(path);
 	if (old != NULL) {
 		change->has_old = true;
 		change->oldmode = old->mode;
@@ -466,11 +459,7 @@ twoway_update_index(struct twoway *tw, const struct stat *written)
 	ix->treeleaf = NULL;
 
 	/* Marked, not cleared, so index_find still sees a sorted index */
-	gone = calloc(ix->entries + 1, sizeof(*gone));
-	if (gone == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	gone = mem_calloc(ix->entries + 1, sizeof(*gone));
 	for (i = 0; i < tw->nchange; i++) {
 		change = &tw->change[i];
 		if (change->action == TWOWAY_KEEP)
@@ -485,7 +474,8 @@ twoway_update_index(struct twoway *tw, const struct stat *written)
 			/* Doubled, as a clone adds every entry */
 			if (nadd + 1 >= capadd) {
 				capadd = capadd > 0 ? capadd * 2 : 64;
-				add = commit_alloc(add, capadd, sizeof(*add));
+				add = mem_reallocarray(add, capadd,
+				    sizeof(*add));
 			}
 			twoway_index_entry(&add[nadd++], change, &written[i]);
 		}
@@ -509,7 +499,7 @@ twoway_update_index(struct twoway *tw, const struct stat *written)
 		ix->entries = nadd;
 		return;
 	}
-	ix->dircleaf = commit_alloc(ix->dircleaf, live + nadd + 1,
+	ix->dircleaf = mem_reallocarray(ix->dircleaf, live + nadd + 1,
 	    sizeof(*ix->dircleaf));
 	i = live;
 	addpos = nadd;
@@ -709,8 +699,8 @@ twoway_apply(struct twoway *tw, struct progress *meter)
 	worktree_remove_done();
 
 	/* Attributes first, so the files after them follow them */
-	todo = commit_alloc(NULL, tw->nchange + 1, sizeof(*todo));
-	written = commit_alloc(NULL, tw->nchange + 1, sizeof(*written));
+	todo = mem_reallocarray(NULL, tw->nchange + 1, sizeof(*todo));
+	written = mem_reallocarray(NULL, tw->nchange + 1, sizeof(*written));
 	for (size_t i = 0; i < tw->nchange; i++) {
 		change = &tw->change[i];
 		if (change->action != TWOWAY_WRITE)

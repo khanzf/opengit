@@ -42,6 +42,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "common.h"
+#include "mem.h"
 #include "pack.h"
 #include "progress.h"
 #include "transport.h"
@@ -105,17 +106,11 @@ transport_grow(char **buf, size_t *cap, size_t need)
 		return;
 	newcap = *cap > 0 ? *cap : 4096;
 	while (newcap < need) {
-		if (newcap > SIZE_MAX / 2) {
-			fprintf(stderr, "Unable to allocate memory.\n");
-			exit(ENOMEM);
-		}
+		if (newcap > SIZE_MAX / 2)
+			mem_nomem("realloc");
 		newcap *= 2;
 	}
-	grown = realloc(*buf, newcap);
-	if (grown == NULL) {
-		fprintf(stderr, "Unable to allocate memory.\n");
-		exit(ENOMEM);
-	}
+	grown = mem_realloc(*buf, newcap);
 	*buf = grown;
 	*cap = newcap;
 }
@@ -212,10 +207,7 @@ again:
 		if (plen < 4 ||
 		    strcmp(*chandler->path + plen - 4, ".git") != 0) {
 			/* We'll try again with .git (+ null terminator) */
-			if (asprintf(&newpath, "%s.git", *chandler->path) == -1) {
-				fprintf(stderr, "Unable to allocate memory.\n");
-				exit(ENOMEM);
-			}
+			mem_asprintf(&newpath, "%s.git", *chandler->path);
 			free(*chandler->path);
 			*chandler->path = newpath;
 			goto again;
@@ -411,11 +403,8 @@ transport_receive_pack(struct transport_handler *chandler, const char **want,
 	pack_write_index_files(&packfileinfo, index_entry, &idxctx, idxpath,
 	    revpath, true);
 	if (objects != NULL) {
-		*objects = reallocarray(NULL, packfileinfo.nobjects + 1, HASH_BIN_SIZE);
-		if (*objects == NULL) {
-			fprintf(stderr, "Unable to allocate memory.\n");
-			exit(ENOMEM);
-		}
+		*objects = mem_reallocarray(NULL, packfileinfo.nobjects + 1,
+		    HASH_BIN_SIZE);
 		for (int x = 0; x < packfileinfo.nobjects; x++)
 			memcpy(*objects + (x * HASH_BIN_SIZE),
 			    index_entry[x].digest, HASH_BIN_SIZE);

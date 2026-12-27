@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "common.h"
+#include "mem.h"
 #include "ref.h"
 #include "tree.h"
 
@@ -136,12 +137,8 @@ tree_read(const uint8_t *sha, struct tree *tree)
 	while (cursor < end) {
 		if (tree->n == cap) {
 			cap = cap > 0 ? cap * 2 : 32;
-			tree->entries = reallocarray(tree->entries, cap,
+			tree->entries = mem_reallocarray(tree->entries, cap,
 			    sizeof(*tree->entries));
-			if (tree->entries == NULL) {
-				fprintf(stderr, "Unable to allocate memory\n");
-				common_exit(ENOMEM);
-			}
 		}
 		entry = &tree->entries[tree->n];
 		sp = memchr(cursor, ' ', end - cursor);

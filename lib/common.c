@@ -39,6 +39,7 @@
 #include <stdbool.h>
 
 #include "common.h"
+#include "mem.h"
 #include "pack.h"
 #include "loose.h"
 #include "zlib-handler.h"
@@ -244,8 +245,8 @@ common_parse_ident(const char *ident, char **name, char **email, time_t *when,
 	p = ident;
 	for (end = lt; end > p && isspace((unsigned char)end[-1]); end--)
 		;
-	*name = strndup(p, end - p);
-	*email = strndup(lt + 1, gt - lt - 1);
+	*name = mem_strndup(p, end - p);
+	*email = mem_strndup(lt + 1, gt - lt - 1);
 
 	/* Date and zone, missing or bad ones read as 0 +0000 as in git */
 	*when = 0;
@@ -264,11 +265,11 @@ common_parse_ident(const char *ident, char **name, char **email, time_t *when,
 		/* Without a valid zone the date counts as missing */
 		if (q > p + 1 && (*p == '+' || *p == '-')) {
 			*when = stamp;
-			*tz = strndup(p, q - p);
+			*tz = mem_strndup(p, q - p);
 		}
 	}
 	if (*tz == NULL)
-		*tz = strdup("+0000");
+		*tz = mem_strdup("+0000");
 	return (true);
 }
 
@@ -294,7 +295,8 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 	commitcontent->message = NULL;
 	commitcontent->lines = 0;
 
-	tofree = string = strndup(header, len);
+	tofree = mem_strndup(header, len);
+	string = tofree;
 
 	while((token = strsep(&string, "\n")) != NULL) {
 		/* gpgsig continues while lines start with a space */
@@ -303,11 +305,8 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 				size_t tlen = strlen(token + 1);
 				char *sig;
 
-				sig = realloc(commitcontent->gpgsig, size + 1 + tlen + 1);
-				if (sig == NULL) {
-					fprintf(stderr, "Unable to allocate memory\n");
-					common_exit(ENOMEM);
-				}
+				sig = mem_realloc(commitcontent->gpgsig,
+				    size + 1 + tlen + 1);
 				commitcontent->gpgsig = sig;
 				sig[size] = '\n';
 				memcpy(sig + size + 1, token + 1, tlen + 1);
@@ -334,18 +333,11 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 					fprintf(stderr, "fatal: bad parent in commit\n");
 					common_exit(128);
 				}
-				parents = realloc(commitcontent->parent,
+				parents = mem_realloc(commitcontent->parent,
 				    sizeof(char *) * (commitcontent->numparent+1));
-				if (parents == NULL) {
-					fprintf(stderr, "Unable to allocate memory\n");
-					common_exit(ENOMEM);
-				}
 				commitcontent->parent = parents;
-				commitcontent->parent[commitcontent->numparent] = strdup(token + 7);
-				if (commitcontent->parent[commitcontent->numparent] == NULL) {
-					fprintf(stderr, "Unable to allocate memory\n");
-					common_exit(ENOMEM);
-				}
+				commitcontent->parent[commitcontent->numparent] =
+				    mem_strdup(token + 7);
 				commitcontent->numparent++;
 			}
 			else if (!strncmp(token, "author ", 7)) {
@@ -370,16 +362,18 @@ parse_commitcontent(struct commitcontent *commitcontent, char *header, long len)
 			}
 			else if (!strncmp(token, "gpgsig ", 7)) {
 				type = COMMITCONTENT_GPGSIG;
-				commitcontent->gpgsig = strdup(token + 7);
+				commitcontent->gpgsig = mem_strdup(token + 7);
 				size = strlen(token + 7);
 			}
 			else if (token[0] == '\0')
 				type = COMMITCONTENT_MESSAGE;
 		}
 		else if (type == COMMITCONTENT_MESSAGE) {
-			commitcontent->message = realloc(commitcontent->message,
+			commitcontent->message =
+			    mem_realloc(commitcontent->message,
 			    sizeof(char *) * (commitcontent->lines+1));
-			commitcontent->message[commitcontent->lines] = strdup(token);
+			commitcontent->message[commitcontent->lines] =
+			    mem_strdup(token);
 			commitcontent->lines++;
 		}
 	}
@@ -508,11 +502,7 @@ common_quote_path(const char *name)
 	for (p = (const unsigned char *)name; *p != '\0'; p++)
 		if (*p < 0x20 || *p >= 0x7f || *p == '"' || *p == '\\')
 			need = true;
-	out = malloc(need ? (strlen(name) * 4) + 3 : strlen(name) + 1);
-	if (out == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	out = mem_malloc(need ? (strlen(name) * 4) + 3 : strlen(name) + 1);
 	if (!need)
 		return (strcpy(out, name));
 

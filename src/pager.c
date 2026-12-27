@@ -41,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "lib/mem.h"
 #include "pager.h"
 
 #define PAGER_PROGRAM		"less"
@@ -105,11 +106,7 @@ pager_environ(void)
 
 	while (environ[nenv] != NULL)
 		nenv++;
-	env = calloc(nenv + 3, sizeof(*env));
-	if (env == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	env = mem_calloc(nenv + 3, sizeof(*env));
 	for (size_t k = 0; k < nenv; k++)
 		env[slot++] = environ[k];
 	/* Keep what the user set, as git does */

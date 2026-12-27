@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "common.h"
+#include "mem.h"
 #include "ref.h"
 #include "commit.h"
 
@@ -45,18 +46,6 @@
 #define COMMIT_FROM_NEW		0x1
 #define COMMIT_FROM_OLD		0x2
 #define COMMIT_FROM_BOTH	(COMMIT_FROM_NEW | COMMIT_FROM_OLD)
-
-/* Resize an array, or exit */
-void *
-commit_alloc(void *ptr, size_t count, size_t size)
-{
-	ptr = reallocarray(ptr, count, size);
-	if (ptr == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
-	return (ptr);
-}
 
 static size_t
 commit_set_hash(const char *sha, size_t cap)
@@ -78,11 +67,7 @@ commit_set_slot(struct commit_set *s, const char *sha, bool add, bool *added)
 		old = s->slot;
 		oldcap = s->cap;
 		s->cap = s->cap > 0 ? s->cap * 2 : 1024;
-		s->slot = calloc(s->cap, sizeof(*s->slot));
-		if (s->slot == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		s->slot = mem_calloc(s->cap, sizeof(*s->slot));
 		s->n = 0;
 		for (i = 0; i < oldcap; i++)
 			if (old[i].sha[0] != '\0')
@@ -154,11 +139,7 @@ commit_subject(const struct commitcontent *cc)
 	size_t slen = 0, len;
 	int i = 0;
 
-	subject = strdup("");
-	if (subject == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	subject = mem_strdup("");
 	while (i < cc->lines && commit_blank(cc->message[i]))
 		i++;
 	for (; i < cc->lines && !commit_blank(cc->message[i]); i++) {
@@ -166,11 +147,7 @@ commit_subject(const struct commitcontent *cc)
 		len = strlen(line);
 		while (len > 0 && isspace((unsigned char)line[len - 1]))
 			len--;
-		grown = realloc(subject, slen + len + 2);
-		if (grown == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		grown = mem_realloc(subject, slen + len + 2);
 		subject = grown;
 		if (slen > 0)
 			subject[slen++] = ' ';
@@ -229,7 +206,7 @@ commit_queue_append(struct commit_queue *queue, const char *sha)
 		return (false);
 	if (queue->n == queue->cap) {
 		queue->cap = queue->cap > 0 ? queue->cap * 2 : 64;
-		queue->c = commit_alloc(queue->c, queue->cap,
+		queue->c = mem_reallocarray(queue->c, queue->cap,
 		    sizeof(*queue->c));
 	}
 	entry = &queue->c[queue->n++];
@@ -382,7 +359,8 @@ commit_apart(const char *const *left, size_t nleft,
 		/* Popped newest first, the order the list is shown in */
 		if (norder == caporder) {
 			caporder = caporder > 0 ? caporder * 2 : 64;
-			order = commit_alloc(order, caporder, sizeof(*order));
+			order = mem_reallocarray(order, caporder,
+			    sizeof(*order));
 		}
 		strlcpy(order[norder++], entry.sha, sizeof(*order));
 		flags = commit_flags(&queue, entry.sha);
@@ -405,8 +383,8 @@ commit_apart(const char *const *left, size_t nleft,
 		if (commit_flags(&queue, order[i]) != COMMIT_FROM_OLD ||
 		    !commit_set_add(&listed, order[i]))
 			continue;
-		apart->left = commit_alloc(apart->left, apart->nlisted + 1,
-		    sizeof(*apart->left));
+		apart->left = mem_reallocarray(apart->left,
+		    apart->nlisted + 1, sizeof(*apart->left));
 		strlcpy(apart->left[apart->nlisted++], order[i],
 		    sizeof(*apart->left));
 	}

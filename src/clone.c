@@ -41,6 +41,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include "lib/common.h"
+#include "lib/mem.h"
 #include "lib/pack.h"
 #include "lib/index.h"
 #include "lib/ini.h"
@@ -133,11 +134,7 @@ clone_prepare_dir(const char *dir)
 		return (true);
 	}
 
-	path = strdup(dir);
-	if (path == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	path = mem_strdup(dir);
 	for (p = path + 1; *p != '\0'; p++) {
 		if (*p != '/')
 			continue;
@@ -205,7 +202,7 @@ get_repo_dir(char *path)
 		exit(128);
 	}
 
-	reponame = strndup(path+len, end-len);
+	reponame = mem_strndup(path+len, end-len);
 	return (reponame);
 }
 
@@ -347,11 +344,8 @@ clone_get_pack(struct transport_handler *chandler,
 	const char **want;
 	int nwant = 0;
 
-	want = reallocarray(NULL, smart_head->refcount + 1, sizeof(*want));
-	if (want == NULL) {
-		fprintf(stderr, "Unable to allocate memory.\n");
-		exit(ENOMEM);
-	}
+	want = mem_reallocarray(NULL, smart_head->refcount + 1,
+	    sizeof(*want));
 	want[nwant++] = smart_head->sha;
 	for (int x = 0; x < smart_head->refcount; x++)
 		if (clone_wanted_ref(&smart_head->refs[x]))
@@ -446,11 +440,7 @@ clone_checkout(const char *sha, struct progress *meter)
 	twoway_commit_tree(sha, tree);
 	sha_bin_to_str(tree, treesha);
 	treesha[HASH_SIZE] = '\0';
-	tw.index.treeleaf = calloc(1, sizeof(*tw.index.treeleaf));
-	if (tw.index.treeleaf == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	tw.index.treeleaf = mem_calloc(1, sizeof(*tw.index.treeleaf));
 	memcpy(tw.index.treeleaf->sha, tree, HASH_BIN_SIZE);
 	memset(&indexpath, 0, sizeof(indexpath));
 	indexpath.indextree = &tw.index;
@@ -515,11 +505,7 @@ clone_main(int argc, char *argv[])
 
 	uri = argv[1];
 	if (argc == 3) {
-		repodir = strdup(argv[2]);
-		if (repodir == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		repodir = mem_strdup(argv[2]);
 	} else
 		repodir = get_repo_dir(argv[1]);
 	/* Leave room in PATH_MAX for the paths built under it */

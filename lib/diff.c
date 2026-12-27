@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "mem.h"
 #include "diff.h"
 
 /* Regions with at least this many lines look for unique lines first */
@@ -120,11 +121,7 @@ diff_reserve(void **pp, size_t *cap, size_t count, size_t size)
 	newcap = *cap * 2 > count ? *cap * 2 : count;
 	if (newcap < 16)
 		newcap = 16;
-	grown = reallocarray(*pp, newcap, size);
-	if (grown == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	grown = mem_reallocarray(*pp, newcap, size);
 	*pp = grown;
 	*cap = newcap;
 }
@@ -278,11 +275,7 @@ diff_classify(struct diff_result *res, long pre, long suf)
 	for (w->slotcap = 16; w->slotcap < total * 2; w->slotcap <<= 1)
 		;
 	free(w->slots);
-	w->slots = calloc(w->slotcap, sizeof(*w->slots));
-	if (w->slots == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	w->slots = mem_calloc(w->slotcap, sizeof(*w->slots));
 	mask = w->slotcap - 1;
 	DIFF_RESERVE(w->classes, w->classcap, total);
 	w->nclasses = 0;
@@ -753,11 +746,7 @@ diff_texts(struct diff_result *res, const char *oldtext, size_t oldlen,
 	if (newtext == NULL || newlen == 0)
 		newtext = "";
 	if (res->work == NULL) {
-		res->work = calloc(1, sizeof(*res->work));
-		if (res->work == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		res->work = mem_calloc(1, sizeof(*res->work));
 		arc4random_buf(res->work->key, sizeof(res->work->key));
 	}
 

@@ -41,6 +41,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "mem.h"
 #include "progress.h"
 
 /* How often a meter with PROGRESS_BYTES samples its speed */
@@ -79,11 +80,7 @@ progress_new(const char *title, int flags)
 {
 	struct progress *meter;
 
-	meter = calloc(1, sizeof(*meter));
-	if (meter == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	meter = mem_calloc(1, sizeof(*meter));
 	meter->title = title;
 	meter->flags = flags;
 	return (meter);

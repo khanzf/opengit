@@ -39,6 +39,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lib/common.h"
+#include "lib/mem.h"
 #include "lib/index.h"
 #include "lib/ini.h"
 #include "lib/loose.h"
@@ -193,11 +194,7 @@ add_main(int argc, char *argv[])
 		return (128);
 	}
 
-	args = calloc(argc, sizeof(*args));
-	if (args == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	args = mem_calloc(argc, sizeof(*args));
 	for (int i = 1; i < argc; i++) {
 		args[i].dir_only = worktree_path_parse(prefix, argv[i],
 		    args[i].path, sizeof(args[i].path));

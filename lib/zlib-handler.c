@@ -37,6 +37,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "common.h"
+#include "mem.h"
 #include "zlib-handler.h"
 
 unsigned char *
@@ -53,11 +54,8 @@ buffer_cb(unsigned char *buf, int size, int deflated_size, void *arg)
 		    "not support\n");
 		common_exit(128);
 	}
-	grown = realloc(decompressed_object->data, decompressed_object->size + size);
-	if (grown == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	grown = mem_realloc(decompressed_object->data,
+	    decompressed_object->size + size);
 	decompressed_object->data = grown;
 	memcpy(decompressed_object->data + decompressed_object->size, buf, size);
 	decompressed_object->size += size;
@@ -302,11 +300,7 @@ zlib_inflate_alloc(const unsigned char *src, size_t srclen, zlib_more *more,
 		common_exit(128);
 	}
 	/* One byte more shows a stream longer than it said */
-	buf = malloc(expected + 1);
-	if (buf == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	buf = mem_malloc(expected + 1);
 	memset(&strm, 0, sizeof(strm));
 	if (inflateInit(&strm) != Z_OK)
 		zlib_inflate_corrupt("inflateInit failed");

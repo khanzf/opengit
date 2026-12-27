@@ -50,6 +50,7 @@
 #include <wchar.h>
 #include "lib/zlib-handler.h"
 #include "lib/common.h"
+#include "lib/mem.h"
 #include "lib/loose.h"
 #include "lib/pack.h"
 #include "lib/ini.h"
@@ -113,23 +114,7 @@ log_trimdup(const char *str, size_t len)
 		len--;
 	if (len == 0)
 		return (NULL);
-	if ((out = strndup(str, len)) == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
-	return (out);
-}
-
-/* Copy len bytes of str as a string */
-static char *
-log_strndup(const char *str, size_t len)
-{
-	char *out;
-
-	if ((out = strndup(str, len)) == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	out = mem_strndup(str, len);
 	return (out);
 }
 
@@ -149,7 +134,7 @@ log_mailmap_idents(const char *text, char *names[2], char *emails[2])
 		    (n == 0 && gt == lt + 1))
 			break;
 		names[n] = log_trimdup(text, lt - text);
-		emails[n] = log_strndup(lt + 1, gt - lt - 1);
+		emails[n] = mem_strndup(lt + 1, gt - lt - 1);
 		text = gt + 1;
 	}
 	return (n);
@@ -248,11 +233,8 @@ log_read_mailmap(void)
 			continue;
 		if (naliases == cap) {
 			cap = cap > 0 ? cap * 2 : 64;
-			aliases = reallocarray(aliases, cap, sizeof(*aliases));
-			if (aliases == NULL) {
-				fprintf(stderr, "Unable to allocate memory\n");
-				exit(ENOMEM);
-			}
+			aliases = mem_reallocarray(aliases, cap,
+			    sizeof(*aliases));
 		}
 		alias = &aliases[naliases++];
 		alias->line = lineno;
@@ -349,11 +331,8 @@ log_load_object_names(void)
 			continue;
 		}
 		nobjects = ntohl(fan[255]);
-		packed_shas = realloc(packed_shas, (npacked_shas + nobjects) * HASH_BIN_SIZE);
-		if (packed_shas == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		packed_shas = mem_realloc(packed_shas,
+		    (npacked_shas + nobjects) * HASH_BIN_SIZE);
 		if (fread(packed_shas + (npacked_shas * HASH_BIN_SIZE),
 		    HASH_BIN_SIZE, nobjects, fp) == nobjects) {
 			npacked_shas += nobjects;
@@ -713,11 +692,7 @@ log_mark_seen(const char *sha)
 {
 	struct log_seen *node;
 
-	node = malloc(sizeof(*node));
-	if (node == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	node = mem_malloc(sizeof(*node));
 	strlcpy(node->sha, sha, sizeof(node->sha));
 	if (RB_INSERT(log_seen_tree, &seen, node) != NULL) {
 		free(node);
@@ -734,11 +709,7 @@ log_load_commit(const char *sha)
 	struct log_commit *lc;
 	int hdr_offset = 0;
 
-	lc = calloc(1, sizeof(*lc));
-	if (lc == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	lc = mem_calloc(1, sizeof(*lc));
 	strlcpy(lc->sha, sha, sizeof(lc->sha));
 
 	/* Packs first, as in CONTENT_HANDLER */

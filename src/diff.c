@@ -43,6 +43,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lib/common.h"
+#include "lib/mem.h"
 #include "lib/commit.h"
 #include "lib/diff.h"
 #include "lib/index.h"
@@ -119,11 +120,7 @@ diff_file_load(struct diff_file *file)
 	if (!file->present)
 		return;
 	if ((file->mode & DIFF_MODE_TYPE) == TREE_MODE_GITLINK) {
-		file->data = malloc(HASH_SIZE + 20);
-		if (file->data == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		file->data = mem_malloc(HASH_SIZE + 20);
 		len = snprintf(file->data, HASH_SIZE + 20,
 		    "Subproject commit %s\n",
 		    file->sha);
@@ -474,20 +471,12 @@ diff_list_add(struct diff_list *list, const char *path)
 
 	if (list->n == list->cap) {
 		list->cap = list->cap > 0 ? list->cap * 2 : 64;
-		list->entries = reallocarray(list->entries, list->cap,
+		list->entries = mem_reallocarray(list->entries, list->cap,
 		    sizeof(*list->entries));
-		if (list->entries == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
 	}
 	entry = &list->entries[list->n++];
 	memset(entry, 0, sizeof(*entry));
-	entry->path = strdup(path);
-	if (entry->path == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	entry->path = mem_strdup(path);
 	return (entry);
 }
 
@@ -864,11 +853,7 @@ diff_main(int argc, char *argv[])
 			    "supported yet\n");
 			return (128);
 		}
-		range = strdup(argv[0]);
-		if (range == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		range = mem_strdup(argv[0]);
 		range[dots - argv[0]] = '\0';
 		names[0] = range[0] != '\0' ? range : "HEAD";
 		names[1] = dots[2] != '\0' ? range + (dots - argv[0]) + 2 :

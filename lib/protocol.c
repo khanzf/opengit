@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include "common.h"
+#include "mem.h"
 #include "pack.h"
 #include "progress.h"
 #include "protocol.h"
@@ -296,8 +297,8 @@ push_ref(struct smart_head *smart_head, const char *refspec)
 	}
 
 	*sep++ = '\0';
-	symref->symbol = strdup(ref);
-	symref->path = strdup(sep);
+	symref->symbol = mem_strdup(ref);
+	symref->path = mem_strdup(sep);
 	STAILQ_INSERT_HEAD(&smart_head->symrefs, symref, link);
 
 	ret = 0;

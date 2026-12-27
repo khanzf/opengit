@@ -40,6 +40,7 @@
 #include <inttypes.h>
 
 #include "common.h"
+#include "mem.h"
 #include "ini.h"
 
 static void	ini_init_regex();
@@ -143,11 +144,7 @@ config_parser()
 		    regexec(&re_branch_header, line, 4, pmatch, 0) != REG_NOMATCH ||
 		    regexec(&re_checkout_header, line, 2, pmatch, 0) !=
 		    REG_NOMATCH) {
-			new_section = calloc(1, sizeof(struct section));
-			if (new_section == NULL) {
-				fprintf(stderr, "Unable to allocate memory\n");
-				exit(ENOMEM);
-			}
+			new_section = mem_calloc(1, sizeof(struct section));
 			new_section->logallrefupdates = 0xFF;
 			skipping = false;
 
@@ -160,7 +157,7 @@ config_parser()
 			else if (strncmp(tmp, "remote", 6) == 0) {
 				new_section->type = REMOTE;
 				sz = pmatch[2].rm_eo - pmatch[2].rm_so;
-				new_section->repo_name = malloc(sz + 1);
+				new_section->repo_name = mem_malloc(sz + 1);
 				strlcpy(new_section->repo_name, line + pmatch[2].rm_so,
 				   sz + 1);
 			}
@@ -169,12 +166,8 @@ config_parser()
 			else if (strncmp(tmp, "branch", 6) == 0) {
 				new_section->type = BRANCH;
 				sz = pmatch[2].rm_eo - pmatch[2].rm_so;
-				new_section->repo_name = strndup(line +
+				new_section->repo_name = mem_strndup(line +
 				    pmatch[2].rm_so, sz);
-				if (new_section->repo_name == NULL) {
-					fprintf(stderr, "Unable to allocate memory\n");
-					exit(ENOMEM);
-				}
 			}
 
 			new_section->next = NULL;
@@ -211,11 +204,7 @@ config_parser()
 			    MIN(sizeof(tmpvar), varlen + 1));
 
 			vallen = pmatch[2].rm_eo - pmatch[2].rm_so;
-			tmpval = malloc(vallen + 1);
-			if (tmpval == NULL) {
-				fprintf(stderr, "Unable to allocate memory\n");
-				exit(ENOMEM);
-			}
+			tmpval = mem_malloc(vallen + 1);
 			memcpy(tmpval, line + pmatch[2].rm_so, vallen);
 			tmpval[vallen] = '\0';
 

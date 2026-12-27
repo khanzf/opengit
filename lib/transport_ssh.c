@@ -41,6 +41,7 @@
 #include <errno.h>
 #include <regex.h>
 #include <stdbool.h>
+#include "mem.h"
 #include "pack.h"
 #include "protocol.h"
 #include "transport.h"
@@ -92,11 +93,8 @@ ssh_url_decode(const char *src, size_t len)
 	char hex[3], *out, *dst;
 	size_t i;
 
-	out = dst = malloc(len + 1);
-	if (out == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	out = mem_malloc(len + 1);
+	dst = out;
 	for (i = 0; i < len; i++) {
 		if (src[i] == '%' && i + 2 < len &&
 		    isxdigit((unsigned char)src[i + 1]) &&
@@ -178,11 +176,8 @@ ssh_parse_url(struct conn_ssh *conn_ssh, const char *uri)
 			goto bad;
 		after++;
 		if (after < path) {
-			conn_ssh->ssh_port = strndup(after, path - after);
-			if (conn_ssh->ssh_port == NULL) {
-				fprintf(stderr, "Unable to allocate memory\n");
-				exit(ENOMEM);
-			}
+			conn_ssh->ssh_port = mem_strndup(after,
+			    path - after);
 			for (s = conn_ssh->ssh_port; isdigit((unsigned char)*s);
 			    s++)
 				;
@@ -216,11 +211,7 @@ ssh_match(struct transport_handler *chandler, char *uri)
 	regmatch_t groups[MAXGROUPS];
 	int ret;
 
-	conn_ssh = calloc(1, sizeof(struct conn_ssh));
-	if (conn_ssh == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	conn_ssh = mem_calloc(1, sizeof(struct conn_ssh));
 
 	if (!ssh_parse_url(conn_ssh, uri)) {
 		/* scp-style: [user@]host:path, any characters in the path */
@@ -239,17 +230,12 @@ ssh_match(struct transport_handler *chandler, char *uri)
 		}
 		/* The user is optional: without it, ssh picks the user */
 		if (groups[2].rm_so != -1)
-			conn_ssh->ssh_user = strndup(uri + groups[2].rm_so,
-			    groups[2].rm_eo - groups[2].rm_so);
-		conn_ssh->ssh_host = strndup(uri + groups[3].rm_so,
+			conn_ssh->ssh_user = mem_strndup(uri +
+			    groups[2].rm_so, groups[2].rm_eo - groups[2].rm_so);
+		conn_ssh->ssh_host = mem_strndup(uri + groups[3].rm_so,
 		    groups[3].rm_eo - groups[3].rm_so);
-		conn_ssh->ssh_path = strndup(uri + groups[4].rm_so,
+		conn_ssh->ssh_path = mem_strndup(uri + groups[4].rm_so,
 		    groups[4].rm_eo - groups[4].rm_so);
-		if (conn_ssh->ssh_host == NULL || conn_ssh->ssh_path == NULL ||
-		    (groups[2].rm_so != -1 && conn_ssh->ssh_user == NULL)) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
 	}
 
 	/* Would be taken as an ssh option */

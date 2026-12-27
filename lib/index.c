@@ -39,6 +39,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "common.h"
+#include "mem.h"
 #include "index.h"
 #include "tree.h"
 
@@ -158,11 +159,7 @@ tree_entry(unsigned char *indexmap, off_t *offset, off_t end, int ext_size)
 	/* Each subtree entry is at least 5 bytes, which bounds the count */
 	max_trees = (end - *offset) / 5;
 
-	treeleaf = malloc(sizeof(struct treeleaf));
-	if (treeleaf == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	treeleaf = mem_malloc(sizeof(struct treeleaf));
 
 	treeleaf->ext_size = ext_size;
 	entry_count = index_tree_count(indexmap, offset, end, ' ', true);
@@ -189,11 +186,8 @@ tree_entry(unsigned char *indexmap, off_t *offset, off_t end, int ext_size)
 	 * also listing subtrees of the trees. Therefore, the number is, very
 	 * unfortunately, realloc()'ed in the loop.
 	 */
-	treeleaf->subtree = malloc(sizeof(struct subtree) * (trees > 0 ? trees : 1));
-	if (treeleaf->subtree == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	treeleaf->subtree = mem_malloc(sizeof(struct subtree) *
+	    (trees > 0 ? trees : 1));
 	for(s=0;s<trees;s++){
 		TREE_NEED(1);
 		nul = memchr(indexmap + *offset, '\0', end - *offset);
@@ -217,11 +211,8 @@ tree_entry(unsigned char *indexmap, off_t *offset, off_t end, int ext_size)
 			if ((long)trees + treeleaf->subtree[s].sub_count > max_trees)
 				index_tree_corrupt();
 			trees+=treeleaf->subtree[s].sub_count;
-			grown = realloc(treeleaf->subtree, sizeof(struct subtree) * trees);
-			if (grown == NULL) {
-				fprintf(stderr, "Unable to allocate memory\n");
-				exit(ENOMEM);
-			}
+			grown = mem_realloc(treeleaf->subtree,
+			    sizeof(struct subtree) * trees);
 			treeleaf->subtree = grown;
 		}
 
@@ -253,11 +244,8 @@ read_dirc(unsigned char *indexmap, off_t *offset, off_t end, int entries)
 	const char *name;
 	size_t namelen, entsize;
 
-	dircleaf = calloc(entries > 0 ? entries : 1, sizeof(struct dircleaf));
-	if (dircleaf == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	dircleaf = mem_calloc(entries > 0 ? entries : 1,
+	    sizeof(struct dircleaf));
 
 	for(int i=0;i<entries;i++) {
 		if (*offset + DIRCENTRYSIZE - 8 > end)
@@ -957,12 +945,8 @@ index_add(struct indextree *indextree, const char *path)
 	/* No entry for path yet, so make room for one at lo */
 	if (lo == indextree->entries || strcmp(indextree->dircleaf[lo].name, path) != 0) {
 		/* Grow the array by one entry */
-		grown = reallocarray(indextree->dircleaf,
+		grown = mem_reallocarray(indextree->dircleaf,
 		    indextree->entries + 1, sizeof(*grown));
-		if (grown == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
 		indextree->dircleaf = grown;
 
 		/* Move lo and the entries after it up one, to keep the order */
@@ -1009,11 +993,8 @@ index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, vo
 			    common_quote_path(indexpath->fullpath), why);
 			exit(128);
 		}
-		grown = realloc(indextree->dircleaf, sizeof(struct dircleaf) * (indextree->entries+1));
-		if (grown == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		grown = mem_realloc(indextree->dircleaf,
+		    sizeof(struct dircleaf) * (indextree->entries+1));
 		indextree->dircleaf = grown;
 		curleaf = &indextree->dircleaf[indextree->entries];
 		curleaf->isextended = 0;
@@ -1063,12 +1044,8 @@ index_generate_treedata(char *mode, uint8_t type, char *sha, char *filename, voi
 		struct subtree *grown;
 
 		treeleaf->total_tree_count++;
-		grown = realloc(treeleaf->subtree,
+		grown = mem_realloc(treeleaf->subtree,
 		    sizeof(struct subtree)*(treeleaf->total_tree_count));
-		if (grown == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
 		treeleaf->subtree = grown;
 		next_tree=&treeleaf->subtree[treeleaf->total_tree_count-1];
 		next_tree->entries=0;

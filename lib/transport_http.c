@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <fetch.h>
 #include <errno.h>
+#include "mem.h"
 #include "pack.h"
 #include "protocol.h"
 #include "transport.h"
@@ -53,11 +54,7 @@ http_request_path(const char *doc, const char *suffix)
 	char *path;
 	int len;
 
-	len = asprintf(&path, "%s%s", doc, suffix);
-	if (len == -1) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	len = mem_asprintf(&path, "%s%s", doc, suffix);
 	if (len > HTTP_MAX_PATH) {
 		fprintf(stderr,
 		    "fatal: repository URL too long (over %d bytes)\n",
@@ -80,7 +77,7 @@ http_match(struct transport_handler *chandler, char *uri)
 		fetchurl = NULL;
 	}
 	if (fetchurl != NULL) {
-		struct conn_http *conn_http = malloc(sizeof(struct conn_http));
+		struct conn_http *conn_http = mem_malloc(sizeof(*conn_http));
 		conn_http->fetchurl = fetchurl;
 		chandler->path = &fetchurl->doc;
 		chandler->conn_data = conn_http;
@@ -102,10 +99,7 @@ http_run_service(struct transport_handler *chandler, char *service)
 	struct conn_http *conn_http = chandler->conn_data;
 	struct url *fetchurl = conn_http->fetchurl;
 
-	if (asprintf(&suffix, "/info/refs?service=%s", service) == -1) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	mem_asprintf(&suffix, "/info/refs?service=%s", service);
 	git_upload_pack = http_request_path(fetchurl->doc, suffix);
 	free(suffix);
 #ifdef NDEBUG

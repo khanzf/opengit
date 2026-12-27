@@ -45,6 +45,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "common.h"
+#include "mem.h"
 #include "commit.h"
 #include "ref.h"
 #include "worktree.h"
@@ -113,25 +114,6 @@ static size_t		  attr_nmacros;
 static bool		  attr_ready;
 /* Held to read or change any of the above, so threads may share them */
 static pthread_mutex_t	  attr_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void *
-attr_alloc(void *ptr, size_t count, size_t size)
-{
-	return (commit_alloc(ptr, count, size));
-}
-
-static char *
-attr_strndup(const char *str, size_t len)
-{
-	char *copy;
-
-	copy = strndup(str, len);
-	if (copy == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
-	return (copy);
-}
 
 static bool
 attr_blank(char ch)
@@ -264,9 +246,9 @@ attr_parse_line(struct attr_file *file, const char *line, size_t len,
 		if (!attr_name_valid(pattern, line - pattern) ||
 		    !attr_parse_states(line, end, rule.state))
 			return;
-		macro.name = attr_strndup(pattern, line - pattern);
+		macro.name = mem_strndup(pattern, line - pattern);
 		memcpy(macro.state, rule.state, sizeof(macro.state));
-		attr_macros = attr_alloc(attr_macros, attr_nmacros + 1,
+		attr_macros = mem_reallocarray(attr_macros, attr_nmacros + 1,
 		    sizeof(*attr_macros));
 		attr_macros[attr_nmacros++] = macro;
 		return;
@@ -291,8 +273,9 @@ attr_parse_line(struct attr_file *file, const char *line, size_t len,
 			return;
 	} else
 		rule.basename = memchr(pattern, '/', plen) == NULL;
-	rule.pattern = attr_strndup(pattern, plen);
-	file->rule = attr_alloc(file->rule, file->n + 1, sizeof(*file->rule));
+	rule.pattern = mem_strndup(pattern, plen);
+	file->rule = mem_reallocarray(file->rule, file->n + 1,
+	    sizeof(*file->rule));
 	file->rule[file->n++] = rule;
 }
 
@@ -330,11 +313,7 @@ attr_cache_put(struct attr_file *file)
 
 	if ((attr_ncache + 1) * 2 > attr_capcache) {
 		attr_capcache = attr_capcache > 0 ? attr_capcache * 2 : 256;
-		attr_cache = calloc(attr_capcache, sizeof(*attr_cache));
-		if (attr_cache == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
+		attr_cache = mem_calloc(attr_capcache, sizeof(*attr_cache));
 		attr_ncache = 0;
 		for (i = 0; i < oldcap; i++)
 			if (old[i] != NULL)
@@ -372,12 +351,8 @@ attr_load(const char *dir)
 
 	if ((file = attr_cache_get(dir)) != NULL)
 		return (file);
-	file = calloc(1, sizeof(*file));
-	if (file == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
-	file->dir = attr_strndup(dir, strlen(dir));
+	file = mem_calloc(1, sizeof(*file));
+	file->dir = mem_strndup(dir, strlen(dir));
 	if ((size_t)snprintf(path, sizeof(path), "%s%s.gitattributes", dir,
 	    dir[0] != '\0' ? "/" : "") < sizeof(path) &&
 	    worktree_read_raw(path, ATTR_MAX_FILE, &wf) == WORKTREE_PRESENT) {
@@ -400,12 +375,8 @@ attr_load_info(void)
 	size_t total = 0;
 	int fd;
 
-	attr_info = calloc(1, sizeof(*attr_info));
-	if (attr_info == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
-	attr_info->dir = attr_strndup("", 0);
+	attr_info = mem_calloc(1, sizeof(*attr_info));
+	attr_info->dir = mem_strndup("", 0);
 	snprintf(path, sizeof(path), "%s/info/attributes", dotgitpath);
 	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	if (fd == -1)
@@ -415,11 +386,7 @@ attr_load_info(void)
 		close(fd);
 		return;
 	}
-	data = malloc(st.st_size + 1);
-	if (data == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	data = mem_malloc(st.st_size + 1);
 	while (total < (size_t)st.st_size && (nread = read(fd, data + total,
 	    st.st_size - total)) > 0)
 		total += nread;
@@ -548,11 +515,7 @@ attr_match_path(const char *pattern, const char *path)
 	if (np == -1 || ns == -1)
 		return (false);
 	/* can[i * (ns + 1) + j]: parts i on match parts j on */
-	can = calloc((size_t)(np + 1) * (ns + 1), sizeof(*can));
-	if (can == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	can = mem_calloc((size_t)(np + 1) * (ns + 1), sizeof(*can));
 	can[(np * (ns + 1)) + ns] = true;
 	for (int i = np - 1; i >= 0; i--)
 		for (int j = ns; j >= 0; j--) {
@@ -892,11 +855,7 @@ attr_smudge(const char *buf, size_t len, size_t *outlen)
 	for (size_t i = 0; i < len; i++)
 		if (buf[i] == '\n' && (i == 0 || buf[i - 1] != '\r'))
 			extra++;
-	result = malloc(len + extra + 1);
-	if (result == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	result = mem_malloc(len + extra + 1);
 	for (size_t i = 0; i < len; i++) {
 		if (buf[i] == '\n' && (i == 0 || buf[i - 1] != '\r'))
 			result[out++] = '\r';

@@ -39,6 +39,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "common.h"
+#include "mem.h"
 #include "diff.h"
 #include "ref.h"
 #include "tree.h"
@@ -73,18 +74,6 @@ struct diffstat {
 	size_t			 cap;
 };
 
-static char *
-diffstat_strdup(const char *text)
-{
-	char *copy = strdup(text);
-
-	if (copy == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
-	return (copy);
-}
-
 /* tree_diff callback: note a path that differs */
 static void
 diffstat_collect(const char *path, const struct tree_entry *old,
@@ -95,21 +84,18 @@ diffstat_collect(const char *path, const struct tree_entry *old,
 
 	if (ds->n == ds->cap) {
 		ds->cap = ds->cap == 0 ? 64 : ds->cap * 2;
-		ds->file = reallocarray(ds->file, ds->cap, sizeof(*ds->file));
-		if (ds->file == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
+		ds->file = mem_reallocarray(ds->file, ds->cap,
+		    sizeof(*ds->file));
 	}
 	file = &ds->file[ds->n++];
 	memset(file, 0, sizeof(*file));
 	if (old != NULL) {
-		file->oldpath = diffstat_strdup(path);
+		file->oldpath = mem_strdup(path);
 		file->oldmode = old->mode;
 		memcpy(file->oldsha, old->sha, sizeof(file->oldsha));
 	}
 	if (new != NULL) {
-		file->newpath = diffstat_strdup(path);
+		file->newpath = mem_strdup(path);
 		file->newmode = new->mode;
 		memcpy(file->newsha, new->sha, sizeof(file->newsha));
 	}
@@ -200,11 +186,10 @@ diffstat_rename_name(const char *from, const char *to)
 	if (!diffstat_plain(from) || !diffstat_plain(to)) {
 		qfrom = common_quote_path(from);
 		qto = common_quote_path(to);
-		if (asprintf(&name, "%s => %s", qfrom, qto) == -1)
-			name = NULL;
+		mem_asprintf(&name, "%s => %s", qfrom, qto);
 		free(qfrom);
 		free(qto);
-		goto done;
+		return (name);
 	}
 	/* Whole directories in front, up to and with a slash */
 	for (size_t i = 0; i < fromlen && i < tolen && from[i] == to[i]; i++)
@@ -218,18 +203,12 @@ diffstat_rename_name(const char *from, const char *to)
 			suffix = i;
 	frommid = fromlen > prefix + suffix ? fromlen - prefix - suffix : 0;
 	tomid = tolen > prefix + suffix ? tolen - prefix - suffix : 0;
-	if (prefix + suffix == 0) {
-		if (asprintf(&name, "%s => %s", from, to) == -1)
-			name = NULL;
-	} else if (asprintf(&name, "%.*s{%.*s => %.*s}%s", (int)prefix, from,
-	    (int)frommid, from + prefix, (int)tomid, to + prefix,
-	    from + fromlen - suffix) == -1)
-		name = NULL;
-done:
-	if (name == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	if (prefix + suffix == 0)
+		mem_asprintf(&name, "%s => %s", from, to);
+	else
+		mem_asprintf(&name, "%.*s{%.*s => %.*s}%s", (int)prefix,
+		    from, (int)frommid, from + prefix, (int)tomid, to + prefix,
+		    from + fromlen - suffix);
 	return (name);
 }
 
@@ -242,10 +221,7 @@ diffstat_load(const uint8_t *sha, unsigned mode, size_t *size)
 	sha_bin_to_str((uint8_t *)sha, hex);
 	hex[HASH_SIZE] = '\0';
 	if ((mode & DIFFSTAT_MODE_TYPE) == TREE_MODE_GITLINK) {
-		if (asprintf(&data, "Subproject commit %s\n", hex) == -1) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
+		mem_asprintf(&data, "Subproject commit %s\n", hex);
 		*size = strlen(data);
 		return (data);
 	}

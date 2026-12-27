@@ -42,6 +42,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lib/common.h"
+#include "lib/mem.h"
 #include "lib/commit.h"
 #include "lib/index.h"
 #include "lib/ini.h"
@@ -346,11 +347,7 @@ checkout_refresh(struct indextree *index, const bool *selected,
 	struct dircleaf *leaf;
 	bool *fresh;
 
-	fresh = calloc(index->entries + 1, sizeof(*fresh));
-	if (fresh == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	fresh = mem_calloc(index->entries + 1, sizeof(*fresh));
 	checkout_refresh_fresh(index, selected, index_time, filemode, fresh);
 	for (int i = 0; i < index->entries; i++) {
 		leaf = &index->dircleaf[i];
@@ -428,12 +425,8 @@ checkout_paths(const struct checkout_args *args)
 		itime = &index_time;
 	}
 	index_load(&index);
-	selected = calloc(index.entries > 0 ? index.entries : 1,
+	selected = mem_calloc(index.entries > 0 ? index.entries : 1,
 	    sizeof(*selected));
-	if (selected == NULL) {
-		fprintf(stderr, "fatal: out of memory\n");
-		exit(128);
-	}
 
 	ret = checkout_select(&index, path, args->paths[0], dir_only,
 	    selected);
@@ -506,12 +499,9 @@ checkout_add_ref(const char *name, const char *sha, void *arg)
 	strlcpy(commit, sha, sizeof(commit));
 	if (checkout_peel(commit) != OBJ_COMMIT)
 		return;
-	refs->sha = commit_alloc(refs->sha, refs->n + 1, sizeof(*refs->sha));
-	refs->sha[refs->n] = strdup(commit);
-	if (refs->sha[refs->n] == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	refs->sha = mem_reallocarray(refs->sha, refs->n + 1,
+	    sizeof(*refs->sha));
+	refs->sha[refs->n] = mem_strdup(commit);
 	refs->n++;
 }
 
@@ -565,15 +555,11 @@ checkout_items_add(struct checkout_items *items, const char *path,
 
 	if (items->n == items->cap) {
 		items->cap = items->cap > 0 ? items->cap * 2 : 256;
-		items->item = commit_alloc(items->item, items->cap,
+		items->item = mem_reallocarray(items->item, items->cap,
 		    sizeof(*items->item));
 	}
 	item = &items->item[items->n++];
-	item->path = strdup(path);
-	if (item->path == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	item->path = mem_strdup(path);
 	item->mode = mode;
 	memcpy(item->sha, sha, HASH_BIN_SIZE);
 }
@@ -1035,12 +1021,8 @@ checkout_switch(const struct checkout_args *args)
 	progress_free(meter);
 
 	/* What was just written has fresh stat data, the rest is refreshed */
-	written = calloc(tw.index.entries + 1, sizeof(*written));
-	stale = calloc(tw.index.entries + 1, sizeof(*stale));
-	if (written == NULL || stale == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	written = mem_calloc(tw.index.entries + 1, sizeof(*written));
+	stale = mem_calloc(tw.index.entries + 1, sizeof(*stale));
 	for (size_t i = 0; i < tw.nchange; i++)
 		if (tw.change[i].action == TWOWAY_WRITE &&
 		    (leaf = index_find(&tw.index, tw.change[i].path)) != NULL)

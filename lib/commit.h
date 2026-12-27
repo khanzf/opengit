@@ -71,7 +71,6 @@ struct commit_apart {
 	size_t	  nright;		/* How many right reaches alone */
 };
 
-void	*commit_alloc(void *ptr, size_t count, size_t size);
 bool	 commit_set_add(struct commit_set *set, const char *sha);
 bool	 commit_set_has(const struct commit_set *set, const char *sha);
 void	 commit_set_free(struct commit_set *set);

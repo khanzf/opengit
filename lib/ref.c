@@ -47,6 +47,7 @@
 
 #include "zlib-handler.h"
 #include "common.h"
+#include "mem.h"
 #include "commit.h"
 #include "loose.h"
 #include "pack.h"
@@ -125,11 +126,7 @@ ref_read_packed(void)
 		fprintf(stderr, "fatal: %s is too large\n", path);
 		common_exit(128);
 	}
-	ref_packed = malloc(sb.st_size + 1);
-	if (ref_packed == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	ref_packed = mem_malloc(sb.st_size + 1);
 	while (off < (size_t)sb.st_size) {
 		nread = read(fd, ref_packed + off, sb.st_size - off);
 		if (nread <= 0)
@@ -291,12 +288,8 @@ ref_add_match(const unsigned char *sha, void *arg)
 
 	if (matches->n == matches->cap) {
 		matches->cap = matches->cap > 0 ? matches->cap * 2 : 16;
-		grown = reallocarray(matches->shas, matches->cap,
+		grown = mem_reallocarray(matches->shas, matches->cap,
 		    HASH_BIN_SIZE);
-		if (grown == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
 		matches->shas = grown;
 	}
 	memcpy(matches->shas + (matches->n * HASH_BIN_SIZE), sha,
@@ -409,11 +402,7 @@ ref_object_content(const char *hex, size_t *size)
 	}
 	hdr = loose_get_headers(dobj.data, dobj.size, &loosearg);
 	*size = dobj.size - hdr;
-	content = malloc(*size + 1);
-	if (content == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	content = mem_malloc(*size + 1);
 	memcpy(content, (char *)dobj.data + hdr, *size);
 	content[*size] = '\0';
 	free(dobj.data);
@@ -448,10 +437,7 @@ ref_describe_commit(char *hex)
 
 	subject = commit_subject(&cc);
 	ref_short_date(cc.author_time, cc.author_tz, date, sizeof(date));
-	if (asprintf(&desc, "commit %s - %s", date, subject) == -1) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	mem_asprintf(&desc, "commit %s - %s", date, subject);
 	free(subject);
 	free_commitcontent(&cc);
 	return (desc);
@@ -478,7 +464,7 @@ ref_describe_tag(char *hex)
 	    strncmp(++cursor, "tag ", 4) != 0 || (nl = strchr(cursor,
 	    '\n')) == NULL) {
 		free(content);
-		return (strdup("tag"));
+		return (mem_strdup("tag"));
 	}
 	name = cursor + 4;
 	*nl = '\0';
@@ -491,10 +477,7 @@ ref_describe_tag(char *hex)
 			when = strtoll(cursor + 1, NULL, 10);
 	}
 	ref_short_date(when, NULL, date, sizeof(date));
-	if (asprintf(&desc, "tag %s - %s", date, name) == -1) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	mem_asprintf(&desc, "tag %s - %s", date, name);
 	free(content);
 	return (desc);
 }
@@ -523,11 +506,7 @@ ref_print_ambiguous(const char *hex, struct ref_matches *matches)
 	char sha[HASH_SIZE + 1], *desc;
 	int min;
 
-	cand = reallocarray(NULL, matches->n, sizeof(*cand));
-	if (cand == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	cand = mem_reallocarray(NULL, matches->n, sizeof(*cand));
 	for (size_t i = 0; i < matches->n; i++) {
 		memcpy(cand[i].sha, matches->shas + (i * HASH_BIN_SIZE),
 		    HASH_BIN_SIZE);
@@ -551,17 +530,13 @@ ref_print_ambiguous(const char *hex, struct ref_matches *matches)
 			desc = ref_describe_tag(sha);
 			break;
 		case OBJ_TREE:
-			desc = strdup("tree");
+			desc = mem_strdup("tree");
 			break;
 		case OBJ_BLOB:
-			desc = strdup("blob");
+			desc = mem_strdup("blob");
 			break;
 		default:
-			desc = strdup("[bad object]");
-		}
-		if (desc == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
+			desc = mem_strdup("[bad object]");
 		}
 		fprintf(stderr, "hint:   %.*s %s\n", ref_abbrev_len(cand[i].sha,
 		    min), sha, desc);

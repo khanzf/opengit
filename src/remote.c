@@ -38,6 +38,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include "lib/common.h"
+#include "lib/mem.h"
 #include "lib/ini.h"
 #include "remote.h"
 
@@ -71,11 +72,8 @@ struct linebuf {
 static void
 remote_buffer_line(struct linebuf *lb, const char *line)
 {
-	lb->lines = realloc(lb->lines, sizeof(char *) * (lb->count + 1));
-	if (lb->lines == NULL || (lb->lines[lb->count] = strdup(line)) == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	lb->lines = mem_realloc(lb->lines, sizeof(char *) * (lb->count + 1));
+	lb->lines[lb->count] = mem_strdup(line);
 	lb->count++;
 }
 

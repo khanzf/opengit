@@ -47,6 +47,7 @@
 #include "zlib-handler.h"
 #include "pack.h"
 #include "common.h"
+#include "mem.h"
 #include "ini.h"
 
 /* Which pack an object came from, for the caches */
@@ -436,11 +437,7 @@ applypatch(struct decompressed_object *base, struct decompressed_object *delta, 
 		pack_applypatch_corrupt("result larger than 1 GiB");
 
 	/* A NUL after it, so a reader may take it as a string */
-	objectinfo->data = malloc(size + 1);
-	if (objectinfo->data == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	objectinfo->data = mem_malloc(size + 1);
 	objectinfo->data[size] = '\0';
 	objectinfo->isize = size;
 	out = objectinfo->data;
@@ -555,27 +552,21 @@ pack_known_add(struct pack_resolver *resolver, int obj)
 	if (!resolver->built)
 		return;
 	if (chunk >= resolver->nchunks) {
-		grown = reallocarray(resolver->chunks, chunk + 1,
+		grown = mem_reallocarray(resolver->chunks, chunk + 1,
 		    sizeof(*resolver->chunks));
-		if (grown == NULL)
-			goto nomem;
 		memset(grown + resolver->nchunks, 0,
 		    (chunk + 1 - resolver->nchunks) * sizeof(*grown));
 		resolver->chunks = grown;
 		resolver->nchunks = chunk + 1;
 	}
-	if (resolver->chunks[chunk] == NULL &&
-	    (resolver->chunks[chunk] = calloc(PACK_KNOWN_CHUNK, sizeof(**resolver->chunks))) == NULL)
-		goto nomem;
+	if (resolver->chunks[chunk] == NULL)
+		resolver->chunks[chunk] = mem_calloc(PACK_KNOWN_CHUNK,
+		    sizeof(**resolver->chunks));
 	known = &resolver->chunks[chunk][obj % PACK_KNOWN_CHUNK];
 	memcpy(known->sha, resolver->entries[obj].digest, HASH_BIN_SIZE);
 	known->offset = resolver->entries[obj].offset;
 	/* A duplicate object keeps the first copy, which is as good */
 	(void)RB_INSERT(pack_known_tree, &resolver->tree, known);
-	return;
-nomem:
-	fprintf(stderr, "Unable to allocate memory\n");
-	common_exit(ENOMEM);
 }
 
 /* Make room for entry obj, zeroed, without going past the header's count */
@@ -591,12 +582,8 @@ pack_entries_grow(struct pack_resolver *resolver, int obj)
 	cap = cap > resolver->nobjects / 2 ? resolver->nobjects : cap * 2;
 	if (cap <= obj)
 		cap = obj + 1;
-	grown = reallocarray(resolver->entries, cap,
+	grown = mem_reallocarray(resolver->entries, cap,
 	    sizeof(*resolver->entries));
-	if (grown == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
 	memset(grown + resolver->capentries, 0,
 	    (cap - resolver->capentries) * sizeof(*grown));
 	resolver->entries = grown;
@@ -640,12 +627,8 @@ pack_defer(struct pack_resolver *resolver, int obj, const unsigned char *want)
 	if (resolver->ndeferred == resolver->capdeferred) {
 		resolver->capdeferred = resolver->capdeferred ?
 		    resolver->capdeferred * 2 : 64;
-		grown = reallocarray(resolver->deferred, resolver->capdeferred,
-		    sizeof(*resolver->deferred));
-		if (grown == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
+		grown = mem_reallocarray(resolver->deferred,
+		    resolver->capdeferred, sizeof(*resolver->deferred));
 		resolver->deferred = grown;
 	}
 	resolver->deferred[resolver->ndeferred].x = obj;
@@ -743,11 +726,8 @@ pack_resolve_deferred(const struct pack_map *pm, struct pack_resolver *resolver,
 	qsort(deferred, resolver->ndeferred, sizeof(*deferred),
 	    pack_deferred_cmp);
 	/* Each group is queued once for a known base, once per new object */
-	queue = reallocarray(NULL, resolver->ndeferred, 2 * sizeof(*queue));
-	if (queue == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	queue = mem_reallocarray(NULL, resolver->ndeferred,
+	    2 * sizeof(*queue));
 
 	for (i = 0; i < resolver->ndeferred; i++)
 		if ((i == 0 || memcmp(deferred[i].want, deferred[i - 1].want, HASH_BIN_SIZE) != 0) &&
@@ -1089,12 +1069,10 @@ pack_write_rev(int fd, struct packfileinfo *packfileinfo,
 	SHA1_CTX ctx;
 	int nobjects = packfileinfo->nobjects;
 
-	order = reallocarray(NULL, nobjects > 0 ? nobjects : 1, sizeof(*order));
-	table = reallocarray(NULL, nobjects > 0 ? nobjects : 1, sizeof(*table));
-	if (order == NULL || table == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	order = mem_reallocarray(NULL, nobjects > 0 ? nobjects : 1,
+	    sizeof(*order));
+	table = mem_reallocarray(NULL, nobjects > 0 ? nobjects : 1,
+	    sizeof(*table));
 	for (int i = 0; i < nobjects; i++) {
 		order[i].offset = index_entry[i].offset;
 		order[i].pos = i;
@@ -1389,11 +1367,7 @@ pack_delta_content(struct objectinfo *objectinfo, SHA1_CTX *packctx)
 	}
 	/* The object itself is cached: the caller gets its own copy */
 	if (start == 0) {
-		objectinfo->data = malloc(held->size + 1);
-		if (objectinfo->data == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
+		objectinfo->data = mem_malloc(held->size + 1);
 		memcpy(objectinfo->data, held->data, held->size);
 		objectinfo->data[held->size] = '\0';
 		objectinfo->isize = held->size;
@@ -1531,12 +1505,8 @@ pack_list_new(const char *dir, const struct pack_list *old, int room)
 	struct pack_list *list;
 	int count = old != NULL ? old->count : 0;
 
-	list = malloc(sizeof(*list) +
+	list = mem_malloc(sizeof(*list) +
 	    (sizeof(list->pc[0]) * (count + room)));
-	if (list == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
 	strlcpy(list->dir, dir, sizeof(list->dir));
 	list->count = count;
 	if (count > 0)
@@ -1613,11 +1583,7 @@ pack_cache_open(const char *idxpath, struct pack_cache *pc)
 		munmap(pc->idxmap, pc->idxsize);
 		return (false);
 	}
-	pc->map = malloc(sizeof(*pc->map));
-	if (pc->map == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	pc->map = mem_malloc(sizeof(*pc->map));
 	/* Mapped once: every read after this is from memory */
 	pack_map_open(fd, packpath, pc->map);
 	close(fd);
@@ -1677,7 +1643,7 @@ static void
 pack_cache_scan(void)
 {
 	char idxpath[PATH_MAX];
-	struct pack_cache pc, **found = NULL, **grown;
+	struct pack_cache pc, **found = NULL;
 	struct pack_list *old, *list;
 	struct dirent *dir;
 	char *file_ext;
@@ -1702,13 +1668,8 @@ pack_cache_scan(void)
 		if (pack_cache_has(old, idxpath) ||
 		    !pack_cache_open(idxpath, &pc))
 			continue;
-		grown = realloc(found, sizeof(*found) * (nfound + 1));
-		if (grown == NULL ||
-		    (grown[nfound] = malloc(sizeof(pc))) == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
-		found = grown;
+		found = mem_realloc(found, sizeof(*found) * (nfound + 1));
+		found[nfound] = mem_malloc(sizeof(pc));
 		*found[nfound++] = pc;
 	}
 	closedir(dirp);
@@ -1786,11 +1747,7 @@ pack_find_prefix(const char *hex, size_t len,
 	/* cb may look objects up: do not read the list while it runs */
 	list = pack_list_read();
 	npacks = list->count;
-	packs = malloc(sizeof(*packs) * (npacks + 1));
-	if (packs == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	packs = mem_malloc(sizeof(*packs) * (npacks + 1));
 	memcpy(packs, list->pc, sizeof(*packs) * npacks);
 	pack_list_read_done();
 	for (int i = 0; i < npacks; i++) {
@@ -2199,11 +2156,7 @@ pack_hmemo_read(const struct pack_map *pm, unsigned long offset,
 	out->offset = offset;
 	out->pack = pm->id;
 
-	memo = malloc(sizeof(*memo));
-	if (memo == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		common_exit(ENOMEM);
-	}
+	memo = mem_malloc(sizeof(*memo));
 	*memo = *out;
 	pthread_mutex_lock(&hmemo_lock);
 	/* Another thread may have added it meanwhile */
@@ -2231,19 +2184,16 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
     unsigned long first_size, pack_ref_lookup *lookup, void *larg,
     struct objectinfo *objectinfo)
 {
-	unsigned long *offsets = NULL, *sizes = NULL, *grown;
+	unsigned long *offsets = NULL, *sizes = NULL;
 	struct hmemo memo;
 	int depth = 0, cap = 0;
 
 	for (;;) {
 		if (depth == cap) {
 			cap = cap ? cap * 2 : 16;
-			if ((grown = realloc(offsets, cap * sizeof(*offsets))) == NULL)
-				goto nomem;
-			offsets = grown;
-			if ((grown = realloc(sizes, cap * sizeof(*sizes))) == NULL)
-				goto nomem;
-			sizes = grown;
+			offsets = mem_realloc(offsets,
+			    cap * sizeof(*offsets));
+			sizes = mem_realloc(sizes, cap * sizeof(*sizes));
 		}
 		if (depth == 0) {
 			offsets[0] = first_delta;
@@ -2275,9 +2225,7 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
 	}
 
 	/* One allocation, so that callers' free(objectinfo->deltas) frees both */
-	objectinfo->deltas = malloc(sizeof(unsigned long) * 2 * depth);
-	if (objectinfo->deltas == NULL)
-		goto nomem;
+	objectinfo->deltas = mem_malloc(sizeof(unsigned long) * 2 * depth);
 	memcpy(objectinfo->deltas, offsets, sizeof(unsigned long) * depth);
 	objectinfo->deltasizes = objectinfo->deltas + depth;
 	memcpy(objectinfo->deltasizes, sizes, sizeof(unsigned long) * depth);
@@ -2285,10 +2233,6 @@ pack_walk_delta_chain(const struct pack_map *pm, unsigned long base,
 
 	free(offsets);
 	free(sizes);
-	return;
-nomem:
-	fprintf(stderr, "Unable to allocate memory\n");
-	common_exit(ENOMEM);
 }
 
 /*

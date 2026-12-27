@@ -42,6 +42,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lib/common.h"
+#include "lib/mem.h"
 #include "lib/commit.h"
 #include "lib/ini.h"
 #include "lib/progress.h"
@@ -94,17 +95,6 @@ fetch_usage(FILE *fp)
 	    "[<repository>]\n");
 }
 
-static void *
-fetch_alloc(void *ptr, size_t count, size_t size)
-{
-	ptr = reallocarray(ptr, count, size);
-	if (ptr == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
-	return (ptr);
-}
-
 /* FNV-1a, for ref names */
 static size_t
 fetch_refmap_hash(const char *name, size_t cap)
@@ -128,11 +118,7 @@ fetch_refmap_add(const char *name, const char *sha, void *arg)
 		old = m->slot;
 		oldcap = m->cap;
 		m->cap = m->cap > 0 ? m->cap * 2 : 1024;
-		m->slot = calloc(m->cap, sizeof(*m->slot));
-		if (m->slot == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		m->slot = mem_calloc(m->cap, sizeof(*m->slot));
 		for (i = 0; i < oldcap; i++) {
 			size_t j;
 
@@ -149,11 +135,7 @@ fetch_refmap_add(const char *name, const char *sha, void *arg)
 	    i = (i + 1) % m->cap)
 		if (strcmp(m->slot[i].name, name) == 0)
 			return;
-	m->slot[i].name = strdup(name);
-	if (m->slot[i].name == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	m->slot[i].name = mem_strdup(name);
 	strlcpy(m->slot[i].sha, sha, sizeof(m->slot[i].sha));
 	m->n++;
 }
@@ -200,16 +182,12 @@ fetch_collect_haves(char ***have)
 	char sha[HASH_SIZE + 1];
 	int nhave = 0;
 
-	*have = fetch_alloc(NULL, FETCH_MAX_HAVES, sizeof(**have));
+	*have = mem_reallocarray(NULL, FETCH_MAX_HAVES, sizeof(**have));
 	ref_foreach(fetch_queue_ref, &queue);
 	if (ref_read("HEAD", sha))
 		commit_queue_push(&queue, sha);
 	while (nhave < FETCH_MAX_HAVES && commit_queue_pop(&queue, &entry)) {
-		(*have)[nhave] = strdup(entry.sha);
-		if ((*have)[nhave] == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		(*have)[nhave] = mem_strdup(entry.sha);
 		nhave++;
 		for (int i = 0; i < entry.nparent; i++)
 			commit_queue_push(&queue, entry.parent[i]);
@@ -291,19 +269,19 @@ fetch_map_ref(const char *name, const char *src, const char *dst)
 	char *local;
 
 	sstar = strchr(src, '*');
-	if (sstar == NULL)
-		return (strcmp(name, src) == 0 ? strdup(dst) : NULL);
+	if (sstar == NULL) {
+		if (strcmp(name, src) != 0)
+			return (NULL);
+		return (mem_strdup(dst));
+	}
 	dstar = strchr(dst, '*');
 	pre = sstar - src;
 	post = strlen(sstar + 1);
 	if (len <= pre + post || strncmp(name, src, pre) != 0 ||
 	    strcmp(name + len - post, sstar + 1) != 0)
 		return (NULL);
-	if (asprintf(&local, "%.*s%.*s%s", (int)(dstar - dst), dst,
-	    (int)(len - pre - post), name + pre, dstar + 1) == -1) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	mem_asprintf(&local, "%.*s%.*s%s", (int)(dstar - dst), dst,
+	    (int)(len - pre - post), name + pre, dstar + 1);
 	return (local);
 }
 
@@ -365,11 +343,7 @@ fetch_follow_tags(struct smart_head *sh, struct fetch_ref *refs, int *nrefs,
 		memset(&refs[*nrefs], 0, sizeof(refs[*nrefs]));
 		refs[*nrefs].remote = ref->path;
 		strlcpy(refs[*nrefs].sha, ref->sha, sizeof(refs[*nrefs].sha));
-		refs[*nrefs].local = strdup(ref->path);
-		if (refs[*nrefs].local == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			exit(ENOMEM);
-		}
+		refs[*nrefs].local = mem_strdup(ref->path);
 		(*nrefs)++;
 	}
 }
@@ -438,20 +412,15 @@ fetch_display_url(const char *url)
 		slash = strchr(scheme + 3, '/');
 		if (at != NULL && (slash == NULL || at < slash)) {
 			len = scheme + 3 - url;
-			if (asprintf(&out, "%.*s%s", (int)len, url, at + 1) == -1)
-				out = NULL;
+			mem_asprintf(&out, "%.*s%s", (int)len, url, at + 1);
 		} else
-			out = strdup(url);
+			out = mem_strdup(url);
 	} else {
 		at = strchr(url, '@');
 		colon = strchr(url, ':');
 		if (at != NULL && colon != NULL && at < colon)
 			start = at + 1;
-		out = strdup(start);
-	}
-	if (out == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
+		out = mem_strdup(start);
 	}
 	len = strlen(out);
 	while (len > 0 && out[len - 1] == '/')
@@ -610,7 +579,8 @@ fetch_run(const char *remote, const struct fetch_opts *opts)
 	ref_foreach(fetch_refmap_add, &localrefs);
 
 	/* Every ref the refspec maps, in the remote's order */
-	refs = fetch_alloc(NULL, smart_head.refcount + 1, sizeof(*refs));
+	refs = mem_reallocarray(NULL, smart_head.refcount + 1,
+	    sizeof(*refs));
 	for (int x = 0; x < smart_head.refcount && src != NULL; x++) {
 		struct ref *ref = &smart_head.refs[x];
 		char *local;
@@ -654,11 +624,7 @@ fetch_run(const char *remote, const struct fetch_opts *opts)
 	}
 
 	/* Tags follow what is fetched, when the refspec stores refs */
-	followed = calloc(smart_head.refcount + 1, sizeof(*followed));
-	if (followed == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	followed = mem_calloc(smart_head.refcount + 1, sizeof(*followed));
 	for (int x = 0; x < nrefs; x++)
 		commit_set_add(&tips, refs[x].sha);
 	if (dst != NULL)
@@ -692,7 +658,7 @@ fetch_run(const char *remote, const struct fetch_opts *opts)
 	}
 
 	/* Ask only for what is not here yet */
-	want = fetch_alloc(NULL, nrefs + 1, sizeof(*want));
+	want = mem_reallocarray(NULL, nrefs + 1, sizeof(*want));
 	for (int x = 0; x < nrefs; x++)
 		if (!ref_object_exists(refs[x].sha))
 			want[nwant++] = refs[x].sha;

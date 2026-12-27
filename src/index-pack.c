@@ -43,6 +43,7 @@
 #include "lib/zlib-handler.h"
 #include "lib/buffering.h"
 #include "lib/common.h"
+#include "lib/mem.h"
 #include "lib/ini.h"
 #include "lib/pack.h"
 #include "index-pack.h"
@@ -79,10 +80,7 @@ index_pack_rename_suffix(const char *name, const char *from, const char *to)
 
 	if (len < flen || strcmp(name + len - flen, from) != 0)
 		return (NULL);
-	if (asprintf(&out, "%.*s%s", (int)(len - flen), name, to) == -1) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
-	}
+	mem_asprintf(&out, "%.*s%s", (int)(len - flen), name, to);
 	return (out);
 }
 
@@ -121,7 +119,7 @@ index_pack_main(int argc, char *argv[])
 			    "with '.idx'\n", idxpath);
 			exit(128);
 		}
-		idxpath = strdup(idxpath);
+		idxpath = mem_strdup(idxpath);
 	} else {
 		idxpath = index_pack_rename_suffix(argv[1], ".pack", ".idx");
 		revpath = index_pack_rename_suffix(argv[1], ".pack", ".rev");
@@ -130,10 +128,6 @@ index_pack_main(int argc, char *argv[])
 		fprintf(stderr, "fatal: packfile name '%s' does not end with "
 		    "'.pack'\n", argv[1]);
 		exit(128);
-	}
-	if (idxpath == NULL || revpath == NULL) {
-		fprintf(stderr, "Unable to allocate memory\n");
-		exit(ENOMEM);
 	}
 
 	packfd = open(argv[1], O_RDONLY);

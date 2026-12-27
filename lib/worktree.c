@@ -49,6 +49,7 @@
 #include <unistd.h>
 #include "attr.h"
 #include "common.h"
+#include "mem.h"
 #include "ini.h"
 #include "ref.h"
 #include "tree.h"
@@ -422,11 +423,7 @@ worktree_hash_text(int fd, uintmax_t size, enum attr_eol eol,
 	*datasize = 0;
 	if (size <= limit) {
 		/* One byte more than the size shows a file that grew */
-		buf = malloc(size + 1);
-		if (buf == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
+		buf = mem_malloc(size + 1);
 		if (worktree_read_plain(fd, buf, size + 1, path,
 		    failed) != size || (failed != NULL && *failed)) {
 			free(buf);
@@ -629,11 +626,7 @@ worktree_read_file(int dirfd, const char *base, size_t limit,
 	worktree_hash_start(&ctx, (uintmax_t)now.st_size);
 	if ((uintmax_t)now.st_size <= limit) {
 		/* One byte more than the size shows a file that grew */
-		wf->data = malloc(wf->size + 1);
-		if (wf->data == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
+		wf->data = mem_malloc(wf->size + 1);
 		total = worktree_read_all(fd, wf->data, wf->size + 1, &ctx,
 		    path);
 	} else {
@@ -695,11 +688,7 @@ worktree_read_any(const char *path, size_t limit, enum attr_eol eol,
 		SHA1_Update(&ctx, target, len);
 		SHA1_Final(wf->sha, &ctx);
 		wf->size = len;
-		wf->data = malloc(len + 1);
-		if (wf->data == NULL) {
-			fprintf(stderr, "Unable to allocate memory\n");
-			common_exit(ENOMEM);
-		}
+		wf->data = mem_malloc(len + 1);
 		memcpy(wf->data, target, len);
 	}
 	worktree_release(fd);
@@ -1122,12 +1111,8 @@ worktree_put(const char *path, unsigned mode, const uint8_t *sha,
 	sha_bin_to_str((uint8_t *)sha, hex);
 	hex[HASH_SIZE] = '\0';
 	if (strcmp(hex, WORKTREE_EMPTY_BLOB) == 0) {
-		content = strdup("");
+		content = mem_strdup("");
 		size = 0;
-		if (content == NULL) {
-			fprintf(stderr, "fatal: out of memory\n");
-			common_exit(128);
-		}
 	} else if (!ref_object_exists(hex) ||
 	    ref_object_type(hex) != OBJ_BLOB) {
 		fprintf(stderr, "fatal: unable to read blob %s for %s\n", hex,
