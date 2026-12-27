@@ -26,7 +26,6 @@
  */
 
 
-#ifdef NOTYET // Staying with read-only for now
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <assert.h>
@@ -258,4 +257,3 @@ hash_object_main(int argc, char *argv[])
 
 	return (ret);
 }
-#endif // NOTYET

@@ -55,10 +55,8 @@ static struct cmd cmds[] = {
 	    "List or remove the remote repositories"},
 	{"init",		init_main,		CMD_START,
 	    "Create an empty repository, or set up an existing one again"},
-#ifdef NOTYET
 	{"hash-object",		hash_object_main,	CMD_LOW_LEVEL,
 	    "Compute an object's ID, and write the object"},
-#endif
 	/* It only reads the index for now */
 	{"update-index",	update_index_main,	CMD_UNLISTED,	NULL},
 	{"cat-file",		cat_file_main,		CMD_LOW_LEVEL,
