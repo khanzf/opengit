@@ -100,7 +100,8 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 	int ret;
 	int flush;
 	int destfd;
-	int used = 0;
+	size_t used = 0;
+	size_t left;
 	FILE *dest;
 	char checksum[HEX_DIGEST_LENGTH];
 	char tpath[PATH_MAX];
@@ -141,21 +142,21 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 	}
 
 	do {
+		left = dobject.size - used;
 		strm.next_in = dobject.data + used;
-		if (used + CHUNK > dobject.size) {
-			strm.avail_in = (dobject.size - used);
-			flush = Z_FINISH;
-		}
-		else {
+		if (left > CHUNK) {
 			strm.avail_in = CHUNK;
 			flush = Z_NO_FLUSH;
+		} else {
+			strm.avail_in = left;
+			flush = Z_FINISH;
 		}
-		SHA1_Update(&context, dobject.data+used, strm.avail_in);
-		used = used + CHUNK;
+		SHA1_Update(&context, dobject.data + used, strm.avail_in);
+		used += strm.avail_in;
 
 		if (flags & CMD_HASH_OBJECT_WRITE)
 			ret = add_zlib_content(&strm, dest, flush);
-	} while(flush != Z_FINISH);
+	} while (flush != Z_FINISH);
 
 	SHA1_End(&context, checksum);
 
