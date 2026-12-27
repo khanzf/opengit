@@ -542,16 +542,12 @@ checkout_refresh(struct indextree *index, const bool *selected,
 static bool
 checkout_work_tree(bool *filemode)
 {
+	if (!worktree_require())
+		return (false);
 	*filemode = true;
-	for (struct section *s = sections; s != NULL; s = s->next) {
-		if (s->type == CORE && s->bare == TRUE) {
-			fprintf(stderr, "fatal: this operation must be run in "
-			    "a work tree\n");
-			return (false);
-		}
+	for (struct section *s = sections; s != NULL; s = s->next)
 		if (s->type == CORE && s->filemode == FALSE)
 			*filemode = false;
-	}
 	return (true);
 }
 

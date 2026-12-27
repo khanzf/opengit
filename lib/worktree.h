@@ -72,6 +72,8 @@ struct worktree_kept {
 	bool	orphaned;		/* lent was let go while lent */
 };
 
+bool			 worktree_bare(void);
+bool			 worktree_require(void);
 const char		*worktree_root(void);
 enum worktree_state	 worktree_lstat(const char *path, struct stat *st,
 			    size_t *blocked);

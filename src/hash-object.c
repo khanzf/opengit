@@ -28,8 +28,6 @@
 
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <assert.h>
-#include <errno.h>
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -39,10 +37,9 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <zlib.h>
-#include "lib/zlib-handler.h"
 #include "lib/common.h"
 #include "lib/ini.h"
+#include "lib/loose.h"
 #include "hash-object.h"
 
 static struct option long_options[] =
@@ -72,160 +69,18 @@ hash_object_usage(int type)
 	return (0);
 }
 
-/* The temporary object, removed at exit unless renamed into place */
-static char hash_object_tmp[PATH_MAX];
-
-static void
-hash_object_tmp_cleanup(void)
-{
-	if (hash_object_tmp[0] != '\0')
-		unlink(hash_object_tmp);
-	hash_object_tmp[0] = '\0';
-}
-
-/* May move this to lib/zlib-handler.[ch] */
-static int
-add_zlib_content(z_stream *strm, FILE *dest, int flush)
-{
-	int ret;
-	unsigned have;
-	Bytef out[CHUNK];
-
-	do {
-		strm->avail_out = CHUNK;
-		strm->next_out = out;
-		ret = deflate(strm, flush);
-		assert(ret != Z_STREAM_ERROR);
-		have = CHUNK - strm->avail_out;
-		if (fwrite(out, 1, have, dest) != have || ferror(dest)) {
-			fprintf(stderr, "fatal: unable to write %s: %s\n",
-			    hash_object_tmp, strerror(errno));
-			(void)deflateEnd(strm);
-			exit(128);
-		}
-
-	} while(strm->avail_out == 0);
-	return ret;
-}
-
 static int
 hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype)
 {
-	int ret;
-	int flush;
-	int destfd;
-	mode_t mask;
-	static bool registered;
-	size_t used = 0;
-	size_t left;
-	FILE *dest;
-	char checksum[HEX_DIGEST_LENGTH];
-	char tpath[PATH_MAX];
-	char objpath[PATH_MAX];
-	SHA1_CTX context;
-	Bytef in[CHUNK];
-	z_stream strm;
+	uint8_t sha[HASH_BIN_SIZE];
+	char hex[HASH_SIZE + 1];
 
-	strm.avail_in = snprintf((char*)in, CHUNK, "%s %ld", object_name[objtype], dobject.size) + 1;
-	SHA1_Init(&context);
-	SHA1_Update(&context, in, strm.avail_in);
-
-	if (flags & CMD_HASH_OBJECT_WRITE) {
-		strm.next_in = in;
-		strlcpy(tpath, dotgitpath, PATH_MAX);
-		strlcat(tpath, "/objects/tmp_obj_XXXXXX", PATH_MAX);
-
-		strm.zalloc = Z_NULL;
-		strm.zfree = Z_NULL;
-		strm.opaque = Z_NULL;
-		ret = deflateInit(&strm, Z_BEST_SPEED);
-		if (ret != Z_OK) {
-			fprintf(stderr, "Unable to initiate zlib object, exiting.\n");
-			exit(ret);
-		}
-
-		destfd = mkstemp(tpath);
-		if (destfd == -1) {
-			fprintf(stderr, "Unable to temporary file %s, exiting.\n", tpath);
-			exit(128);
-		}
-		strlcpy(hash_object_tmp, tpath, sizeof(hash_object_tmp));
-		if (!registered) {
-			atexit(hash_object_tmp_cleanup);
-			registered = true;
-		}
-
-		/* Make it read-only less the umask, as git does */
-		mask = umask(0);
-		umask(mask);
-		if (fchmod(destfd, 0444 & ~mask) != 0) {
-			fprintf(stderr, "fatal: unable to set permissions on "
-			    "%s: %s\n", tpath, strerror(errno));
-			exit(128);
-		}
-		dest = fdopen(destfd, "w");
-		if (dest == NULL) {
-			fprintf(stderr, "Unable to fdopen() file, exiting.\n");
-			exit(128);
-		}
-		add_zlib_content(&strm, dest, Z_NO_FLUSH);
-	}
-
-	do {
-		left = dobject.size - used;
-		strm.next_in = dobject.data + used;
-		if (left > CHUNK) {
-			strm.avail_in = CHUNK;
-			flush = Z_NO_FLUSH;
-		} else {
-			strm.avail_in = left;
-			flush = Z_FINISH;
-		}
-		SHA1_Update(&context, dobject.data + used, strm.avail_in);
-		used += strm.avail_in;
-
-		if (flags & CMD_HASH_OBJECT_WRITE)
-			ret = add_zlib_content(&strm, dest, flush);
-	} while (flush != Z_FINISH);
-
-	SHA1_End(&context, checksum);
-
-	if (flags & CMD_HASH_OBJECT_WRITE) {
-		assert(ret == Z_STREAM_END);
-		(void)deflateEnd(&strm);
-		/* Sync the object to disk before it is renamed into place */
-		if (fflush(dest) != 0 || fsync(fileno(dest)) != 0) {
-			fprintf(stderr, "fatal: unable to write %s: %s\n",
-			    tpath, strerror(errno));
-			fclose(dest);
-			exit(128);
-		}
-		/* Flush and close the object before it is renamed into place */
-		if (fclose(dest) != 0) {
-			fprintf(stderr, "Unable to write %s, exiting.\n", tpath);
-			exit(127);
-		}
-
-		/* Build the object directory prefix */
-		snprintf(objpath, PATH_MAX, "%s/objects/%c%c/", dotgitpath,
-		    checksum[0], checksum[1]);
-		if (mkdir(objpath, 0755) != 0 && errno != EEXIST) {
-			fprintf(stderr, "fatal: unable to create directory "
-			    "%s: %s\n", objpath, strerror(errno));
-			exit(128);
-		}
-
-		/* Add the rest of the checksum path */
-		strlcat(objpath+3, checksum+2, sizeof(objpath)-3);
-		if (rename(tpath, objpath) != 0) {
-			fprintf(stderr, "fatal: unable to write file %s: %s\n",
-			    objpath, strerror(errno));
-			exit(128);
-		}
-		hash_object_tmp[0] = '\0';
-	}
-
-	printf("%s\n", checksum);
+	if (flags & CMD_HASH_OBJECT_WRITE)
+		loose_write(objtype, dobject.data, dobject.size, sha);
+	else
+		loose_hash(objtype, dobject.data, dobject.size, sha);
+	sha_bin_to_str(sha, hex);
+	printf("%s\n", hex);
 	return (0);
 }
 

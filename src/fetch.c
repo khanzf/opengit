@@ -47,6 +47,7 @@
 #include "lib/progress.h"
 #include "lib/ref.h"
 #include "lib/transport.h"
+#include "lib/worktree.h"
 #include "fetch.h"
 
 /* At most this many commits are sent as have lines */
@@ -664,10 +665,7 @@ fetch_run(const char *remote, const struct fetch_opts *opts)
 		fetch_follow_tags(&smart_head, refs, &nrefs, &localrefs, &tips,
 		    followed, src, dst, false);
 
-	bare = false;
-	for (struct section *s = sections; s != NULL; s = s->next)
-		if (s->type == CORE && s->bare == TRUE)
-			bare = true;
+	bare = worktree_bare();
 	for (int x = 0; x < nrefs; x++) {
 		if (refs[x].local == NULL)
 			continue;

@@ -48,6 +48,7 @@
 #include <unistd.h>
 #include "attr.h"
 #include "common.h"
+#include "ini.h"
 #include "ref.h"
 #include "tree.h"
 #include "worktree.h"
@@ -78,6 +79,24 @@ enum worktree_how {
 };
 
 /* The work tree's root, dotgitpath without its "/.git" */
+bool
+worktree_bare(void)
+{
+	for (struct section *s = sections; s != NULL; s = s->next)
+		if (s->type == CORE && s->bare == TRUE)
+			return (true);
+	return (false);
+}
+
+bool
+worktree_require(void)
+{
+	if (!worktree_bare())
+		return (true);
+	fprintf(stderr, "fatal: this operation must be run in a work tree\n");
+	return (false);
+}
+
 const char *
 worktree_root(void)
 {

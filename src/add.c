@@ -52,19 +52,6 @@ add_usage(FILE *fp)
 }
 
 static bool
-add_work_tree(void)
-{
-	for (struct section *s = sections; s != NULL; s = s->next) {
-		if (s->type == CORE && s->bare == TRUE) {
-			fprintf(stderr, "fatal: this operation must be run in "
-			    "a work tree\n");
-			return (false);
-		}
-	}
-	return (true);
-}
-
-static bool
 add_at_top(void)
 {
 	char cwd[PATH_MAX];
@@ -185,7 +172,7 @@ add_main(int argc, char *argv[])
 	}
 	if (config_parser() != 0)
 		return (128);
-	if (!add_work_tree())
+	if (!worktree_require())
 		return (128);
 	if (!add_at_top()) {
 		fprintf(stderr, "fatal: ogit add: only works at the top of "

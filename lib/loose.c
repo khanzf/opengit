@@ -263,22 +263,32 @@ loose_header(int type, size_t size, char *hdr, size_t hdrsize)
 }
 
 void
-loose_write(int type, const void *data, size_t size, uint8_t *sha)
+loose_hash(int type, const void *data, size_t size, uint8_t *sha)
 {
-	static bool cleanup_set = false;
-	const unsigned char *bytes = (size > 0) ? data : (const void *)"";
-	char hex[HASH_SIZE + 1], hdr[32], dir[PATH_MAX], path[PATH_MAX];
-	size_t used = 0, piece;
+	char hdr[32];
 	SHA1_CTX ctx;
-	z_stream strm;
-	mode_t mask;
-	int fd, hdrlen, flush;
+	int hdrlen;
 
 	hdrlen = loose_header(type, size, hdr, sizeof(hdr));
 	SHA1_Init(&ctx);
 	SHA1_Update(&ctx, hdr, hdrlen);
 	SHA1_Update(&ctx, data, size);
 	SHA1_Final(sha, &ctx);
+}
+
+void
+loose_write(int type, const void *data, size_t size, uint8_t *sha)
+{
+	static bool cleanup_set = false;
+	const unsigned char *bytes = (size > 0) ? data : (const void *)"";
+	char hex[HASH_SIZE + 1], hdr[32], dir[PATH_MAX], path[PATH_MAX];
+	size_t used = 0, piece;
+	z_stream strm;
+	mode_t mask;
+	int fd, hdrlen, flush;
+
+	hdrlen = loose_header(type, size, hdr, sizeof(hdr));
+	loose_hash(type, data, size, sha);
 	sha_bin_to_str(sha, hex);
 
 	snprintf(loose_tmp, sizeof(loose_tmp), "%s/objects/tmp_obj_XXXXXX",

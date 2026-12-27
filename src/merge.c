@@ -46,6 +46,7 @@
 #include "lib/progress.h"
 #include "lib/ref.h"
 #include "lib/twoway.h"
+#include "lib/worktree.h"
 #include "merge.h"
 
 /* Tags of tags are followed at most this deep */
@@ -197,12 +198,8 @@ merge_ready(bool pull)
 	struct stat st;
 	bool unmerged;
 
-	for (struct section *s = sections; s != NULL; s = s->next)
-		if (s->type == CORE && s->bare == TRUE) {
-			fprintf(stderr, "fatal: this operation must be run in "
-			    "a work tree\n");
-			return (128);
-		}
+	if (!worktree_require())
+		return (128);
 	index_load(&index);
 	unmerged = index_has_unmerged(&index);
 	index_free(&index);
