@@ -1,7 +1,6 @@
 # $FreeBSD$
 
 ATF_TESTS_SH+=	ogit_test
-TESTSDIR?=	/usr/local/tests/ogit/src
 
 .include <bsd.test.mk>
 
