@@ -99,6 +99,9 @@ struct dircleaf {
 	char			 name[PATH_MAX];
 };
 
+/* The entry count of a cached tree that must be built again */
+#define INDEX_TREE_INVALID	(-1)
+
 struct subtree {
 	char			path[PATH_MAX];
 	uint8_t			sha[HASH_BIN_SIZE];
@@ -109,7 +112,7 @@ struct subtree {
 struct treeleaf {
 	int			ext_size;
 	uint8_t			sha[HASH_BIN_SIZE];
-	int			entry_count;		/* -1: invalidated */
+	int			entry_count;		/* Or INDEX_TREE_INVALID */
 	int			local_tree_count;
 	int			total_tree_count;
 	struct			subtree *subtree;
@@ -151,6 +154,9 @@ bool		index_stat_match(const struct dircleaf *leaf,
 void		index_free(struct indextree *indextree);
 struct dircleaf	*index_find(const struct indextree *indextree, const char *path);
 struct dircleaf	*index_add(struct indextree *indextree, const char *path);
+void		index_invalidate(struct indextree *indextree, const char *path);
+void		index_remove_clashes(struct indextree *indextree,
+		    const char *path);
 bool		index_has_unmerged(const struct indextree *indextree);
 void		index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsize);
 void		index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, void *arg);

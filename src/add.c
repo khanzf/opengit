@@ -52,20 +52,22 @@ add_usage(FILE *fp)
 }
 
 static bool
-add_at_top(void)
+add_symlink_at(const char *path, size_t len)
 {
-	char cwd[PATH_MAX];
+	char lead[PATH_MAX];
+	struct stat st;
+	size_t blocked;
 
-	if (getcwd(cwd, sizeof(cwd)) == NULL) {
-		fprintf(stderr, "fatal: unable to get the current directory: "
-		    "%s\n", strerror(errno));
-		exit(128);
-	}
-	return (strcmp(cwd, worktree_root()) == 0);
+	if (len >= sizeof(lead))
+		return (false);
+	strlcpy(lead, path, len + 1);
+	return (worktree_lstat(lead, &st, &blocked) == WORKTREE_PRESENT &&
+	    S_ISLNK(st.st_mode));
 }
 
 static void
-add_check(const struct indextree *index, const char *path)
+add_check(const struct indextree *index, const char *arg, const char *path,
+    bool dir_only)
 {
 	enum worktree_state state;
 	struct stat st;
@@ -73,46 +75,46 @@ add_check(const struct indextree *index, const char *path)
 	size_t blocked;
 
 	if (path[0] == '\0') {
-		fprintf(stderr, "fatal: empty string is not a valid pathspec. "
-		    "please use . instead if you meant to match all paths\n");
-		exit(128);
-	}
-	if (strchr(path, '/') != NULL) {
-		fprintf(stderr, "fatal: ogit add: only files in the current "
-		    "directory are supported for now\n");
+		fprintf(stderr, "fatal: ogit add: adding directories is not "
+		    "supported yet: '%s'\n", arg);
 		exit(128);
 	}
 	old = index_find(index, path);
 	if (old != NULL && INDEX_STAGE(old) != 0) {
 		fprintf(stderr, "fatal: ogit add: resolving a conflict is not "
-		    "supported yet: '%s'\n", path);
+		    "supported yet: '%s'\n", arg);
 		exit(128);
 	}
 	state = worktree_lstat(path, &st, &blocked);
-	if (state == WORKTREE_MISSING && old != NULL) {
-		fprintf(stderr, "fatal: ogit add: staging a deleted file is "
-		    "not supported yet: '%s'\n", path);
+	if (state == WORKTREE_BLOCKED && add_symlink_at(path, blocked)) {
+		fprintf(stderr, "fatal: pathspec '%s' is beyond a symbolic "
+		    "link\n", arg);
 		exit(128);
 	}
-	if (state != WORKTREE_PRESENT) {
+	if (state == WORKTREE_MISSING && old != NULL) {
+		fprintf(stderr, "fatal: ogit add: staging a deleted file is "
+		    "not supported yet: '%s'\n", arg);
+		exit(128);
+	}
+	if (state != WORKTREE_PRESENT || (dir_only && !S_ISDIR(st.st_mode))) {
 		fprintf(stderr, "fatal: pathspec '%s' did not match any "
-		    "files\n", path);
+		    "files\n", arg);
 		exit(128);
 	}
 	if (S_ISDIR(st.st_mode)) {
 		fprintf(stderr, "fatal: ogit add: adding directories is not "
-		    "supported yet: '%s'\n", path);
+		    "supported yet: '%s'\n", arg);
 		exit(128);
 	}
 	if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
 		fprintf(stderr, "fatal: ogit add: unable to add '%s': not a "
-		    "regular file or symlink\n", path);
+		    "regular file or symlink\n", arg);
 		exit(128);
 	}
 }
 
 static void
-add_one(struct indextree *index, const char *path)
+add_one(struct indextree *index, const char *arg, const char *path)
 {
 	struct worktree_file wf;
 	struct dircleaf *old, *leaf;
@@ -126,7 +128,7 @@ add_one(struct indextree *index, const char *path)
 	if (worktree_read(path, SIZE_MAX, indexsha, &wf) !=
 	    WORKTREE_PRESENT) {
 		fprintf(stderr, "fatal: pathspec '%s' did not match any "
-		    "files\n", path);
+		    "files\n", arg);
 		exit(128);
 	}
 
@@ -139,6 +141,8 @@ add_one(struct indextree *index, const char *path)
 
 	loose_write(OBJ_BLOB, wf.data, wf.size, sha);
 
+	index_remove_clashes(index, path);
+	index_invalidate(index, path);
 	leaf = index_add(index, path);
 	memcpy(leaf->sha, sha, HASH_BIN_SIZE);
 	leaf->mode = mode;
@@ -146,10 +150,19 @@ add_one(struct indextree *index, const char *path)
 	free(wf.data);
 }
 
+/* A path given to add */
+struct add_arg {
+	char	path[PATH_MAX];	/* From the top of the work tree */
+	bool	dir_only;	/* Given with a trailing slash */
+	bool	skip;		/* In a .git directory */
+};
+
 int
 add_main(int argc, char *argv[])
 {
 	struct indextree index;
+	struct add_arg *args;
+	char prefix[PATH_MAX];
 	int lockfd;
 
 	argc--; argv++;
@@ -174,10 +187,23 @@ add_main(int argc, char *argv[])
 		return (128);
 	if (!worktree_require())
 		return (128);
-	if (!add_at_top()) {
-		fprintf(stderr, "fatal: ogit add: only works at the top of "
-		    "the work tree for now\n");
+	if (!worktree_prefix(prefix, sizeof(prefix))) {
+		fprintf(stderr, "fatal: this operation must be run in a work "
+		    "tree\n");
 		return (128);
+	}
+
+	args = calloc(argc, sizeof(*args));
+	if (args == NULL) {
+		fprintf(stderr, "Unable to allocate memory\n");
+		exit(ENOMEM);
+	}
+	for (int i = 1; i < argc; i++) {
+		args[i].dir_only = worktree_path_parse(prefix, argv[i],
+		    args[i].path, sizeof(args[i].path));
+		/* As git, a path in a .git directory is passed over */
+		args[i].skip = args[i].path[0] != '\0' &&
+		    !worktree_name_valid(args[i].path);
 	}
 
 	lockfd = index_lock(true);
@@ -186,14 +212,15 @@ add_main(int argc, char *argv[])
 	index_load(&index);
 
 	for (int i = 1; i < argc; i++)
-		add_check(&index, argv[i]);
+		if (!args[i].skip)
+			add_check(&index, argv[i], args[i].path,
+			    args[i].dir_only);
 	for (int i = 1; i < argc; i++)
-		add_one(&index, argv[i]);
-
-	if (index.treeleaf != NULL)
-		index.treeleaf->entry_count = -1;
+		if (!args[i].skip)
+			add_one(&index, argv[i], args[i].path);
 
 	index_commit(&index, lockfd);
 	index_free(&index);
+	free(args);
 	return (0);
 }

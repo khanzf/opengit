@@ -75,6 +75,10 @@ struct worktree_kept {
 bool			 worktree_bare(void);
 bool			 worktree_require(void);
 const char		*worktree_root(void);
+bool			 worktree_prefix(char *prefix, size_t size);
+bool			 worktree_path_parse(const char *prefix, const char *arg,
+			    char *out, size_t size);
+bool			 worktree_name_valid(const char *name);
 enum worktree_state	 worktree_lstat(const char *path, struct stat *st,
 			    size_t *blocked);
 enum worktree_state	 worktree_lstat_soft(const char *path, struct stat *st,

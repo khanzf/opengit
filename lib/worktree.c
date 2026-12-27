@@ -38,6 +38,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libgen.h>
 #include <limits.h>
 #include <sha.h>
 #include <stdbool.h>
@@ -1208,4 +1209,188 @@ worktree_checkout(const char *path, unsigned mode, const uint8_t *sha,
     struct stat *written)
 {
 	worktree_put(path, mode, sha, true, written);
+}
+
+/*
+ * Where the current directory is below the top of the work tree, as
+ * "dir/sub", or "" at the top. Return false outside the work tree.
+ */
+bool
+worktree_prefix(char *prefix, size_t size)
+{
+	const char *root = worktree_root();
+	const char *start;
+	char cwd[PATH_MAX];
+	size_t len;
+
+	if (getcwd(cwd, sizeof(cwd)) == NULL) {
+		fprintf(stderr, "fatal: unable to get the current directory: "
+		    "%s\n", strerror(errno));
+		exit(128);
+	}
+	if (strcmp(root, "/") == 0)
+		len = 0;
+	else
+		len = strlen(root);
+	if (strncmp(cwd, root, len) != 0 ||
+	    (cwd[len] != '\0' && cwd[len] != '/'))
+		return (false);
+	start = cwd + len;
+	if (*start == '/')
+		start++;
+	strlcpy(prefix, start, size);
+	/* Inside .git is not in the work tree */
+	if (strcmp(prefix, ".git") == 0 || strncmp(prefix, ".git/", 5) == 0)
+		return (false);
+	return (true);
+}
+
+/*
+ * Resolve "." and ".." in path, which is under base, into out. Return false
+ * if it goes above base or does not fit.
+ */
+static bool
+worktree_normalize(const char *base, const char *path, char *out,
+    size_t size)
+{
+	char joined[PATH_MAX * 2];
+	const char *part, *slash;
+	size_t len = 0, partlen;
+	int written;
+
+	written = snprintf(joined, sizeof(joined), "%s/%s", base, path);
+	if ((size_t)written >= sizeof(joined))
+		return (false);
+	out[0] = '\0';
+	for (part = joined; *part != '\0'; part = slash) {
+		slash = strchr(part, '/');
+		if (slash == NULL)
+			slash = part + strlen(part);
+		partlen = slash - part;
+		if (*slash == '/')
+			slash++;
+		if (partlen == 0 || (partlen == 1 && part[0] == '.'))
+			continue;
+		if (partlen == 2 && part[0] == '.' && part[1] == '.') {
+			if (len == 0)
+				return (false);
+			while (len > 0 && out[len - 1] != '/')
+				len--;
+			if (len > 0)
+				len--;
+			out[len] = '\0';
+			continue;
+		}
+		if (len + (len > 0) + partlen >= size)
+			return (false);
+		if (len > 0)
+			out[len++] = '/';
+		strlcpy(out + len, part, partlen + 1);
+		len += partlen;
+	}
+	return (true);
+}
+
+/* Make an absolute path relative to the work tree. Return false if outside */
+static bool
+worktree_from_root(const char *abspath, char *out, size_t size)
+{
+	const char *root = worktree_root();
+	char norm[PATH_MAX], real[PATH_MAX], dir[PATH_MAX];
+	const char *start;
+	size_t len;
+	int written;
+
+	if (strcmp(root, "/") == 0)
+		len = 0;
+	else
+		len = strlen(root);
+	/* "/" has no parts, so this only resolves "." and ".." */
+	if (!worktree_normalize("", abspath, norm + 1, sizeof(norm) - 1))
+		return (false);
+	norm[0] = '/';
+	if (strncmp(norm, root, len) != 0 ||
+	    (norm[len] != '\0' && norm[len] != '/')) {
+		/* Through a symlink such as /home, its directory may be in */
+		strlcpy(dir, norm, sizeof(dir));
+		if (realpath(dirname(dir), real) == NULL)
+			return (false);
+		strlcpy(dir, norm, sizeof(dir));
+		if (strcmp(real, "/") == 0)
+			real[0] = '\0';
+		written = snprintf(norm, sizeof(norm), "%s/%s", real,
+		    basename(dir));
+		if ((size_t)written >= sizeof(norm))
+			return (false);
+		if (strncmp(norm, root, len) != 0 ||
+		    (norm[len] != '\0' && norm[len] != '/'))
+			return (false);
+	}
+	start = norm + len;
+	if (*start == '/')
+		start++;
+	strlcpy(out, start, size);
+	return (true);
+}
+
+/*
+ * Turn arg, given in the directory prefix, into a path from the top of the
+ * work tree. Return whether it ends in '/'. Exit on a bad one.
+ */
+bool
+worktree_path_parse(const char *prefix, const char *arg, char *out,
+    size_t size)
+{
+	const char *path = arg;
+	bool ok;
+
+	if (arg[0] == '\0') {
+		fprintf(stderr, "fatal: empty string is not a valid pathspec. "
+		    "please use . instead if you meant to match all paths\n");
+		exit(128);
+	}
+	/* ":/path" and ":(top)path" are from the top. Other magic is not */
+	if (arg[0] == ':') {
+		if (arg[1] == '/')
+			path = arg + 2;
+		else if (strncmp(arg, ":(top)", 6) == 0)
+			path = arg + 6;
+		else {
+			fprintf(stderr, "fatal: pathspec magic is not "
+			    "supported yet: '%s'\n", arg);
+			exit(128);
+		}
+		prefix = "";
+	}
+	if (path[0] == '/')
+		ok = worktree_from_root(path, out, size);
+	else
+		ok = worktree_normalize(prefix, path, out, size);
+	if (!ok) {
+		fprintf(stderr, "fatal: %s: '%s' is outside repository at "
+		    "'%s'\n", arg, arg, worktree_root());
+		exit(128);
+	}
+	/* "a.c/" names a directory, so no file, as in git */
+	return (path[0] != '\0' && path[strlen(path) - 1] == '/');
+}
+
+/* Whether a name from the index is safe to write: no "..", ".git" or "" */
+bool
+worktree_name_valid(const char *name)
+{
+	char part[PATH_MAX];
+	const char *slash;
+
+	for (;;) {
+		slash = strchr(name, '/');
+		if (slash == NULL)
+			return (tree_name_valid(name));
+		if ((size_t)(slash - name) >= sizeof(part))
+			return (false);
+		strlcpy(part, name, (slash - name) + 1);
+		if (!tree_name_valid(part))
+			return (false);
+		name = slash + 1;
+	}
 }

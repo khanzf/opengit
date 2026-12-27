@@ -791,6 +791,143 @@ index_path_too_long(const char *path)
 }
 
 /*
+ * Find out where file name should go in an indextree
+ * Do a binary search until it finds the path
+ */
+static int
+index_lower_bound(const struct indextree *indextree, const char *name)
+{
+	int lo = 0, hi = indextree->entries, mid;
+
+	while (lo < hi) {
+		mid = lo + ((hi - lo) / 2);
+		if (strcmp(indextree->dircleaf[mid].name, name) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return (lo);
+}
+
+/* Used to find the location in the treeleaf with a given position offset */
+static int
+index_tree_skip(const struct treeleaf *treeleaf, int pos)
+{
+	int child, children;
+
+	if (pos >= treeleaf->total_tree_count)
+		return (treeleaf->total_tree_count);
+	children = treeleaf->subtree[pos].sub_count;
+	pos++;
+	/* Skip each child subtree in turn */
+	for (child = 0; child < children; child++) {
+		if (pos >= treeleaf->total_tree_count)
+			break;
+		pos = index_tree_skip(treeleaf, pos);
+	}
+	return (pos);
+}
+
+/*
+ * Marking the tree entry as -1 means that it is "invalid" per git's
+ * documentation I think during the commit process this means those
+ * values have to be rebuilt but I have not gotten there yet.
+ */
+void
+index_invalidate(struct indextree *indextree, const char *path)
+{
+	struct treeleaf *treeleaf = indextree->treeleaf;
+	const char *slash;
+	size_t len;
+	int s = 0, n;
+
+	if (treeleaf == NULL)
+		return;
+	treeleaf->entry_count = INDEX_TREE_INVALID;
+	n = treeleaf->local_tree_count;
+	for (slash = strchr(path, '/'); slash != NULL;
+	    slash = strchr(path, '/')) {
+		len = slash - path;
+		/* Look for the directory among the n subtrees from s */
+		while (n > 0 && s < treeleaf->total_tree_count) {
+			if (strlen(treeleaf->subtree[s].path) == len &&
+			    strncmp(treeleaf->subtree[s].path, path, len) == 0)
+				break;
+			s = index_tree_skip(treeleaf, s);
+			n--;
+		}
+		if (n == 0 || s >= treeleaf->total_tree_count)
+			return;
+		treeleaf->subtree[s].entries = INDEX_TREE_INVALID;
+		n = treeleaf->subtree[s].sub_count;
+		s++;
+		path = slash + 1;
+	}
+}
+
+/*
+ * This prevents a pretty interesting situation.
+ * Imagine if there was a path called "path/file.c" and then in the next commit
+ * You created a file (not directory) called "path". This would create an impossible
+ * situation where both path/file.c and path would exist, which makes no sense.
+ */
+static void
+index_remove_path(struct indextree *indextree, const char *path, bool under)
+{
+	char key[PATH_MAX + 1];
+	const char *name, *suffix;
+	size_t keylen;
+	bool match;
+	int len, lo, hi;
+
+	/* End with a slash to match only what is inside the directory */
+	if (under)
+		suffix = "/";
+	else
+		suffix = "";
+	len = snprintf(key, sizeof(key), "%s%s", path, suffix);
+	if ((size_t)len >= sizeof(key))
+		return;
+	keylen = strlen(key);
+	lo = index_lower_bound(indextree, key);
+	/* Find the end of the run of matching entries, which sort together */
+	for (hi = lo; hi < indextree->entries; hi++) {
+		name = indextree->dircleaf[hi].name;
+		if (under)
+			match = strncmp(name, key, keylen) == 0;
+		else
+			match = strcmp(name, key) == 0;
+		if (!match)
+			break;
+		index_invalidate(indextree, name);
+	}
+	if (hi == lo)
+		return;
+	memmove(&indextree->dircleaf[lo], &indextree->dircleaf[hi],
+	    (indextree->entries - hi) * sizeof(*indextree->dircleaf));
+	indextree->entries -= (hi - lo);
+}
+
+/*
+ * Remove the same path used for both a directory and filename.
+ */
+void
+index_remove_clashes(struct indextree *indextree, const char *path)
+{
+	char dir[PATH_MAX];
+	const char *slash;
+
+	for (slash = strchr(path, '/'); slash != NULL;
+	    slash = strchr(slash + 1, '/')) {
+		if ((size_t)(slash - path) >= sizeof(dir))
+			return;
+		strlcpy(dir, path, (slash - path) + 1);
+		index_remove_path(indextree, dir, false);
+	}
+	index_remove_path(indextree, path, true);
+}
+
+/*
  * Find path's entry in the index, adding one if it has none. Return it
  * cleared but for its name, for the caller to fill in
  */

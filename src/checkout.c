@@ -34,7 +34,6 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <getopt.h>
-#include <libgen.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -105,174 +104,6 @@ checkout_resolve(const char *name, char *sha)
 		return (false);
 	type = checkout_peel(sha);
 	return (type == OBJ_COMMIT || type == OBJ_TREE);
-}
-
-/*
- * Where the current directory is below the top of the work tree, as
- * "dir/sub", or "" at the top. Return false outside the work tree.
- */
-static bool
-checkout_prefix(char *prefix, size_t size)
-{
-	const char *root = worktree_root();
-	char cwd[PATH_MAX];
-	size_t len;
-
-	if (getcwd(cwd, sizeof(cwd)) == NULL) {
-		fprintf(stderr, "fatal: unable to get the current directory: "
-		    "%s\n", strerror(errno));
-		exit(128);
-	}
-	len = strcmp(root, "/") == 0 ? 0 : strlen(root);
-	if (strncmp(cwd, root, len) != 0 ||
-	    (cwd[len] != '\0' && cwd[len] != '/'))
-		return (false);
-	strlcpy(prefix, cwd[len] == '/' ? cwd + len + 1 : cwd + len, size);
-	/* Inside .git is not in the work tree */
-	if (strcmp(prefix, ".git") == 0 || strncmp(prefix, ".git/", 5) == 0)
-		return (false);
-	return (true);
-}
-
-/*
- * Resolve "." and ".." in path, which is under base, into out. Return false
- * if it goes above base or does not fit.
- */
-static bool
-checkout_normalize(const char *base, const char *path, char *out,
-    size_t size)
-{
-	char joined[PATH_MAX * 2];
-	const char *part, *slash;
-	size_t len = 0, partlen;
-
-	if ((size_t)snprintf(joined, sizeof(joined), "%s/%s", base, path) >=
-	    sizeof(joined))
-		return (false);
-	out[0] = '\0';
-	for (part = joined; *part != '\0'; part = slash) {
-		slash = strchr(part, '/');
-		if (slash == NULL)
-			slash = part + strlen(part);
-		partlen = slash - part;
-		if (*slash == '/')
-			slash++;
-		if (partlen == 0 || (partlen == 1 && part[0] == '.'))
-			continue;
-		if (partlen == 2 && part[0] == '.' && part[1] == '.') {
-			if (len == 0)
-				return (false);
-			while (len > 0 && out[len - 1] != '/')
-				len--;
-			if (len > 0)
-				len--;
-			out[len] = '\0';
-			continue;
-		}
-		if (len + (len > 0) + partlen >= size)
-			return (false);
-		if (len > 0)
-			out[len++] = '/';
-		memcpy(out + len, part, partlen);
-		len += partlen;
-		out[len] = '\0';
-	}
-	return (true);
-}
-
-/* Make an absolute path relative to the work tree. Return false if outside */
-static bool
-checkout_from_root(const char *abspath, char *out, size_t size)
-{
-	const char *root = worktree_root();
-	char norm[PATH_MAX], real[PATH_MAX], dir[PATH_MAX];
-	size_t len = strcmp(root, "/") == 0 ? 0 : strlen(root);
-
-	/* "/" has no parts, so this only resolves "." and ".." */
-	if (!checkout_normalize("", abspath, norm + 1, sizeof(norm) - 1))
-		return (false);
-	norm[0] = '/';
-	if (strncmp(norm, root, len) != 0 ||
-	    (norm[len] != '\0' && norm[len] != '/')) {
-		/* Through a symlink such as /home, its directory may be in */
-		strlcpy(dir, norm, sizeof(dir));
-		if (realpath(dirname(dir), real) == NULL)
-			return (false);
-		strlcpy(dir, norm, sizeof(dir));
-		if (strcmp(real, "/") == 0)
-			real[0] = '\0';
-		if ((size_t)snprintf(norm, sizeof(norm), "%s/%s", real,
-		    basename(dir)) >= sizeof(norm))
-			return (false);
-		if (strncmp(norm, root, len) != 0 ||
-		    (norm[len] != '\0' && norm[len] != '/'))
-			return (false);
-	}
-	strlcpy(out, norm[len] == '/' ? norm + len + 1 : norm + len, size);
-	return (true);
-}
-
-/*
- * Turn arg, given in the directory prefix, into a path from the top of the
- * work tree. Return whether it ends in '/'. Exit on a bad one.
- */
-static bool
-checkout_path_parse(const char *prefix, const char *arg, char *out,
-    size_t size)
-{
-	const char *path = arg;
-	bool ok;
-
-	if (arg[0] == '\0') {
-		fprintf(stderr, "fatal: empty string is not a valid pathspec. "
-		    "please use . instead if you meant to match all paths\n");
-		exit(128);
-	}
-	/* ":/path" and ":(top)path" are from the top. Other magic is not */
-	if (arg[0] == ':') {
-		if (arg[1] == '/')
-			path = arg + 2;
-		else if (strncmp(arg, ":(top)", 6) == 0)
-			path = arg + 6;
-		else {
-			fprintf(stderr, "fatal: pathspec magic is not "
-			    "supported yet: '%s'\n", arg);
-			exit(128);
-		}
-		prefix = "";
-	}
-	if (path[0] == '/')
-		ok = checkout_from_root(path, out, size);
-	else
-		ok = checkout_normalize(prefix, path, out, size);
-	if (!ok) {
-		fprintf(stderr, "fatal: %s: '%s' is outside repository at "
-		    "'%s'\n", arg, arg, worktree_root());
-		exit(128);
-	}
-	/* "a.c/" names a directory, so no file, as in git */
-	return (path[0] != '\0' && path[strlen(path) - 1] == '/');
-}
-
-/* Whether a name from the index is safe to write: no "..", ".git" or "" */
-static bool
-checkout_name_valid(const char *name)
-{
-	char part[PATH_MAX];
-	const char *slash;
-
-	for (;;) {
-		slash = strchr(name, '/');
-		if (slash == NULL)
-			return (tree_name_valid(name));
-		if ((size_t)(slash - name) >= sizeof(part))
-			return (false);
-		memcpy(part, name, slash - name);
-		part[slash - name] = '\0';
-		if (!tree_name_valid(part))
-			return (false);
-		name = slash + 1;
-	}
 }
 
 /* Whether two stats are of the same file, unchanged in between */
@@ -381,7 +212,7 @@ checkout_select(const struct indextree *index, const char *path,
 			    leaf->name);
 			ret = 1;
 		}
-		if (!checkout_name_valid(leaf->name)) {
+		if (!worktree_name_valid(leaf->name)) {
 			fprintf(stderr, "error: invalid path '%s'\n",
 			    leaf->name);
 			return (128);
@@ -573,7 +404,7 @@ checkout_paths(const struct checkout_args *args)
 	}
 	if (!checkout_work_tree(&filemode))
 		return (128);
-	if (!checkout_prefix(prefix, sizeof(prefix))) {
+	if (!worktree_prefix(prefix, sizeof(prefix))) {
 		fprintf(stderr, "fatal: this operation must be run in a work "
 		    "tree\n");
 		return (128);
@@ -584,7 +415,7 @@ checkout_paths(const struct checkout_args *args)
 		    "for now\n");
 		return (128);
 	}
-	dir_only = checkout_path_parse(prefix, args->paths[0], path,
+	dir_only = worktree_path_parse(prefix, args->paths[0], path,
 	    sizeof(path));
 
 	/* Held from reading the index until the new one is in place */
