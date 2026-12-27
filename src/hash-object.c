@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <getopt.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -114,6 +115,7 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 	int flush;
 	int destfd;
 	mode_t mask;
+	static bool registered;
 	size_t used = 0;
 	size_t left;
 	FILE *dest;
@@ -148,7 +150,10 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 			exit(128);
 		}
 		strlcpy(hash_object_tmp, tpath, sizeof(hash_object_tmp));
-		atexit(hash_object_tmp_cleanup);
+		if (!registered) {
+			atexit(hash_object_tmp_cleanup);
+			registered = true;
+		}
 
 		/* Make it read-only less the umask, as git does */
 		mask = umask(0);
@@ -224,34 +229,68 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 	return (0);
 }
 
+/* Hash the file at path, and write it with -w */
+static int
+hash_object_file(uint8_t flags, const char *path)
+{
+	struct decompressed_object dobject;
+	struct stat sb;
+	int fd, ret;
+
+	fd = open(path, O_RDONLY);
+	if (fd == -1) {
+		fprintf(stderr, "Unable to open file %s, exiting.\n", path);
+		exit(128);
+	}
+
+	if (fstat(fd, &sb) != 0) {
+		fprintf(stderr, "Unable to fstat(2) %s, exiting.\n", path);
+		exit(127);
+	}
+	dobject.size = sb.st_size;
+	if (sb.st_size == 0) {
+		/* mmap(2) of a zero-length file fails */
+		dobject.data = NULL;
+	} else {
+		dobject.data = mmap(NULL, sb.st_size, PROT_READ,
+		    MAP_PRIVATE, fd, 0);
+		if (dobject.data == MAP_FAILED) {
+			fprintf(stderr, "Unable to mmap(2) %s, exiting.\n",
+			    path);
+			exit(127);
+		}
+	}
+	ret = hash_object_write(flags, dobject, OBJ_BLOB);
+	if (dobject.data != NULL)
+		munmap(dobject.data, sb.st_size);
+	close(fd);
+	return (ret);
+}
+
 int
 hash_object_main(int argc, char *argv[])
 {
 	int ret = 0;
 	int ch;
-	int nopts = 0;
 	int8_t flags = 0;
-	struct decompressed_object dobject;
 
 	argc--; argv++;
 
 	while((ch = getopt_long(argc, argv, "wt:", long_options, NULL)) != -1)
 		switch(ch) {
 		case 'w':
-			flags |= CMD_HASH_OBJECT_WRITE; 
-			nopts++;
+			flags |= CMD_HASH_OBJECT_WRITE;
 			break;
 		case 1:
 			flags |= CMD_HASH_OBJECT_STDIN;
-			nopts++;
 			break;
 		default:
 			printf("Currently not implemented\n");
 			hash_object_usage(0);
 			return (-1);
 		}
-	argc = argc - nopts;
-	argv = argv + nopts;
+	argc -= optind;
+	argv += optind;
 
 	/* Only writing an object needs a repository */
 	if (git_repository_path() != 0 && (flags & CMD_HASH_OBJECT_WRITE)) {
@@ -264,38 +303,8 @@ hash_object_main(int argc, char *argv[])
 		exit(EXIT_INVALID_COMMAND);
 	}
 
-	if (argc > 1) {
-		int fd;
-		struct stat sb;
-
-		fd = open(argv[1], O_RDONLY);
-		if (fd == -1) {
-			fprintf(stderr, "Unable to open file %s, exiting.\n", argv[1]);
-			exit(128);
-		}
-
-		if (fstat(fd, &sb) != 0) {
-			fprintf(stderr, "Unable to fstat(2) %s, exiting.\n", argv[1]);
-			exit(127);
-		}
-		dobject.size = sb.st_size;
-		if (sb.st_size == 0) {
-			/* mmap(2) of a zero-length file fails */
-			dobject.data = NULL;
-		} else {
-			dobject.data = mmap(NULL, sb.st_size, PROT_READ,
-			    MAP_PRIVATE, fd, 0);
-			if (dobject.data == MAP_FAILED) {
-				fprintf(stderr, "Unable to mmap(2) %s, exiting.\n",
-				    argv[1]);
-				exit(127);
-			}
-		}
-		ret = hash_object_write(flags, dobject, OBJ_BLOB);
-		if (dobject.data != NULL)
-			munmap(dobject.data, sb.st_size);
-		close(fd);
-	}
+	for (int i = 0; i < argc; i++)
+		ret = hash_object_file(flags, argv[i]);
 
 	return (ret);
 }
