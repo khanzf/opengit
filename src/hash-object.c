@@ -29,6 +29,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -161,6 +162,14 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 	if (flags & CMD_HASH_OBJECT_WRITE) {
 		assert(ret == Z_STREAM_END);
 		(void)deflateEnd(&strm);
+		/* Sync the object to disk before it is renamed into place */
+		if (fflush(dest) != 0 || fsync(fileno(dest)) != 0) {
+			fprintf(stderr, "fatal: unable to write %s: %s\n",
+			    tpath, strerror(errno));
+			fclose(dest);
+			unlink(tpath);
+			exit(128);
+		}
 		/* Flush and close the object before it is renamed into place */
 		if (fclose(dest) != 0) {
 			fprintf(stderr, "Unable to write %s, exiting.\n", tpath);
@@ -171,11 +180,21 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 		/* Build the object directory prefix */
 		snprintf(objpath, PATH_MAX, "%s/objects/%c%c/", dotgitpath,
 		    checksum[0], checksum[1]);
-		mkdir(objpath, 0755);
+		if (mkdir(objpath, 0755) != 0 && errno != EEXIST) {
+			fprintf(stderr, "fatal: unable to create directory "
+			    "%s: %s\n", objpath, strerror(errno));
+			unlink(tpath);
+			exit(128);
+		}
 
 		/* Add the rest of the checksum path */
 		strlcat(objpath+3, checksum+2, sizeof(objpath)-3);
-		rename(tpath, objpath);
+		if (rename(tpath, objpath) != 0) {
+			fprintf(stderr, "fatal: unable to write file %s: %s\n",
+			    objpath, strerror(errno));
+			unlink(tpath);
+			exit(128);
+		}
 	}
 
 	printf("%s\n", checksum);
