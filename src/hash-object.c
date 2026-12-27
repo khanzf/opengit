@@ -71,6 +71,17 @@ hash_object_usage(int type)
 	return (0);
 }
 
+/* The temporary object, removed at exit unless renamed into place */
+static char hash_object_tmp[PATH_MAX];
+
+static void
+hash_object_tmp_cleanup(void)
+{
+	if (hash_object_tmp[0] != '\0')
+		unlink(hash_object_tmp);
+	hash_object_tmp[0] = '\0';
+}
+
 /* May move this to lib/zlib-handler.[ch] */
 static int
 add_zlib_content(z_stream *strm, FILE *dest, int flush)
@@ -86,8 +97,10 @@ add_zlib_content(z_stream *strm, FILE *dest, int flush)
 		assert(ret != Z_STREAM_ERROR);
 		have = CHUNK - strm->avail_out;
 		if (fwrite(out, 1, have, dest) != have || ferror(dest)) {
+			fprintf(stderr, "fatal: unable to write %s: %s\n",
+			    hash_object_tmp, strerror(errno));
 			(void)deflateEnd(strm);
-			exit(Z_ERRNO);
+			exit(128);
 		}
 
 	} while(strm->avail_out == 0);
@@ -100,6 +113,7 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 	int ret;
 	int flush;
 	int destfd;
+	mode_t mask;
 	size_t used = 0;
 	size_t left;
 	FILE *dest;
@@ -117,7 +131,7 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 	if (flags & CMD_HASH_OBJECT_WRITE) {
 		strm.next_in = in;
 		strlcpy(tpath, dotgitpath, PATH_MAX);
-		strlcat(tpath, "/objects/obj.XXXXXX", PATH_MAX);
+		strlcat(tpath, "/objects/tmp_obj_XXXXXX", PATH_MAX);
 
 		strm.zalloc = Z_NULL;
 		strm.zfree = Z_NULL;
@@ -131,6 +145,17 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 		destfd = mkstemp(tpath);
 		if (destfd == -1) {
 			fprintf(stderr, "Unable to temporary file %s, exiting.\n", tpath);
+			exit(128);
+		}
+		strlcpy(hash_object_tmp, tpath, sizeof(hash_object_tmp));
+		atexit(hash_object_tmp_cleanup);
+
+		/* Make it read-only less the umask, as git does */
+		mask = umask(0);
+		umask(mask);
+		if (fchmod(destfd, 0444 & ~mask) != 0) {
+			fprintf(stderr, "fatal: unable to set permissions on "
+			    "%s: %s\n", tpath, strerror(errno));
 			exit(128);
 		}
 		dest = fdopen(destfd, "w");
@@ -168,13 +193,11 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 			fprintf(stderr, "fatal: unable to write %s: %s\n",
 			    tpath, strerror(errno));
 			fclose(dest);
-			unlink(tpath);
 			exit(128);
 		}
 		/* Flush and close the object before it is renamed into place */
 		if (fclose(dest) != 0) {
 			fprintf(stderr, "Unable to write %s, exiting.\n", tpath);
-			unlink(tpath);
 			exit(127);
 		}
 
@@ -184,7 +207,6 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 		if (mkdir(objpath, 0755) != 0 && errno != EEXIST) {
 			fprintf(stderr, "fatal: unable to create directory "
 			    "%s: %s\n", objpath, strerror(errno));
-			unlink(tpath);
 			exit(128);
 		}
 
@@ -193,9 +215,9 @@ hash_object_write(uint8_t flags, struct decompressed_object dobject, int objtype
 		if (rename(tpath, objpath) != 0) {
 			fprintf(stderr, "fatal: unable to write file %s: %s\n",
 			    objpath, strerror(errno));
-			unlink(tpath);
 			exit(128);
 		}
+		hash_object_tmp[0] = '\0';
 	}
 
 	printf("%s\n", checksum);
