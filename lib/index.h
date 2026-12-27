@@ -120,6 +120,9 @@ struct treeleaf {
 
 #define INDEX_VERSION_2		0x2
 
+/* The smallest an entry can be on disk: 62 bytes, a name, NUL padding */
+#define INDEX_ENTRY_MIN		64
+
 /* An entry's merge stage, 0 unless it is unmerged */
 #define INDEX_STAGE(d)		(((d)->flags >> 12) & 0x3)
 

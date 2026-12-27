@@ -331,6 +331,18 @@ index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsiz
 	}
 
 	offset += sizeof(struct indexhdr);
+	/*
+	 * The entries sit between the 12-byte header, which ends at offset, and
+	 * the 20-byte checksum, which starts at end. That leaves end - offset
+	 * bytes to hold them. The smallest entry is 64 bytes, so at most
+	 * (end - offset) / 64 entries can fit. A header that claims more is
+	 * either corrupted or this is an attempt to exhaust memory.
+	 */
+	if (indextree->entries < 0 ||
+	    indextree->entries > (end - offset) / INDEX_ENTRY_MIN) {
+		fprintf(stderr, "fatal: index file corrupt (entries)\n");
+		exit(128);
+	}
 	indextree->dircleaf = read_dirc(indexmap, &offset, end, indextree->entries);
 	indextree->treeleaf = NULL;
 
@@ -556,8 +568,6 @@ index_load(struct indextree *indextree)
 		munmap(map, sb.st_size);
 
 	/* Sorted by name, then stage, as index_find needs */
-	if (indextree->entries < 0)
-		index_order_corrupt();
 	for (int i = 0; i < indextree->entries; i++) {
 		leaf = &indextree->dircleaf[i];
 		/* A name this long may have been cut short */
