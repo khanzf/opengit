@@ -32,6 +32,7 @@
 #include <getopt.h>
 #include <limits.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 #include "lib/common.h"
 #include "lib/index.h"
@@ -50,6 +51,37 @@ static void
 commit_usage(FILE *fp)
 {
 	fprintf(fp, "usage: ogit commit [-m <msg>]\n");
+}
+
+/*
+ * Check if two files that are both marked as staged
+ * occur at the same time. If so, we cannot commit yet.
+ */
+static bool
+commit_unmerged(const struct indextree *index)
+{
+	const char *name, *last = NULL;
+
+	for (int i = 0; i < index->entries; i++) {
+		if (INDEX_STAGE(&index->dircleaf[i]) == 0)
+			continue;
+		name = index->dircleaf[i].name;
+		/* A path's stages sit next to each other, so list it once */
+		if (last == NULL || strncmp(last, name, PATH_MAX) != 0)
+			printf("U\t%s\n", name);
+		last = name;
+	}
+	if (last == NULL)
+		return (false);
+
+	fflush(stdout);
+	fprintf(stderr, "error: Committing is not possible because you have "
+	    "unmerged files.\n"
+	    "hint: Fix them up in the work tree, and then use 'git add/rm "
+	    "<file>'\n"
+	    "hint: as appropriate to mark resolution and make a commit.\n"
+	    "fatal: Exiting because of an unresolved conflict.\n");
+	return (true);
 }
 
 int
@@ -105,6 +137,11 @@ commit_main(int argc, char *argv[])
 	if (lockfd == -1)
 		return (128);
 	index_load(&index);
+	if (commit_unmerged(&index)) {
+		index_free(&index);
+		index_unlock(lockfd);
+		return (128);
+	}
 
 	/* Nothing is written yet, so leave the index as it was */
 	index_free(&index);
