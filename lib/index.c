@@ -790,6 +790,56 @@ index_path_too_long(const char *path)
 	exit(128);
 }
 
+/*
+ * Find path's entry in the index, adding one if it has none. Return it
+ * cleared but for its name, for the caller to fill in
+ */
+struct dircleaf *
+index_add(struct indextree *indextree, const char *path)
+{
+	struct dircleaf *grown, *leaf;
+	int lo = 0, hi = indextree->entries, mid;
+
+	/* Refuse a path too long for an entry's name */
+	if (strlen(path) >= PATH_MAX)
+		index_path_too_long(path);
+
+	/*
+	 * Start from the middle and keep halfing
+	 * up or down until we find our path.
+	 * Learned this in high school
+	 */
+	while (lo < hi) {
+		mid = lo + ((hi - lo) / 2);
+		if (strcmp(indextree->dircleaf[mid].name, path) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	/* No entry for path yet, so make room for one at lo */
+	if (lo == indextree->entries || strcmp(indextree->dircleaf[lo].name, path) != 0) {
+		/* Grow the array by one entry */
+		grown = reallocarray(indextree->dircleaf,
+		    indextree->entries + 1, sizeof(*grown));
+		if (grown == NULL) {
+			fprintf(stderr, "Unable to allocate memory\n");
+			exit(ENOMEM);
+		}
+		indextree->dircleaf = grown;
+
+		/* Move lo and the entries after it up one, to keep the order */
+		memmove(&grown[lo + 1], &grown[lo], (indextree->entries - lo) * sizeof(*grown));
+		indextree->entries++;
+	}
+
+	/* Clear the entry, whether new or old, and give it the name */
+	leaf = &indextree->dircleaf[lo];
+	memset(leaf, 0, sizeof(*leaf));
+	strlcpy(leaf->name, path, sizeof(leaf->name));
+	return (leaf);
+}
+
 void
 index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, void *arg)
 {
@@ -814,7 +864,6 @@ index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, vo
 
 		if (strlcat(path, filename, room) >= room)
 			index_path_too_long(indexpath->fullpath);
-		/* lstat(2): a symlink's own stat data goes in the index */
 		ret = lstat(indexpath->fullpath, &sb);
 		if (ret == -1) {
 			const char *why = strerror(errno);

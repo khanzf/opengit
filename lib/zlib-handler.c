@@ -26,6 +26,7 @@
  */
 
 #include <sys/types.h>
+#include <assert.h>
 #include <stdio.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -344,6 +345,43 @@ zlib_inflate_alloc(const unsigned char *src, size_t srclen, zlib_more *more,
 	buf[expected] = '\0';
 	*used = in - src;
 	return (buf);
+}
+
+static int
+zlib_write_all(int fd, const unsigned char *buf, size_t len)
+{
+	ssize_t nwritten;
+
+	while (len > 0) {
+		nwritten = write(fd, buf, len);
+		if (nwritten == -1 && errno == EINTR)
+			continue;
+		if (nwritten == -1)
+			return (-1);
+		buf += nwritten;
+		len -= nwritten;
+	}
+	return (0);
+}
+
+int
+zlib_deflate(z_stream *strm, int fd, const void *buf, size_t len, int flush)
+{
+	unsigned char out[CHUNK];
+	int ret;
+
+	strm->next_in = (Bytef *)(uintptr_t)buf;
+	strm->avail_in = len;
+	do {
+		strm->next_out = out;
+		strm->avail_out = sizeof(out);
+		ret = deflate(strm, flush);
+		assert(ret != Z_STREAM_ERROR);
+		if (zlib_write_all(fd, out, sizeof(out) - strm->avail_out) != 0)
+			return (-1);
+	} while (strm->avail_out == 0);
+	assert(flush != Z_FINISH || ret == Z_STREAM_END);
+	return (0);
 }
 
 int

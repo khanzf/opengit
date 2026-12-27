@@ -26,8 +26,10 @@
  */
 
 
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -234,4 +236,97 @@ get_type_loose_cb(unsigned char *buf, int size, int __unused deflated_bytes, voi
 	loose_get_headers(buf, size, &loosearg);
 	*type = loosearg.type;
 	return (NULL);
+}
+
+static char loose_tmp[PATH_MAX];
+
+static void
+loose_tmp_cleanup(void)
+{
+	if (loose_tmp[0] != '\0')
+		unlink(loose_tmp);
+	loose_tmp[0] = '\0';
+}
+
+static _Noreturn void
+loose_write_fail(const char *path)
+{
+	fprintf(stderr, "fatal: unable to write %s: %s\n", path,
+	    strerror(errno));
+	exit(128);
+}
+
+static int
+loose_header(int type, size_t size, char *hdr, size_t hdrsize)
+{
+	return (snprintf(hdr, hdrsize, "%s %zu", object_name[type], size) + 1);
+}
+
+void
+loose_write(int type, const void *data, size_t size, uint8_t *sha)
+{
+	static bool cleanup_set = false;
+	const unsigned char *bytes = (size > 0) ? data : (const void *)"";
+	char hex[HASH_SIZE + 1], hdr[32], dir[PATH_MAX], path[PATH_MAX];
+	size_t used = 0, piece;
+	SHA1_CTX ctx;
+	z_stream strm;
+	mode_t mask;
+	int fd, hdrlen, flush;
+
+	hdrlen = loose_header(type, size, hdr, sizeof(hdr));
+	SHA1_Init(&ctx);
+	SHA1_Update(&ctx, hdr, hdrlen);
+	SHA1_Update(&ctx, data, size);
+	SHA1_Final(sha, &ctx);
+	sha_bin_to_str(sha, hex);
+
+	snprintf(loose_tmp, sizeof(loose_tmp), "%s/objects/tmp_obj_XXXXXX",
+	    dotgitpath);
+	fd = mkstemp(loose_tmp);
+	if (fd == -1) {
+		fprintf(stderr, "fatal: unable to create temporary file %s: "
+		    "%s\n", loose_tmp, strerror(errno));
+		loose_tmp[0] = '\0';
+		exit(128);
+	}
+	if (!cleanup_set) {
+		atexit(loose_tmp_cleanup);
+		cleanup_set = true;
+	}
+
+	mask = umask(0);
+	umask(mask);
+	if (fchmod(fd, 0444 & ~mask) != 0)
+		loose_write_fail(loose_tmp);
+
+	memset(&strm, 0, sizeof(strm));
+	if (deflateInit(&strm, Z_BEST_SPEED) != Z_OK) {
+		fprintf(stderr, "fatal: unable to compress %s\n", loose_tmp);
+		exit(128);
+	}
+	if (zlib_deflate(&strm, fd, hdr, hdrlen, Z_NO_FLUSH) != 0)
+		loose_write_fail(loose_tmp);
+	do {
+		piece = MIN(size - used, CHUNK);
+		flush = (used + piece == size) ? Z_FINISH : Z_NO_FLUSH;
+		if (zlib_deflate(&strm, fd, bytes + used, piece, flush) != 0)
+			loose_write_fail(loose_tmp);
+		used += piece;
+	} while (flush != Z_FINISH);
+	deflateEnd(&strm);
+
+	if (fsync(fd) != 0 || close(fd) != 0)
+		loose_write_fail(loose_tmp);
+
+	snprintf(dir, sizeof(dir), "%s/objects/%.2s", dotgitpath, hex);
+	if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+		fprintf(stderr, "fatal: unable to create directory %s: %s\n",
+		    dir, strerror(errno));
+		exit(128);
+	}
+	snprintf(path, sizeof(path), "%s/%s", dir, hex + 2);
+	if (rename(loose_tmp, path) != 0)
+		loose_write_fail(path);
+	loose_tmp[0] = '\0';
 }

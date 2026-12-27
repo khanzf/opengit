@@ -150,6 +150,7 @@ bool		index_stat_match(const struct dircleaf *leaf,
 		    const struct stat *st, bool filemode);
 void		index_free(struct indextree *indextree);
 struct dircleaf	*index_find(const struct indextree *indextree, const char *path);
+struct dircleaf	*index_add(struct indextree *indextree, const char *path);
 bool		index_has_unmerged(const struct indextree *indextree);
 void		index_parse(struct indextree *indextree, unsigned char *indexmap, off_t indexsize);
 void		index_generate_indextree(char *mode, uint8_t type, char *sha, char *filename, void *arg);

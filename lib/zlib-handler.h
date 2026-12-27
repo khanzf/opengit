@@ -28,6 +28,9 @@
 #ifndef __ZLIB_HANDLER__H
 #define __ZLIB_HANDLER__H
 
+#include <stddef.h>
+#include <zlib.h>
+
 /* Used to process both the crc and ctx data */
 struct two_darg {
 	void		*crc;
@@ -60,6 +63,8 @@ unsigned char		*zlib_inflate_alloc(const unsigned char *src,
 			     unsigned long expected, unsigned long *used);
 unsigned char		*write_cb(unsigned char *buf, int size, int __unused deflate_bytes, void *arg);
 unsigned char		*buffer_cb(unsigned char *buf, int size, int deflate_size, void *arg);
+int			zlib_deflate(z_stream *strm, int fd, const void *buf,
+			    size_t len, int flush);
 int			zlib_update_crc_sha(unsigned char *data, int use, void *darg);
 
 #endif

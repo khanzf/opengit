@@ -79,7 +79,8 @@ static struct cmd cmds[] = {
 	    "Switch branches, or restore files"},
 	/* Listed once it does more than say so */
 	{"branch",		branch_main,		CMD_UNLISTED,	NULL},
-	{"add",			add_main,		CMD_UNLISTED,	NULL}
+	{"add",			add_main,		CMD_CHANGE,
+	    "Add file contents to the index"}
 };
 
 /* Each group's heading, by enum cmd_group */
